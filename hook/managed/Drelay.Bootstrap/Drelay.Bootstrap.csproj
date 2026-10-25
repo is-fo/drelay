@@ -83,6 +83,14 @@
 
   <ItemGroup Condition="Exists('..\..\private')">
     <Compile Remove="Farmer.cs" />
+    <!--
+      `QuestReader.cs` is the second public stub: the quest reader is private code too, so the
+      private copy under `hook/private/QuestReader.cs` replaces it on the same terms. Removing the
+      stub by name rather than by glob keeps the swap explicit: a private directory that holds the
+      farmer but not the reader compiles neither, which is the loud failure and not two readers in
+      one assembly.
+    -->
+    <Compile Remove="QuestReader.cs" />
     <Compile Include="@(PrivateFarmSource)" LinkBase="Private" />
   </ItemGroup>
 

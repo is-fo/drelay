@@ -204,6 +204,43 @@ namespace Drelay.Bootstrap
             return (Action<object, float>)method.CreateDelegate(typeof(Action<object, float>));
         }
 
+        /// <summary>
+        /// `bool Get(object)` for a `bool` **property** -- a getter call, not a field read.
+        ///
+        /// THE ONE CALLER IS `Scene.WindowFocused`, and the distinction matters: the property's
+        /// backing field is private and obfuscated (`hehe_E331_E9CE_F5E3_EBF5_E911`), so resolving
+        /// the field would be a name that changes with the build, while the public property is the
+        /// same name the client's own `DesktopInput.Update` reads (`DesktopInput.cs:313`).  The
+        /// emitted body is `castclass Scene; callvirt get_WindowFocused`, which is one call and no
+        /// box; `PropertyInfo.GetValue` would box the result on every frame of the game's own
+        /// thread, which is the allocation this file exists to avoid.
+        /// </summary>
+        public static Func<object, bool> BoolProperty(PropertyInfo property)
+        {
+            if (property == null)
+            {
+                throw new ArgumentNullException(nameof(property), "BoolProperty needs a property");
+            }
+            if (property.PropertyType != typeof(bool))
+            {
+                throw new ArgumentException("BoolProperty needs a bool property, got "
+                                            + property.PropertyType.Name + " (" + property.Name + ")");
+            }
+            MethodInfo getter = property.GetGetMethod(nonPublic: true);
+            if (getter == null)
+            {
+                throw new ArgumentException("BoolProperty needs a readable property, and "
+                                            + property.Name + " has no getter");
+            }
+            DynamicMethod method = NewMethod(typeof(bool), property.Name, typeof(object));
+            ILGenerator il = method.GetILGenerator();
+            il.Emit(OpCodes.Ldarg_0);
+            EmitReceiver(il, property.DeclaringType);
+            il.Emit(OpCodes.Callvirt, getter);
+            il.Emit(OpCodes.Ret);
+            return (Func<object, bool>)method.CreateDelegate(typeof(Func<object, bool>));
+        }
+
         /// <summary>`object Get(object)` for a reference field.</summary>
         public static Func<object, object> Reference(FieldInfo field)
         {
@@ -226,6 +263,54 @@ namespace Drelay.Bootstrap
             il.Emit(OpCodes.Ldsfld, field);
             il.Emit(OpCodes.Ret);
             return (Func<object>)method.CreateDelegate(typeof(Func<object>));
+        }
+
+        /// <summary>
+        /// `object Call(object, int, int)` for a reference-returning instance method with two int
+        /// parameters -- `Tilemap.GetTile(int, int)` is the one caller.
+        ///
+        /// WHY THIS IS A DYNAMIC METHOD AND NOT `Delegate.CreateDelegate`. The natural delegate is
+        /// `Func&lt;object, int, int, object&gt;`, and the runtime REFUSES to bind it to
+        /// `TileData GetTile(int, int)`: `Delegate.CreateDelegate` applies neither return-type
+        /// covariance nor an `object` receiver for an open instance method -- measured, both throw
+        /// `ArgumentException` ("signature is not compatible"). The failure is caught at arm time by
+        /// the caller, so the wall-awareness fix would have shipped inert while reporting itself as
+        /// unresolved. One `callvirt` in IL has neither restriction.
+        /// </summary>
+        public static Func<object, int, int, object> MethodObject2Int(MethodInfo method)
+        {
+            if (method == null)
+            {
+                throw new ArgumentNullException(nameof(method), "MethodObject2Int needs a method");
+            }
+            ParameterInfo[] parameters = method.GetParameters();
+            if (parameters.Length != 2
+                || parameters[0].ParameterType != typeof(int)
+                || parameters[1].ParameterType != typeof(int)
+                || method.ReturnType.IsValueType)
+            {
+                throw new ArgumentException(
+                    "MethodObject2Int cannot call " + method.DeclaringType + "." + method.Name
+                    + ": it wants a reference-returning method with two int parameters and this is "
+                    + method.ReturnType.Name + "(...)", nameof(method));
+            }
+            DynamicMethod call = new DynamicMethod(
+                "DrelayCall_" + method.Name, typeof(object),
+                new[] { typeof(object), typeof(int), typeof(int) },
+                typeof(FieldAccessor).Module, skipVisibility: true);
+            ILGenerator il = call.GetILGenerator();
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Castclass, method.DeclaringType);
+            il.Emit(OpCodes.Ldarg_1);
+            il.Emit(OpCodes.Ldarg_2);
+            il.Emit(OpCodes.Callvirt, method);
+            if (method.ReturnType.IsValueType)
+            {
+                il.Emit(OpCodes.Box, method.ReturnType);
+            }
+            il.Emit(OpCodes.Ret);
+            return (Func<object, int, int, object>)call.CreateDelegate(
+                typeof(Func<object, int, int, object>));
         }
 
         /// <summary>

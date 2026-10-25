@@ -188,13 +188,22 @@ comment is not a startup failure.
   // Required unless the game is discovered (§7) or --game is given.
   "GamePath": "E:\\SteamLibrary\\steamapps\\common\\Darza's Dominion",
 
-  // What the hook does. All three are the release-relevant ones.
+  // What the hook does. These are the release-relevant ones.
   "AutoAim": "closest",          // "closest" | "highesthp" | null (off)
+  "HoldFire": true,              // keep the attack input held while the window is unfocused
   "Dodge": {
     "Enabled": true,             // run the solver and log decisions
     "Act": true,                 // ...and let the decision steer the player
     "DecisionDisc": 2.0,         // --dodge-disc, multiples of the disc-crossing time
     "WindowSeconds": 0.0         // --dodge-window, absolute floor in seconds
+  },
+
+  // The auto-farmer. The two Quest keys are its independent quest-pathing switches:
+  // the world is the realm and the lobby, a dungeon is MapInfo.Difficulty >= 2.
+  "Farm": {
+    "Enabled": false,            // --autofarm
+    "QuestWorld": true,          // --farm-quest-world
+    "QuestDungeons": true        // --farm-quest-dungeons
   },
 
   // Timing. The first two are reporting bounds after §2; they are here because a
@@ -230,6 +239,9 @@ Three rules about the schema:
 |---|---|---|
 | `--game PATH` | **yes** (`GamePath`) | required unless discovered |
 | `--autoaim MODE` | **yes** (`AutoAim`) | implies the frame replacement, in the launcher |
+| `--hold-fire` | **yes** (`HoldFire`) | holds the client's own `GameInput.Shooting` on unfocused frames; `--autofarm` implies it |
+| `--autofarm` | **yes** (`Farm.Enabled`) | implies the dodge, its actuator, `--hold-fire` and a default aim mode |
+| `--farm-quest-world` / `--farm-quest-dungeons` | **yes** (`Farm.QuestWorld` / `Farm.QuestDungeons`) | the farmer's two quest-pathing switches, split on `MapInfo.Difficulty` (0 lobby, 1 realm, 2 dungeon); both default on and are read only when `Farm.Enabled` is on. The config file is the on/off surface; the flags re-enable a value the file turned off. |
 | `--dodge` / `--dodge-act` | **yes** (`Dodge.Enabled` / `Dodge.Act`) | `Act` implies `Enabled`, as the flag does |
 | `--dodge-disc` / `--dodge-window` | **yes** | `-1` in the launcher means "not set"; the config uses `null` |
 | `--collect-delay` / `--discovery-ms` / `--resolve-delay` | **yes** | §2's knobs |

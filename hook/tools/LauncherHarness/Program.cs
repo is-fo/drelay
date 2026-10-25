@@ -16,6 +16,7 @@
 //   C8  the pinned record carries what discovery needs
 //   C9  the world log's launch surface sets all three names, and nothing when it is off
 //   C10 the autofarm switch turns on the whole loop, and only that switch writes DRELAY_DODGE_FARM
+//   C11 the attack input's switch patches the movement replacement and nothing else
 //
 // plus the boundary cases section 11 asks for by step.  Each check prints one line; a failure
 // prints what it expected and what it found, and the process exits 1.
@@ -115,6 +116,7 @@ namespace Drelay.LauncherHarness
                 new KeyValuePair<string, Action>("c8 the pinned record discovery needs", C8),
                 new KeyValuePair<string, Action>("c9 the world log's launch surface", C9),
                 new KeyValuePair<string, Action>("c10 the autofarm switch", C10),
+                new KeyValuePair<string, Action>("c11 the attack input's switch", C11),
                 new KeyValuePair<string, Action>("r1 the config reader's boundaries", R1),
                 new KeyValuePair<string, Action>("r2 the command line's boundaries", R2),
             };
@@ -381,9 +383,12 @@ namespace Drelay.LauncherHarness
         {
             ("GamePath", null),
             ("AutoAim", "DRELAY_AIM_MODE"),
+            ("HoldFire", "DRELAY_HOLD_FIRE"),
             ("Dodge.Enabled", "DRELAY_DODGE"),
             ("Dodge.Act", "DRELAY_DODGE_ACT"),
             ("Farm.Enabled", "DRELAY_DODGE_FARM"),
+            ("Farm.QuestWorld", "DRELAY_DODGE_FARM_QUEST_WORLD"),
+            ("Farm.QuestDungeons", "DRELAY_DODGE_FARM_QUEST_DUNGEONS"),
             ("Dodge.DecisionDisc", "DRELAY_DODGE_DECISION_DISC"),
             ("Dodge.WindowSeconds", "DRELAY_DODGE_WINDOW_S"),
             ("CollectDelayMs", "DRELAY_HOOK_COLLECT_DELAY_MS"),
@@ -405,9 +410,12 @@ namespace Drelay.LauncherHarness
         {
             ("--game", @"C:\g"),
             ("--autoaim", "closest"),
+            ("--hold-fire", null),
             ("--dodge", null),
             ("--dodge-act", null),
             ("--autofarm", null),
+            ("--farm-quest-world", null),
+            ("--farm-quest-dungeons", null),
             ("--dodge-disc", "2"),
             ("--dodge-window", "1"),
             ("--collect-delay", "1"),
@@ -430,8 +438,9 @@ namespace Drelay.LauncherHarness
             return @"{
   ""GamePath"": ""C:\\cfg-game"",
   ""AutoAim"": ""closest"",
+  ""HoldFire"": true,
   ""Dodge"": { ""Enabled"": true, ""Act"": true, ""DecisionDisc"": 2.5, ""WindowSeconds"": 0.25 },
-  ""Farm"": { ""Enabled"": true },
+  ""Farm"": { ""Enabled"": true, ""QuestWorld"": true, ""QuestDungeons"": false },
   ""CollectDelayMs"": 111,
   ""DiscoveryWindowMs"": 222,
   ""ResolveDelayMs"": 33,
@@ -532,6 +541,7 @@ namespace Drelay.LauncherHarness
                 "DRELAY_KEEP_READING", "DRELAY_HOOK_FRAME_REPLACEMENT", "DRELAY_HOOK_FRAME_HELPER",
                 "DRELAY_HOOK_AIM_REPLACEMENT", "DRELAY_AIM_MODE", "DRELAY_DODGE", "DRELAY_DODGE_ACT",
                 "DRELAY_HOOK_MOVE_REPLACEMENT", "DRELAY_MOVE_STEER", "DRELAY_HOOK_TEST_TARGETS",
+                "DRELAY_HOOK_FIRE_REPLACEMENT", "DRELAY_HOLD_FIRE",
                 "DRELAY_HOOK_FULLTRACE", "DRELAY_TRACE", "DRELAY_FRAME_SENSOR", "DRELAY_HOOK_OFF",
                 "DRELAY_WORLDLOG", "DRELAY_WORLDLOG_EVERY", "DRELAY_DODGE_FARM",
                 "DOTNET_DbgEnableMiniDump",
@@ -580,6 +590,10 @@ namespace Drelay.LauncherHarness
             ExpectEqual("2.5", Get(fullVars, "DRELAY_DODGE_DECISION_DISC"), "Dodge.DecisionDisc");
             ExpectEqual("0.25", Get(fullVars, "DRELAY_DODGE_WINDOW_S"), "Dodge.WindowSeconds");
             ExpectEqual("1", Get(fullVars, "DRELAY_DODGE_FARM"), "Farm.Enabled");
+            ExpectEqual("1", Get(fullVars, "DRELAY_DODGE_FARM_QUEST_WORLD"), "Farm.QuestWorld");
+            ExpectEqual("0", Get(fullVars, "DRELAY_DODGE_FARM_QUEST_DUNGEONS"),
+                        "Farm.QuestDungeons false must reach the child as an explicit 0");
+            ExpectEqual("1", Get(fullVars, "DRELAY_HOLD_FIRE"), "HoldFire");
             ExpectEqual("1", Get(fullVars, "DOTNET_DbgEnableMiniDump"), "DbgDump");
 
             // The fields with no variable are still read, and land on the launcher.
@@ -847,8 +861,9 @@ namespace Drelay.LauncherHarness
             // And the same statement structurally: the template sets exactly the documented keys.
             var expected = new List<string>
             {
-                "GamePath", "AutoAim", "Dodge", "Dodge.Enabled", "Dodge.Act", "Dodge.DecisionDisc",
-                "Dodge.WindowSeconds", "Farm", "Farm.Enabled", "CollectDelayMs",
+                "GamePath", "AutoAim", "HoldFire", "Dodge", "Dodge.Enabled", "Dodge.Act", "Dodge.DecisionDisc",
+                "Dodge.WindowSeconds", "Farm", "Farm.Enabled",
+                "Farm.QuestWorld", "Farm.QuestDungeons", "CollectDelayMs",
                 "DiscoveryWindowMs", "LiveSeconds", "PauseAfterRun",
             };
             var actual = new List<string>(recognised);
@@ -866,6 +881,8 @@ namespace Drelay.LauncherHarness
                         "the written template is the release default: auto-aim on, closest");
             Expect(settings.Dodge == true, "and the dodge on");
             Expect(settings.DodgeAct == true, "and acting, not only logging");
+            Expect(settings.HoldFire == true,
+                   "the template must request the attack input, or a double-click stops shooting on alt-tab");
             Expect(settings.DodgeDisc == null, "the template must leave the disc window unset");
             Expect(settings.DodgeWindowSeconds == null, "and the floor unset");
             // THE FARMER IS NAMED AND OFF. `PLAN-AUTOFARM.md` section 13: a double-click is not a
@@ -873,6 +890,14 @@ namespace Drelay.LauncherHarness
             // written so the switch is discoverable; the value must be false.
             Expect(settings.AutoFarm == false,
                    "the template must leave the auto-farmer OFF; a double-click is not a request to farm");
+            // THE QUEST WALKER'S TWO SWITCHES ARE NAMED AND ON. They are sub-switches of a farmer
+            // that is off, so naming them costs nothing and makes the pair discoverable; writing
+            // one of them false by default would be a silent behaviour change from the single
+            // switch this split replaces.
+            Expect(settings.FarmQuestWorld == true,
+                   "the template must leave world quest pathing ON");
+            Expect(settings.FarmQuestDungeons == true,
+                   "and dungeon quest pathing ON, the behaviour the single switch had");
 
             // The timing knobs really are the compiled defaults, from the same fields the launcher
             // uses -- a default changed in Options without changing the template fails here.
@@ -895,6 +920,9 @@ namespace Drelay.LauncherHarness
             ExpectEqual("1", Get(vars, "DRELAY_DODGE_ACT"), "and DRELAY_DODGE_ACT");
             ExpectEqual("dodge", Get(vars, "DRELAY_MOVE_STEER"), "and the pilot's dodge mode");
             ExpectEqual("1", Get(vars, "DRELAY_FRAME_SENSOR"), "and the sensor the dodge reads");
+            ExpectEqual("1", Get(vars, "DRELAY_HOOK_FIRE_REPLACEMENT"),
+                        "and the movement replacement the attack input is written from");
+            ExpectEqual("1", Get(vars, "DRELAY_HOLD_FIRE"), "and the attack input itself");
         }
 
         // ------------------------------------------------------------------
@@ -1108,6 +1136,9 @@ namespace Drelay.LauncherHarness
             Expect(!off.AutoFarm, "the farmer must be off unless it was asked for");
             Expect(!Has(Env(off), "DRELAY_DODGE_FARM"),
                    "a run without --autofarm must not write the farmer's switch");
+            Expect(!Has(Env(off), "DRELAY_DODGE_FARM_QUEST_WORLD")
+                   && !Has(Env(off), "DRELAY_DODGE_FARM_QUEST_DUNGEONS"),
+                   "and must not write the farmer's quest switches either");
 
             // THE FLAG, AND EVERYTHING IT IMPLIES.
             Options farm = Resolve(Empty(), Cli("--game", @"C:\g", "--autofarm"), new FakeEnv());
@@ -1120,6 +1151,8 @@ namespace Drelay.LauncherHarness
                         "--autofarm must steer through the one actuator --dodge-act names, not a second one");
             ExpectEqual("closest", farm.AutoAim,
                         "--autofarm must choose an aim mode when no other source did, or the client shoots somewhere else");
+            Expect(farm.HoldFire,
+                   "--autofarm must imply --hold-fire, or it stops shooting the moment the window loses focus");
             Expect(farm.FrameReplacement,
                    "--autofarm must imply the frame replacement, through the dodge and the aim module");
 
@@ -1131,6 +1164,13 @@ namespace Drelay.LauncherHarness
             ExpectEqual("1", Get(vars, "DRELAY_DODGE_ACT"), "--autofarm reaches the adapter's act gate");
             ExpectEqual("dodge", Get(vars, "DRELAY_MOVE_STEER"), "--autofarm reaches the pilot's mode");
             ExpectEqual("closest", Get(vars, "DRELAY_AIM_MODE"), "--autofarm reaches the aim module");
+            ExpectEqual("1", Get(vars, "DRELAY_HOOK_FIRE_REPLACEMENT"),
+                        "--autofarm must patch the movement replacement for the attack input");
+            ExpectEqual("1", Get(vars, "DRELAY_HOLD_FIRE"), "--autofarm reaches FireControl");
+            ExpectEqual("1", Get(vars, "DRELAY_DODGE_FARM_QUEST_WORLD"),
+                        "--autofarm reaches the world quest switch");
+            ExpectEqual("1", Get(vars, "DRELAY_DODGE_FARM_QUEST_DUNGEONS"),
+                        "--autofarm reaches the dungeon quest switch");
 
             // THE OPERATOR'S AIM MODE WINS. The farmer needs *an* aim mode, not *its* aim mode.
             Options hp = Resolve(Empty(), Cli("--game", @"C:\g", "--autofarm", "--autoaim", "highesthp"),
@@ -1149,6 +1189,30 @@ namespace Drelay.LauncherHarness
             ExpectEqual("closest", fromConfig.AutoAim, "and the same default aim mode");
             ExpectEqual("1", Get(Env(fromConfig), "DRELAY_DODGE_FARM"),
                         "Farm.Enabled reaches the farmer's own switch");
+            ExpectEqual("1", Get(Env(fromConfig), "DRELAY_DODGE_FARM_QUEST_WORLD"),
+                        "and world quest pathing stays on by default");
+            ExpectEqual("1", Get(Env(fromConfig), "DRELAY_DODGE_FARM_QUEST_DUNGEONS"),
+                        "and dungeon quest pathing stays on by default");
+
+            // THE TWO SWITCHES ARE INDEPENDENT AND THE FILE'S `false` IS THE OFF POSITION.
+            Options questOff = Resolve(
+                Config(@"{ ""GamePath"": ""C:\\g"", ""Farm"": { ""Enabled"": true, "
+                       + @"""QuestWorld"": false, ""QuestDungeons"": false } }"),
+                Empty(), new FakeEnv());
+            Expect(!questOff.FarmQuestWorld && !questOff.FarmQuestDungeons,
+                   "both quest switches must reach Options");
+            ExpectEqual("0", Get(Env(questOff), "DRELAY_DODGE_FARM_QUEST_WORLD"),
+                        "QuestWorld false must reach the child as an explicit 0");
+            ExpectEqual("0", Get(Env(questOff), "DRELAY_DODGE_FARM_QUEST_DUNGEONS"),
+                        "QuestDungeons false must reach the child as an explicit 0");
+            // The command line can re-enable one of them for a run without editing the file.
+            Options questOn = Resolve(
+                Config(@"{ ""GamePath"": ""C:\\g"", ""Farm"": { ""Enabled"": true, "
+                       + @"""QuestDungeons"": false } }"),
+                Cli("--farm-quest-dungeons"), new FakeEnv());
+            Expect(questOn.FarmQuestDungeons, "--farm-quest-dungeons must reach Options");
+            ExpectEqual("1", Get(Env(questOn), "DRELAY_DODGE_FARM_QUEST_DUNGEONS"),
+                        "and must replace the file's off value");
 
             // FALSE IS "OFF" AND NOTHING ELSE. It must not re-enable anything as a side effect.
             Options configOff = Resolve(
@@ -1185,6 +1249,74 @@ namespace Drelay.LauncherHarness
             ExpectEqual("hold:90:1000", yielded.Options.MoveSteer, "and --move-steer is the pilot");
             Expect(yielded.Notices.Count > 0 && yielded.Notices[0].Contains("move-steer"),
                    "the run must say why the file's farm is off");
+        }
+
+        // ------------------------------------------------------------------
+        // C11 -- the attack input's switch
+        // ------------------------------------------------------------------
+
+        /// <summary>
+        /// `--hold-fire`, and the reason it is a separate name from `--move-steer`.
+        ///
+        /// The feature rides the movement integrator's replacement, because that is the last
+        /// writer before `World.cs:12805` reads `GameInput.Shooting` -- but a run that asks only
+        /// for the attack input must not claim to be steering the player, and must not install the
+        /// frame replacement or the sensor it does not read. The three facts this check pins are
+        /// the switch, the two names it writes, and the names it deliberately does not write.
+        /// </summary>
+        private static void C11()
+        {
+            // NOTHING ASKED FOR: the child is not told.
+            var off = Resolve(Empty(), Cli("--game", @"C:\g"), new FakeEnv());
+            Expect(!off.HoldFire, "the attack input must be off unless it was asked for");
+            Expect(!Has(Env(off), "DRELAY_HOLD_FIRE"),
+                   "a run without --hold-fire must not arm FireControl");
+            Expect(!Has(Env(off), "DRELAY_HOOK_FIRE_REPLACEMENT"),
+                   "a run without --hold-fire must not patch the movement replacement for it");
+
+            // THE FLAG, AND ONLY THE FLAG.
+            Options fire = Resolve(Empty(), Cli("--game", @"C:\g", "--hold-fire"), new FakeEnv());
+            Expect(fire.HoldFire, "--hold-fire must reach Options");
+            Expect(!fire.Dodge && !fire.DodgeAct && !fire.AutoFarm,
+                   "--hold-fire must not turn the dodge, its actuator or the farmer on");
+            Expect(!fire.FrameReplacement,
+                   "--hold-fire must not install the frame replacement: it rides the movement integrator");
+            var vars = Env(fire);
+            ExpectUnique(vars, "the environment for --hold-fire");
+            ExpectEqual("1", Get(vars, "DRELAY_HOOK_FIRE_REPLACEMENT"),
+                        "--hold-fire must patch the replacement the attack input is written from");
+            ExpectEqual("1", Get(vars, "DRELAY_HOLD_FIRE"), "--hold-fire reaches FireControl");
+            Expect(!Has(vars, "DRELAY_HOOK_MOVE_REPLACEMENT"),
+                   "--hold-fire must not claim the movement actuator's own switch");
+            Expect(!Has(vars, "DRELAY_MOVE_STEER"), "--hold-fire must not put the pilot in a mode");
+
+            // THE CONFIG FILE IS THE SAME RUN, and false is genuinely off.
+            Options fromConfig = Resolve(
+                Config(@"{ ""GamePath"": ""C:\\g"", ""HoldFire"": true }"), Empty(), new FakeEnv());
+            Expect(fromConfig.HoldFire, "HoldFire: true must reach Options");
+            ExpectEqual("1", Get(Env(fromConfig), "DRELAY_HOLD_FIRE"),
+                        "HoldFire: true reaches FireControl exactly as --hold-fire does");
+            Options configOff = Resolve(
+                Config(@"{ ""GamePath"": ""C:\\g"", ""HoldFire"": false }"), Empty(), new FakeEnv());
+            Expect(!configOff.HoldFire, "HoldFire: false must turn the switch off");
+            Expect(!Has(Env(configOff), "DRELAY_HOOK_FIRE_REPLACEMENT"),
+                   "and must not leave the patch on as a side effect");
+
+            // A STALE SHELL VALUE IS REPLACED WHEN THE LAUNCHER WRITES ITS OWN...
+            var inherited = Env(fire, "DRELAY_HOLD_FIRE=0");
+            ExpectUnique(inherited, "the environment for --hold-fire beside a stale inherited value");
+            ExpectEqual("1", Get(inherited, "DRELAY_HOLD_FIRE"),
+                        "the launcher's own value must replace an inherited one");
+            // ...AND LEFT ALONE WHEN IT DOES NOT, because plain `DRELAY_` names are the operator's.
+            ExpectEqual("1", Get(Env(off, "DRELAY_HOLD_FIRE=1"), "DRELAY_HOLD_FIRE"),
+                        "a run without --hold-fire must not strip the operator's own DRELAY_ name");
+
+            // THE TEMPLATE ASKS FOR IT, which is what makes a first double-click run keep
+            // attacking when the operator looks at another window.
+            var template = Resolve(Config(ConfigFile.Template()), Cli("--game", @"C:\g"), new FakeEnv());
+            Expect(template.HoldFire, "the first-run template must request --hold-fire");
+            ExpectEqual("1", Get(Env(template), "DRELAY_HOLD_FIRE"),
+                        "and the template's request must reach the child");
         }
 
         // ------------------------------------------------------------------

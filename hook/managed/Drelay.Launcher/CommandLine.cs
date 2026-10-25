@@ -96,6 +96,15 @@ namespace Drelay.Launcher
                         break;
                     }
                     case "--dodge": settings.Dodge = true; break;
+                    case "--hold-fire":
+                        // ONLY WHAT WAS TYPED. `--hold-fire` implies the native patch
+                        // (`DRELAY_HOOK_FIRE_REPLACEMENT`) and the managed value
+                        // (`DRELAY_HOLD_FIRE`), and both are written in `EnvironmentBlock` --
+                        // while `--autofarm` reaches the same setting through
+                        // `Options.ApplyImplications`, so a config that asks for the farmer gets
+                        // the attack input too. See `Options.HoldFire`.
+                        settings.HoldFire = true;
+                        break;
                     case "--dodge-act":
                         // ONLY WHAT WAS TYPED.  `--dodge-act` implies the dodge, the movement
                         // replacement and the pilot's `dodge` mode, and all three are applied in
@@ -109,6 +118,18 @@ namespace Drelay.Launcher
                         // applied in `Options.ApplyImplications` so the config file's
                         // `Farm.Enabled` produces exactly the same run. See `Options.AutoFarm`.
                         settings.AutoFarm = true;
+                        break;
+                    case "--farm-quest-world":
+                        // THE FARMER'S QUEST SWITCHES, SPLIT BY MAP. They are sub-switches of the
+                        // farmer, so asking for one does not start the farmer: `--autofarm` (or
+                        // `Farm.Enabled`) is still what turns the loop on. The config file is the
+                        // on/off surface -- these flags exist because the schema test requires
+                        // every field to have a flag -- and they re-enable a value the file set
+                        // false for this run.
+                        settings.FarmQuestWorld = true;
+                        break;
+                    case "--farm-quest-dungeons":
+                        settings.FarmQuestDungeons = true;
                         break;
                     case "--autoaim":
                     {

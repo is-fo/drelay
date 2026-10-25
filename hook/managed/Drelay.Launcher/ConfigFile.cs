@@ -61,9 +61,12 @@ namespace Drelay.Launcher
         {
             new ConfigField("GamePath", "--game"),
             new ConfigField("AutoAim", "--autoaim"),
+            new ConfigField("HoldFire", "--hold-fire"),
             new ConfigField("Dodge.Enabled", "--dodge"),
             new ConfigField("Dodge.Act", "--dodge-act"),
             new ConfigField("Farm.Enabled", "--autofarm"),
+            new ConfigField("Farm.QuestWorld", "--farm-quest-world"),
+            new ConfigField("Farm.QuestDungeons", "--farm-quest-dungeons"),
             new ConfigField("Dodge.DecisionDisc", "--dodge-disc"),
             new ConfigField("Dodge.WindowSeconds", "--dodge-window"),
             new ConfigField("CollectDelayMs", "--collect-delay"),
@@ -224,6 +227,10 @@ namespace Drelay.Launcher
                     settings.AutoAim = mode;
                     return true;
 
+                case "holdfire":
+                    recognised.Add("HoldFire");
+                    return ReadBool(file, property, "HoldFire", ref settings.HoldFire, ref error);
+
                 case "dodge":
                     return ReadDodge(file, property, settings, recognised, ref error);
 
@@ -334,11 +341,11 @@ namespace Drelay.Launcher
         }
 
         /// <summary>
-        /// The `Farm` object: one key today, and an object rather than a boolean on the operator's
-        /// request and for the same reason `Dodge` is one -- `PLAN-AUTOFARM.md` sections 5 and 8
-        /// add farm settings (the engage radius, the stop radius, the dungeon whitelist) and a bare
-        /// boolean would have to grow into this shape later, changing the meaning of an existing
-        /// file.
+        /// The `Farm` object: the farmer's switch and its two quest-pathing switches, and an object
+        /// rather than a boolean on the operator's request and for the same reason `Dodge` is one --
+        /// the farm settings grow (the engage radius, the stop radius, the dungeon whitelist), and
+        /// the quest pathing is already split by world (`QuestWorld`/`QuestDungeons`) rather than
+        /// being one master switch a bare boolean could express.
         ///
         /// `"Farm": null` is "not set", exactly like a missing key: null never turns anything off,
         /// because a field nobody mentioned is a field the compiled default decides
@@ -369,6 +376,24 @@ namespace Drelay.Launcher
                         }
                         // `Enabled` implies the dodge, its live actuator and a default aim mode;
                         // all of that is applied once, in `Options.ApplyImplications`.
+                        break;
+                    case "questworld":
+                        // THE QUEST WALKER'S TWO SWITCHES. They are sub-switches of the farmer, so
+                        // a file that sets only these still runs with the farmer it already asked
+                        // for; absent or null keeps the compiled default (on). See
+                        // `Options.FarmQuestWorld` for the `MapInfo.Difficulty` boundary.
+                        recognised.Add("Farm.QuestWorld");
+                        if (!ReadBool(file, child, "Farm.QuestWorld", ref settings.FarmQuestWorld, ref error))
+                        {
+                            return false;
+                        }
+                        break;
+                    case "questdungeons":
+                        recognised.Add("Farm.QuestDungeons");
+                        if (!ReadBool(file, child, "Farm.QuestDungeons", ref settings.FarmQuestDungeons, ref error))
+                        {
+                            return false;
+                        }
                         break;
                     default:
                         break;
@@ -483,9 +508,10 @@ namespace Drelay.Launcher
         ///
         /// IT IS NOT THE COMPILED DEFAULTS, AND THE DIFFERENCE IS THE POINT.  `Options`' defaults
         /// are all-off so that nothing acts unless it was asked; this file is the asking.  It turns
-        /// on the two things a drelay session is for -- auto-aim at the closest damageable enemy,
-        /// and the live dodge -- and it says so in the comments, in the same file, so that turning
-        /// either off is an edit rather than a search.
+        /// on the things a drelay session is for -- auto-aim at the closest damageable enemy, the
+        /// live dodge, and the attack input while the window is unfocused -- and it says so in the
+        /// comments, in the same file, so that turning any of them off is an edit rather than a
+        /// search.
         ///
         /// THIS DEVIATES FROM SECTION 9.3, WHICH SAID THE TEMPLATE LEAVES `AutoAim` NULL, AND THE
         /// DEVIATION IS THE OPERATOR'S DECISION RATHER THAN AN OVERSIGHT.  The argument against it
@@ -507,9 +533,10 @@ namespace Drelay.Launcher
             text.Append("  // drelay hook configuration. Written by a first run, and used by it.\n");
             text.Append("  //\n");
             text.Append("  // This is what a launch with no arguments does: auto-aim at the closest\n");
-            text.Append("  // damageable enemy, and the live dodge (the solver decides every frame and\n");
-            text.Append("  // steers the player when it has a move). Turn either off by setting\n");
-            text.Append("  // \"AutoAim\" to null or \"Dodge\".\"Act\" to false.\n");
+            text.Append("  // damageable enemy, hold the attack input while the window is not focused,\n");
+            text.Append("  // and the live dodge (the solver decides every frame and steers the player\n");
+            text.Append("  // when it has a move). Turn any of them off by setting \"AutoAim\" to null,\n");
+            text.Append("  // \"HoldFire\" to false, or \"Dodge\".\"Act\" to false.\n");
             text.Append("  //\n");
             text.Append("  // Every key is optional; a key that is absent or null means \"the launcher's\n");
             text.Append("  // default\". The command line always wins over this file: `--autoaim highesthp`\n");
@@ -520,6 +547,9 @@ namespace Drelay.Launcher
             text.Append("\n");
             text.Append("  // What the hook does. These are the release-relevant ones.\n");
             text.Append("  \"AutoAim\": \"closest\",     // \"closest\" | \"highesthp\" | null (off)\n");
+            text.Append("  \"HoldFire\": true,          // keep the attack input held while the window is\n");
+            text.Append("                             // not focused; the client's own Auto-Fire still\n");
+            text.Append("                             // decides focused play. --autofarm implies it.\n");
             text.Append("  \"Dodge\": {\n");
             text.Append("    \"Enabled\": true,        // run the solver every frame and log decisions\n");
             text.Append("    \"Act\": true,            // ...and let the decision steer the player.\n");
@@ -529,12 +559,18 @@ namespace Drelay.Launcher
             text.Append("  },\n");
             text.Append("\n");
             text.Append("  // The auto-farmer (--autofarm): walk at the nearest enemy and let the\n");
-            text.Append("  // client's own auto-fire shoot it. Turning this on also turns the dodge\n");
-            text.Append("  // and its actuator on, and picks AutoAim \"closest\" unless one is set.\n");
+            text.Append("  // client's own auto-fire shoot it while the window is focused; the attack\n");
+            text.Append("  // input is held while it is not. Turning this on also turns the dodge and\n");
+            text.Append("  // its actuator on, and picks AutoAim \"closest\" unless one is set.\n");
             text.Append("  // It only walks on a build with the private farm module; a public build\n");
             text.Append("  // accepts the key and stays still (PLAN-AUTOFARM.md section 13).\n");
             text.Append("  \"Farm\": {\n");
-            text.Append("    \"Enabled\": false\n");
+            text.Append("    \"Enabled\": false,\n");
+            text.Append("    // Path to the client's active quest marker. The two are independent:\n");
+            text.Append("    // the world is the realm and the lobby, a dungeon is MapInfo.Difficulty\n");
+            text.Append("    // 2 or above. Set QuestDungeons false to keep quest pathing to the world.\n");
+            text.Append("    \"QuestWorld\": true,\n");
+            text.Append("    \"QuestDungeons\": true\n");
             text.Append("  },\n");
             text.Append("\n");
             text.Append("  // Timing. The first two are reporting bounds: the patch no longer waits for\n");

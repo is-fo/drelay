@@ -451,6 +451,30 @@ if ($doManaged) {
     }
 
     # ---------------------------------------------------------------------------
+    # FireControlVerify, the attack input's offline check.
+    # ---------------------------------------------------------------------------
+    #
+    # SAME ARGUMENT AGAIN, for the module that writes firing input. It compiles the REAL
+    # `FireControl.cs` and `FieldAccessor.cs` against a fake game shaped like the client, and drives
+    # the module through Resolve/BeforeOriginal/AfterOriginal: focused frames write nothing,
+    # unfocused frames hold `GameInput.Shooting`, and the safe/dead/spirit gates are honoured.
+    # `Test-HookOffline.ps1` runs it.
+    $fireProj = Join-Path $root 'tools\FireControlVerify\FireControlVerify.csproj'
+    if (Test-Path -LiteralPath $fireProj) {
+        Write-Note 'building FireControlVerify (the attack input, offline)'
+        $fireOut = & dotnet build $fireProj -c Release -v minimal --nologo 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            Write-Bad 'FireControlVerify build FAILED, and because it compiles FireControl.cs and'
+            Write-Bad 'FieldAccessor.cs from managed/Drelay.Bootstrap, that means the attack input'
+            Write-Bad 'no longer compiles without the game in sight.'
+            $fireOut | Select-Object -Last 30 | ForEach-Object { Write-Host $_ }
+            $failures += 'FireControlVerify'
+        } else {
+            Write-Ok 'FireControlVerify built'
+        }
+    }
+
+    # ---------------------------------------------------------------------------
     # The launcher's configuration, offline: LauncherHarness, also NOT part of the hook.
     # ---------------------------------------------------------------------------
     #

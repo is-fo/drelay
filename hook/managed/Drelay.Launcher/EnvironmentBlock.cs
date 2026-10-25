@@ -85,6 +85,16 @@ namespace Drelay.Launcher
                     removed.Add(key);
                     continue;
                 }
+                // THE ATTACK INPUT'S VALUE IS THE SAME CASE. A `DRELAY_HOLD_FIRE=1` left in the
+                // shell would otherwise arm a run that did not ask for it -- and this one writes
+                // firing input, which is exactly the kind of thing a stale variable must not be
+                // able to turn on. It is dropped only when the launcher is about to write it.
+                if (options.HoldFire &&
+                    key.Equals("DRELAY_HOLD_FIRE", StringComparison.OrdinalIgnoreCase))
+                {
+                    removed.Add(key);
+                    continue;
+                }
                 variables.Add(new KeyValuePair<string, string>(key, entry.Value));
             }
 
@@ -313,6 +323,23 @@ namespace Drelay.Launcher
                 variables.Add(new KeyValuePair<string, string>("DRELAY_HOOK_MOVE_REPLACEMENT", "1"));
                 variables.Add(new KeyValuePair<string, string>("DRELAY_MOVE_STEER", "dodge"));
             }
+            if (options.HoldFire)
+            {
+                // THE ATTACK INPUT'S TWO NAMES, AND THE SAME FLAG/VALUE SPLIT AS EVERY OTHER
+                // MODULE. `DRELAY_HOOK_FIRE_REPLACEMENT` lives in the namespace the launcher
+                // owns (so an inherited shell variable cannot decide that the game's movement
+                // integrator jumps into managed code), and it is what the native side reads to
+                // patch the replacement this feature rides. `DRELAY_HOLD_FIRE` is the value the
+                // managed `FireControl` reads; it is a plain `DRELAY_` name, so an operator's own
+                // value is passed through on a run that does not set the flag -- and does nothing
+                // there, because the native patch is the launcher's to enable (the same shape as
+                // `DRELAY_TRACE` without `--trace`).
+                //
+                // THE PATCH IS NOT `DRELAY_HOOK_MOVE_REPLACEMENT`, because this run is not
+                // asking to be steered: the target is shared, but the request is not.
+                variables.Add(new KeyValuePair<string, string>("DRELAY_HOOK_FIRE_REPLACEMENT", "1"));
+                variables.Add(new KeyValuePair<string, string>("DRELAY_HOLD_FIRE", "1"));
+            }
             if (options.AutoFarm)
             {
                 // THE FARMER'S OWN SWITCH (`DodgeConfig.FarmMode`), AND ONLY THIS FLAG WRITES IT.
@@ -327,6 +354,17 @@ namespace Drelay.Launcher
                 // variable reaches `DodgeConfig.FromEnvironment` either way, and the module that
                 // would use it is private. The adapter warns at arm time, so the run says so.
                 variables.Add(new KeyValuePair<string, string>("DRELAY_DODGE_FARM", "1"));
+
+                // AND THE QUEST WALKER'S TWO SWITCHES, WHICH ARE THE FARMER'S OWN AND ARE WRITTEN
+                // ONLY BY THE FARMER'S OWN FLAG. They are separate from `DRELAY_DODGE_FARM` because
+                // the operator asked for them by name: world (the realm and the lobby) and dungeon
+                // (`MapInfo.Difficulty >= 2`) can be turned off independently, and `0` is the
+                // explicit off position the hook reads. Writing both even when they are on is what
+                // lets a config file's `false` reach the child at all.
+                variables.Add(new KeyValuePair<string, string>(
+                    "DRELAY_DODGE_FARM_QUEST_WORLD", options.FarmQuestWorld ? "1" : "0"));
+                variables.Add(new KeyValuePair<string, string>(
+                    "DRELAY_DODGE_FARM_QUEST_DUNGEONS", options.FarmQuestDungeons ? "1" : "0"));
             }
             if (options.EscapeTestSeconds >= 0.0)            {
                 // Same two-name split as `--move-steer`, and for the same reason: the

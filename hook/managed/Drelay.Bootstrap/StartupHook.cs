@@ -750,6 +750,15 @@ namespace Drelay.Bootstrap
             bool fullTrace = Environment.GetEnvironmentVariable(EnvFullTrace) == "1";
 
             AppendLog("INFO", "bootstrap: environment read, opening the shared block");
+            // RECORDED BECAUSE IT IS THE ONE RUNTIME FACT A CRASH REPORT CANNOT RECOVER.
+            //
+            // The `TS_Hijacked` failure is a thread-suspension race and the game's startup
+            // `Parallel.For` is its stage, so "how many processors did this process think it
+            // had" decides how many threads are in the race. `--cores` is the lever; this line
+            // is how a run proves the lever arrived, because the launcher's environment filter
+            // would otherwise make a silently-dropped variable look identical to one that worked.
+            AppendLog("INFO", Fmt("bootstrap: processor count {0}, runtime {1}",
+                                  Environment.ProcessorCount, Environment.Version));
             FlushLog();
             OpenSharedBlock();
             AppendLog("INFO", Fmt(
@@ -1086,6 +1095,41 @@ namespace Drelay.Bootstrap
                     FlushLog();
                     Marshal.WriteInt64(_viewPointer, GeneratedLayout.Off_managedCollisionReplacement, 0L);
                 }
+            }
+
+            // THE ATTACK INPUT'S OWN MODULE. It rides the same movement-integrator replacement
+            // the steering pilot publishes below, so there is no second slot and no second patch;
+            // it resolves its own accessors and is warmed here, before any patch exists. The
+            // native side patches that target for `--hold-fire` as well as for `--move-steer`
+            // (`DrelayFrame.cpp`, the `movementIntegrator` branch).
+            try
+            {
+                bool fire = FireControl.Resolve(game);
+                FireControl.LogPlan();
+                if (!fire)
+                {
+                    // AN IDLE MODULE THAT CANNOT RESOLVE IS NOT AN ERROR FOR A RUN THAT DID NOT
+                    // ASK FOR IT. The synthetic host, for instance, has no `GameScene`; a run of
+                    // the game that did not pass `--hold-fire` should not be told the hook is
+                    // broken, while the run that did pass it must be told exactly why it will not
+                    // hold the attack input.
+                    string why = "the fire control is NOT available: "
+                                 + FireControl.UnresolvedReason
+                                 + " -- nothing else is affected"
+                                 + (FireControl.Enabled
+                                     ? ", but this run asked for it and the attack input cannot "
+                                       + "be held while the window is unfocused"
+                                     : " (DRELAY_HOLD_FIRE is unset, so this is only a warning)");
+                    AppendLog(FireControl.Enabled ? "ERROR" : "WARN", why);
+                    FlushLog();
+                }
+                FireControl.Warm();
+            }
+            catch (Exception ex)
+            {
+                AppendLog("ERROR", "resolving the fire control threw; it will not hold the attack "
+                                   + "input and nothing else is affected: " + ex);
+                FlushLog();
             }
 
             // PHASE 3'S ACTUATOR, AND IT IS PUBLISHED ON EVERY RUN RATHER THAN ONLY WHEN

@@ -1,0 +1,40 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    FireControlVerify: the offline half of hold-fire.
+
+    `FireControl` writes exactly one field, on exactly one condition: `Scene.WindowFocused` is
+    false, and the rest of the time must leave the client's own input alone. The injection suite
+    cannot reach it (its synthetic host has no World/GameScene/GameInput), and a live session is the
+    only other witness, so this project compiles the REAL `FireControl.cs` and the REAL
+    `FieldAccessor.cs` against a fake game shaped like the client and drives the module through its
+    real Resolve/BeforeOriginal/AfterOriginal.
+
+    The lesson `WorldLogVerify` records applies here too: a fake shaped like the resolver verifies
+    the resolver, not the client. So `FakeGame.cs` keeps the client's hierarchy, including the
+    `public new int Health` that shadows `Entity`'s double, and the assertions check the field the
+    integrator would read rather than a value the module returns.
+
+    It writes nothing into the repository; `bin/` is ignored with the rest of the build output.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>FireControlVerify</AssemblyName>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <LangVersion>12.0</LangVersion>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <NoWarn>CS0169;CS0649;CS0414</NoWarn>
+    <Deterministic>true</Deterministic>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="FakeGame.cs" />
+    <Compile Include="Shim.cs" />
+    <Compile Include="Program.cs" />
+    <Compile Include="..\..\managed\Drelay.Bootstrap\FireControl.cs" Link="FireControl.cs" />
+    <Compile Include="..\..\managed\Drelay.Bootstrap\FieldAccessor.cs" Link="FieldAccessor.cs" />
+  </ItemGroup>
+
+</Project>
