@@ -17,8 +17,10 @@ Branch: `autododge-research`. The proxy stays Java; the hook is C++.
 > control flow obfuscated). There is no assembly, no IL, no `clrjit` and no startup hook to attach
 > to, so Phases 1–3 cannot run — `Drelay.Launcher.exe` stops at `not found: …\DarzasDominion.exe`.
 > The work to recover the hook is
-> [`docs/hook/PLAN-NATIVE-HOOK.md`](../docs/hook/PLAN-NATIVE-HOOK.md) — a feasibility plan, not
-> started. Everything below this note describes the 5.8.2 build.
+> [`docs/hook/PLAN-NATIVE-HOOK.md`](../docs/hook/PLAN-NATIVE-HOOK.md); **its N0 is measured** — the
+> workbench is [`tools/native/`](tools/native/README.md) (image map, cross-references, disassembly,
+> basic blocks, the AOT metadata: 7 388 types), the launch question is answered, and the N1 probe is
+> built and self-tested but has not flown yet. Everything below this note describes the 5.8.2 build.
 
 ---
 

@@ -1,0 +1,583 @@
+// ============================================================================
+//  DrelayNativeProbe.cpp -- the N1 probe: what native API is called per frame,
+//  from where, and how often.
+//
+//  WHY THIS EXISTS
+//  ---------------
+//  PLAN-NATIVE-HOOK.md §3.2 bets the whole program on one hypothesis: a foreign
+//  frame placed *inside a native transition* is legal for the AOT collector, while
+//  a detour on an AOT function is not.  The first thing that hypothesis needs is a
+//  frame: a native API call that happens once per tick, whose return address is
+//  inside the game's frame loop.  N1 calls for the cheapest possible instrument --
+//  hook the APIs, log where they were called from, for one minute of play.
+//
+//  That is this DLL, and it is deliberately the simplest thing that can answer:
+//
+//    * it does NOT use MinHook and does NOT patch function bodies.  It rewrites the
+//      game module's own **import address table** entry for a watched function, so
+//      one 8-byte store intercepts every caller of that import in that module and
+//      nothing else in the process is affected.  A P/Invoke to kernel32 is exactly
+//      the native transition §3.2 wants to sit inside, so the anchor and the
+//      mechanism are the same thing here;
+//    * the hot path is a counter and a fixed-size site table: no allocation, no
+//      file I/O, no locks, no calls into the game.  A probe that perturbs the frame
+//      it is measuring would answer the wrong question;
+//    * a worker thread writes a snapshot every few seconds, so the 60 Hz cadence is
+//      visible in the log as a rate rather than as a total;
+//    * the first few `WSASend`/`WSARecv` calls are hex-dumped, because §3.2 also
+//      wants "the exact bytes the client sends this frame".
+//
+//  It is not the hook.  It never calls into the game, never reads game memory, and
+//  restores every slot it changed when it is unloaded.
+//
+//  USAGE
+//  -----
+//    DRELAY_PROBE_LOG=<path>        where to write (default: <dll dir>\probe.log)
+//    DRELAY_PROBE_SECONDS=<n>       how long to run before writing a final snapshot
+//                                   and unhooking (default 60; 0 = until unloaded)
+//    DRELAY_PROBE_PAYLOADS=<n>      how many send payloads to hex-dump (default 8)
+//
+//  Every call logs the return address as an **RVA** (minus the main module base) so
+//  it can be fed straight to `hook/tools/native/nmap.py at`.
+// ============================================================================
+
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <intrin.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifndef DRELAY_PROBE_MAX_ANCHORS
+#define DRELAY_PROBE_MAX_ANCHORS 24
+#endif
+#define MAX_SITES 64
+#define SITE_NAME 48
+
+// ---------------------------------------------------------------------------
+//  The watched set.  Order is ABI: `id` is the row in the log and the index into
+//  `g_anchors`, so it must never be reordered, only appended.
+// ---------------------------------------------------------------------------
+enum
+{
+    A_QPC = 0,
+    A_QPF,
+    A_SLEEP,
+    A_SLEEPEX,
+    A_SWITCH,
+    A_TICK64,
+    A_FILETIME,
+    A_WSASEND,
+    A_WSARECV,
+    A_SEND,
+    A_RECV,
+    A_SELECT,
+    A_COUNT
+};
+
+typedef struct
+{
+    const char* module;      // as imported ("KERNEL32.dll")
+    const char* symbol;      // as imported
+    const char* label;       // what the log calls it
+    void*       replacement; // our trampoline
+    void*       original;    // the real function, resolved by GetProcAddress
+    void**      slot;        // the IAT entry we rewrote (null when not found)
+    void*       saved;       // the value that was there
+    char        name[64];    // "KERNEL32!QueryPerformanceCounter"
+} Anchor;
+
+typedef struct
+{
+    unsigned long long rva;
+    long long          hits;
+} Site;
+
+static Anchor g_anchors[A_COUNT] =
+{
+    { "KERNEL32.dll", "QueryPerformanceCounter",   "qpc",    0, 0, 0, 0, "" },
+    { "KERNEL32.dll", "QueryPerformanceFrequency", "qpf",    0, 0, 0, 0, "" },
+    { "KERNEL32.dll", "Sleep",                     "sleep",  0, 0, 0, 0, "" },
+    { "KERNEL32.dll", "SleepEx",                   "sleepex",0, 0, 0, 0, "" },
+    { "KERNEL32.dll", "SwitchToThread",            "switch", 0, 0, 0, 0, "" },
+    { "KERNEL32.dll", "GetTickCount64",            "tick64", 0, 0, 0, 0, "" },
+    { "KERNEL32.dll", "GetSystemTimeAsFileTime",   "ftime",  0, 0, 0, 0, "" },
+    { "WS2_32.dll",   "WSASend",                    "wsasend",0, 0, 0, 0, "" },
+    { "WS2_32.dll",   "WSARecv",                    "wsarecv",0, 0, 0, 0, "" },
+    { "WS2_32.dll",   "send",                       "send",   0, 0, 0, 0, "" },
+    { "WS2_32.dll",   "recv",                       "recv",   0, 0, 0, 0, "" },
+    { "WS2_32.dll",   "select",                     "select", 0, 0, 0, 0, "" },
+};
+
+// ---------------------------------------------------------------------------
+//  Shared state.  Everything the hot path touches is preallocated and atomic:
+//  the probe runs inside somebody else's frame and must not be able to fail.
+// ---------------------------------------------------------------------------
+static volatile LONG  g_running = 0;
+static HANDLE         g_thread = NULL;
+static HANDLE         g_log = INVALID_HANDLE_VALUE;
+static HMODULE        g_main = NULL;
+static unsigned long long g_base = 0;
+static volatile LONG  g_done = 0;
+static unsigned long long g_qpc_start = 0;
+static double         g_qpf = 1.0;
+static volatile LONG64 g_hits[A_COUNT];
+static Site           g_sites[A_COUNT][MAX_SITES];
+static LONG           g_nsites[A_COUNT];
+static volatile LONG  g_dumped[A_COUNT];      // how many payload hexdumps written
+static LONG           g_payload_limit = 8;    // per anchor
+
+// ---------------------------------------------------------------------------
+//  The anchor record: one entry per observed return address per function.
+//  Deliberately lock-free-ish: a racy increment of a 64-bit counter is fine for a
+//  probe whose answer is "about 60 per second", and a lock on the frame path is
+//  not.
+// ---------------------------------------------------------------------------
+static void Note(unsigned int id, void* ret)
+{
+    unsigned long long rva = 0;
+    LONG n, i;
+
+    if (g_base && (unsigned long long)ret > g_base)
+        rva = (unsigned long long)ret - g_base;
+
+    InterlockedIncrement64(&g_hits[id]);
+
+    n = g_nsites[id];
+    for (i = 0; i < n; i++)
+    {
+        if (g_sites[id][i].rva == rva)
+        {
+            InterlockedIncrement64(&g_sites[id][i].hits);
+            return;
+        }
+    }
+    if (n < MAX_SITES)
+    {
+        // A slot is claimed by the first thread to reach this index; a second
+        // thread racing for the same index overwrites an empty slot, which loses
+        // one observation rather than corrupting anything.
+        LONG claimed = InterlockedCompareExchange(&g_nsites[id], n + 1, n);
+        if (claimed == n)
+        {
+            g_sites[id][n].rva = rva;
+            g_sites[id][n].hits = 1;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+//  The trampolines.  One per signature, because the replacement must be
+//  call-compatible with what the game expects to reach; `_ReturnAddress()` is the
+//  address *in the game* to log, and it is exact rather than a stack walk.
+// ---------------------------------------------------------------------------
+typedef BOOL  (WINAPI *FnQpc)(LARGE_INTEGER*);
+typedef BOOL  (WINAPI *FnQpf)(LARGE_INTEGER*);
+typedef void  (WINAPI *FnSleep)(DWORD);
+typedef DWORD (WINAPI *FnSleepEx)(DWORD, BOOL);
+typedef BOOL  (WINAPI *FnSwitch)(void);
+typedef ULONGLONG (WINAPI *FnTick64)(void);
+typedef void  (WINAPI *FnFileTime)(LPFILETIME);
+typedef int   (WSAAPI *FnWSASend)(SOCKET, LPWSABUF, DWORD, LPDWORD, DWORD,
+                                  LPWSAOVERLAPPED, LPWSAOVERLAPPED_COMPLETION_ROUTINE);
+typedef int   (WSAAPI *FnWSARecv)(SOCKET, LPWSABUF, DWORD, LPDWORD, LPDWORD,
+                                  LPWSAOVERLAPPED, LPWSAOVERLAPPED_COMPLETION_ROUTINE);
+typedef int   (WSAAPI *FnSendRecv)(SOCKET, const char*, int, int);
+
+static void DumpPayload(unsigned int id, const char* what, const char* buf, int len)
+{
+    char line[256];
+    int  i, n;
+    char hex[3 * 32 + 1];
+    static const char* digits = "0123456789abcdef";
+
+    if (InterlockedIncrement(&g_dumped[id]) > g_payload_limit) return;
+    n = len > 32 ? 32 : len;
+    for (i = 0; i < n; i++)
+    {
+        unsigned char c = (unsigned char)buf[i];
+        hex[i * 3 + 0] = digits[c >> 4];
+        hex[i * 3 + 1] = digits[c & 15];
+        hex[i * 3 + 2] = ' ';
+    }
+    hex[n * 3 ? n * 3 - 1 : 0] = 0;
+    _snprintf_s(line, sizeof line, _TRUNCATE,
+                "  payload %s len=%d hex=%s\n", what, len, hex);
+    // The dump is off the hot path in practice (the first few calls only), and a
+    // write during the first frames is acceptable for the bytes' sake.  It is
+    // serialised against the snapshot writer by the same file handle.
+    DWORD written = 0;
+    WriteFile(g_log, line, (DWORD)strlen(line), &written, NULL);
+}
+
+static void Payload(unsigned int id, const char* what, const char* buf, int len)
+{
+    if (g_log == INVALID_HANDLE_VALUE || len <= 0 || buf == NULL) return;
+    if (InterlockedCompareExchange(&g_dumped[id], 0, 0) >= g_payload_limit) return;
+    DumpPayload(id, what, buf, len);
+}
+
+extern "C" BOOL WINAPI Probe_Qpc(LARGE_INTEGER* out)
+{
+    Note(A_QPC, _ReturnAddress());
+    return ((FnQpc)g_anchors[A_QPC].original)(out);
+}
+
+extern "C" BOOL WINAPI Probe_Qpf(LARGE_INTEGER* out)
+{
+    Note(A_QPF, _ReturnAddress());
+    return ((FnQpf)g_anchors[A_QPF].original)(out);
+}
+
+extern "C" void WINAPI Probe_Sleep(DWORD ms)
+{
+    Note(A_SLEEP, _ReturnAddress());
+    ((FnSleep)g_anchors[A_SLEEP].original)(ms);
+}
+
+extern "C" DWORD WINAPI Probe_SleepEx(DWORD ms, BOOL alertable)
+{
+    Note(A_SLEEPEX, _ReturnAddress());
+    return ((FnSleepEx)g_anchors[A_SLEEPEX].original)(ms, alertable);
+}
+
+extern "C" BOOL WINAPI Probe_Switch(void)
+{
+    Note(A_SWITCH, _ReturnAddress());
+    return ((FnSwitch)g_anchors[A_SWITCH].original)();
+}
+
+extern "C" ULONGLONG WINAPI Probe_Tick64(void)
+{
+    Note(A_TICK64, _ReturnAddress());
+    return ((FnTick64)g_anchors[A_TICK64].original)();
+}
+
+extern "C" void WINAPI Probe_FileTime(LPFILETIME out)
+{
+    Note(A_FILETIME, _ReturnAddress());
+    ((FnFileTime)g_anchors[A_FILETIME].original)(out);
+}
+
+extern "C" int WSAAPI Probe_WSASend(SOCKET s, LPWSABUF bufs, DWORD count,
+                                    LPDWORD sent, DWORD flags,
+                                    LPWSAOVERLAPPED ov, LPWSAOVERLAPPED_COMPLETION_ROUTINE cb)
+{
+    Note(A_WSASEND, _ReturnAddress());
+    if (bufs && count && bufs[0].buf && bufs[0].len)
+        Payload(A_WSASEND, "wsasend", bufs[0].buf, (int)bufs[0].len);
+    return ((FnWSASend)g_anchors[A_WSASEND].original)(s, bufs, count, sent, flags, ov, cb);
+}
+
+extern "C" int WSAAPI Probe_WSARecv(SOCKET s, LPWSABUF bufs, DWORD count,
+                                    LPDWORD recvd, LPDWORD flags,
+                                    LPWSAOVERLAPPED ov, LPWSAOVERLAPPED_COMPLETION_ROUTINE cb)
+{
+    Note(A_WSARECV, _ReturnAddress());
+    return ((FnWSARecv)g_anchors[A_WSARECV].original)(s, bufs, count, recvd, flags, ov, cb);
+}
+
+extern "C" int WSAAPI Probe_Send(SOCKET s, const char* buf, int len, int flags)
+{
+    Note(A_SEND, _ReturnAddress());
+    Payload(A_SEND, "send", buf, len);
+    return ((FnSendRecv)g_anchors[A_SEND].original)(s, buf, len, flags);
+}
+
+extern "C" int WSAAPI Probe_Recv(SOCKET s, char* buf, int len, int flags)
+{
+    Note(A_RECV, _ReturnAddress());
+    return ((FnSendRecv)g_anchors[A_RECV].original)(s, buf, len, flags);
+}
+
+extern "C" int WSAAPI Probe_Select(int nfds, fd_set* rd, fd_set* wr, fd_set* ex,
+                                   const struct timeval* tv)
+{
+    Note(A_SELECT, _ReturnAddress());
+    // select's real prototype takes fd_set*, and the import table entry has the
+    // same shape; the direct call keeps the compiler from inventing a thunk.
+    return ((int (WSAAPI*)(int, fd_set*, fd_set*, fd_set*, const struct timeval*))
+            g_anchors[A_SELECT].original)(nfds, rd, wr, ex, tv);
+}
+
+// ---------------------------------------------------------------------------
+//  IAT rewriting.  The module's import table is walked by hand rather than by
+//  pattern-matching a known RVA, so the probe works on any build of the image and
+//  does not need a pin (PLAN-NATIVE-HOOK.md §3.3: derive, do not pin).
+// ---------------------------------------------------------------------------
+static void HookModuleIat(HMODULE module)
+{
+    BYTE* base = (BYTE*)module;
+    IMAGE_DOS_HEADER* dos = (IMAGE_DOS_HEADER*)base;
+    IMAGE_NT_HEADERS* nt;
+    IMAGE_DATA_DIRECTORY* dir;
+    IMAGE_IMPORT_DESCRIPTOR* desc;
+    int  i;
+    DWORD oldProtect;
+
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return;
+    nt = (IMAGE_NT_HEADERS*)(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return;
+    dir = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!dir->VirtualAddress) return;
+
+    for (desc = (IMAGE_IMPORT_DESCRIPTOR*)(base + dir->VirtualAddress);
+         desc->Name; desc++)
+    {
+        const char* dll = (const char*)(base + desc->Name);
+        IMAGE_THUNK_DATA* thunk = (IMAGE_THUNK_DATA*)(base + (desc->OriginalFirstThunk
+                                                              ? desc->OriginalFirstThunk
+                                                              : desc->FirstThunk));
+        IMAGE_THUNK_DATA* iat = (IMAGE_THUNK_DATA*)(base + desc->FirstThunk);
+
+        for (; thunk->u1.AddressOfData; thunk++, iat++)
+        {
+            const char* symbol;
+            if (thunk->u1.Ordinal & IMAGE_ORDINAL_FLAG) continue;
+            symbol = (const char*)(base + thunk->u1.AddressOfData) + 2;  // skip hint
+
+            for (i = 0; i < A_COUNT; i++)
+            {
+                if (g_anchors[i].slot) continue;
+                if (_stricmp(dll, g_anchors[i].module) != 0) continue;
+                if (strcmp(symbol, g_anchors[i].symbol) != 0) continue;
+
+                g_anchors[i].original = (void*)iat->u1.Function;
+                if (!g_anchors[i].original) continue;
+                if (VirtualProtect(iat, sizeof(void*), PAGE_READWRITE, &oldProtect))
+                {
+                    g_anchors[i].slot  = (void**)iat;
+                    g_anchors[i].saved = (void*)iat->u1.Function;
+                    iat->u1.Function   = (ULONGLONG)g_anchors[i].replacement;
+                    VirtualProtect(iat, sizeof(void*), oldProtect, &oldProtect);
+                }
+            }
+        }
+    }
+}
+
+static void UnhookAll(void)
+{
+    int i;
+    for (i = 0; i < A_COUNT; i++)
+    {
+        DWORD oldProtect;
+        if (!g_anchors[i].slot) continue;
+        if (VirtualProtect(g_anchors[i].slot, sizeof(void*), PAGE_READWRITE, &oldProtect))
+        {
+            *g_anchors[i].slot = g_anchors[i].saved;
+            VirtualProtect(g_anchors[i].slot, sizeof(void*), oldProtect, &oldProtect);
+        }
+        g_anchors[i].slot = NULL;
+    }
+}
+
+// ---------------------------------------------------------------------------
+//  The writer.  A snapshot is a rate, not a total: `+N/s` over the interval is
+//  what says "this is called once per frame" or "once per process".
+// ---------------------------------------------------------------------------
+static void WriteLiteral(const char* s)
+{
+    DWORD written = 0;
+    WriteFile(g_log, s, (DWORD)strlen(s), &written, NULL);
+}
+
+static void Snapshot(double elapsed, double interval)
+{
+    char line[512];
+    int  i, j;
+
+    _snprintf_s(line, sizeof line, _TRUNCATE,
+                "== t=%.1fs (interval %.1fs) ==\n", elapsed, interval);
+    WriteLiteral(line);
+
+    for (i = 0; i < A_COUNT; i++)
+    {
+        LONGLONG hits = g_hits[i];
+        LONG n = g_nsites[i];
+        if (!g_anchors[i].slot && hits == 0) continue;
+        _snprintf_s(line, sizeof line, _TRUNCATE,
+                    "%-8s %-34s %s hits=%lld rate=%.1f/s sites=%ld\n",
+                    g_anchors[i].label, g_anchors[i].name,
+                    g_anchors[i].slot ? "hooked" : "seen  ",
+                    hits, interval > 0 ? (double)hits / interval : 0.0, n);
+        WriteLiteral(line);
+        for (j = 0; j < n && j < 8; j++)
+        {
+            _snprintf_s(line, sizeof line, _TRUNCATE,
+                        "    site 0x%llx  hits=%lld\n",
+                        g_sites[i][j].rva, g_sites[i][j].hits);
+            WriteLiteral(line);
+        }
+    }
+    WriteLiteral("\n");
+}
+
+static DWORD WINAPI WriterThread(LPVOID param)
+{
+    LARGE_INTEGER now, freq;
+    unsigned long long last;
+    unsigned long long started;
+    unsigned long long limit = (unsigned long long)(ULONG_PTR)param;
+    char  header[512];
+    char  line[512];
+    int    i;
+
+    (void)param;
+    QueryPerformanceFrequency(&freq);
+    g_qpf = (double)freq.QuadPart;
+
+    // The module base is read once: every logged address is an RVA, because that
+    // is what `nmap.py at` takes, and ASLR makes the live VA useless to it.
+    g_main = GetModuleHandle(NULL);
+    g_base = (unsigned long long)g_main;
+
+    for (i = 0; i < A_COUNT; i++)
+    {
+        _snprintf_s(g_anchors[i].name, sizeof g_anchors[i].name, _TRUNCATE,
+                    "%s!%s", g_anchors[i].module, g_anchors[i].symbol);
+    }
+
+    HookModuleIat(g_main);
+
+    _snprintf_s(header, sizeof header, _TRUNCATE,
+                "drelay native probe\n"
+                "  pid=%lu module=%s base=0x%llx\n"
+                "  clock=%.0f Hz, snapshot every %.0fs, limit %llu s\n"
+                "  anchors: ",
+                (unsigned long)GetCurrentProcessId(), "", g_base, g_qpf,
+                5.0, limit);
+    WriteLiteral(header);
+    {
+        char list[256] = "";
+        for (i = 0; i < A_COUNT; i++)
+        {
+            if (!g_anchors[i].slot) continue;
+            strncat_s(list, sizeof list, g_anchors[i].label, _TRUNCATE);
+            strncat_s(list, sizeof list, " ", _TRUNCATE);
+        }
+        if (list[0] == 0) strcpy_s(list, sizeof list, "(none found in the IAT)");
+        _snprintf_s(line, sizeof line, _TRUNCATE, "%s\n\n", list);
+        WriteLiteral(line);
+    }
+
+    QueryPerformanceCounter(&now);
+    started = (unsigned long long)now.QuadPart;
+    last = started;
+    g_qpc_start = started;
+
+    for (;;)
+    {
+        double elapsed, interval;
+        Sleep(5000);
+        QueryPerformanceCounter(&now);
+        elapsed = ((double)((unsigned long long)now.QuadPart - started)) / g_qpf;
+        interval = ((double)((unsigned long long)now.QuadPart - last)) / g_qpf;
+        last = (unsigned long long)now.QuadPart;
+        Snapshot(elapsed, interval);
+        if (limit && elapsed >= (double)limit) break;
+        if (!g_running) break;
+        // A snapshot's rate is per interval; the counters are cumulative, so the
+        // next line's rate is computed over the same interval -- see Snapshot.
+        for (i = 0; i < A_COUNT; i++) g_hits[i] = 0;
+        for (i = 0; i < A_COUNT; i++)
+        {
+            LONG n = g_nsites[i], j;
+            for (j = 0; j < n; j++) g_sites[i][j].hits = 0;
+        }
+    }
+
+    UnhookAll();
+    WriteLiteral("== probe finished, every slot restored ==\n");
+    g_running = 0;
+    InterlockedExchange(&g_done, 1);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+//  Entry points.
+// ---------------------------------------------------------------------------
+static void Start(void)
+{
+    char path[MAX_PATH * 2];
+    DWORD n;
+    unsigned long long seconds;
+
+    g_anchors[A_QPC].replacement    = (void*)&Probe_Qpc;
+    g_anchors[A_QPF].replacement    = (void*)&Probe_Qpf;
+    g_anchors[A_SLEEP].replacement  = (void*)&Probe_Sleep;
+    g_anchors[A_SLEEPEX].replacement= (void*)&Probe_SleepEx;
+    g_anchors[A_SWITCH].replacement = (void*)&Probe_Switch;
+    g_anchors[A_TICK64].replacement = (void*)&Probe_Tick64;
+    g_anchors[A_FILETIME].replacement = (void*)&Probe_FileTime;
+    g_anchors[A_WSASEND].replacement= (void*)&Probe_WSASend;
+    g_anchors[A_WSARECV].replacement= (void*)&Probe_WSARecv;
+    g_anchors[A_SEND].replacement   = (void*)&Probe_Send;
+    g_anchors[A_RECV].replacement   = (void*)&Probe_Recv;
+    g_anchors[A_SELECT].replacement = (void*)&Probe_Select;
+
+    n = GetEnvironmentVariableA("DRELAY_PROBE_LOG", path, sizeof path);
+    if (n == 0 || n >= sizeof path)
+    {
+        char self[MAX_PATH];
+        char* slash;
+        GetModuleFileNameA(NULL, self, sizeof self);
+        slash = strrchr(self, '\\');
+        if (slash) *(slash + 1) = 0; else self[0] = 0;
+        _snprintf_s(path, sizeof path, _TRUNCATE, "%sdrelay-native-probe.log", self);
+    }
+    g_log = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ, NULL,
+                        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (g_log == INVALID_HANDLE_VALUE) return;
+
+    seconds = 60;
+    {
+        char tmp[32];
+        if (GetEnvironmentVariableA("DRELAY_PROBE_SECONDS", tmp, sizeof tmp) > 0)
+            seconds = _strtoui64(tmp, NULL, 10);
+        if (GetEnvironmentVariableA("DRELAY_PROBE_PAYLOADS", tmp, sizeof tmp) > 0)
+        {
+            long v = atol(tmp);
+            if (v >= 0 && v < 1000) g_payload_limit = v;
+        }
+    }
+
+    g_running = 1;
+    g_thread = CreateThread(NULL, 0, WriterThread, (LPVOID)(ULONG_PTR)seconds, 0, NULL);
+    if (g_thread) SetThreadPriority(g_thread, THREAD_PRIORITY_BELOW_NORMAL);
+}
+
+BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
+{
+    (void)reserved;
+    if (reason == DLL_PROCESS_ATTACH)
+    {
+        // Nothing but a flag and a thread here: the loader lock is held, so the
+        // IAT walk -- which needs the import table of a module that may not be
+        // fully initialised yet -- is done by the worker thread instead.
+        DisableThreadLibraryCalls(instance);
+        Start();
+    }
+    else if (reason == DLL_PROCESS_DETACH)
+    {
+        // `reserved != NULL` means the process is exiting: touching the IAT then
+        // is pointless and can fault in the middle of process teardown.
+        if (!reserved)
+        {
+            g_running = 0;
+            if (g_thread)
+            {
+                WaitForSingleObject(g_thread, 2000);
+                CloseHandle(g_thread);
+                g_thread = NULL;
+            }
+            UnhookAll();
+        }
+        if (g_log != INVALID_HANDLE_VALUE) CloseHandle(g_log);
+        g_log = INVALID_HANDLE_VALUE;
+    }
+    return TRUE;
+}

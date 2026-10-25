@@ -1,8 +1,11 @@
 # Plan — the native hook: an AOT image, and what can still be recovered from it
 
 **Date opened:** 2026-10-25. **Applies to:** the installed 5.8.3 build measured in §1
-(`DarzasDominionGame.exe`, NativeAOT). **Status: plan, not started.** Nothing in this document has
-been built.
+(`DarzasDominionGame.exe`, NativeAOT). **Status: plan, and N0 is measured.** The workbench
+(`hook/tools/native/`), the launch question and the metadata census are answered and reproducible
+one command at a time ([NATIVE-MAP.md](NATIVE-MAP.md)); the N1 probe is built and self-tested
+offline but has **not** run against the game, so Gate 1 is untouched. Nothing in this document
+has been built into the hook.
 
 **Read with:** [HOOK-ARCHITECTURE.md](HOOK-ARCHITECTURE.md) §6 (the gate this plan has to replace),
 [CLIENT-FINDINGS.md](CLIENT-FINDINGS.md) (the 5.8.2 client semantics every spike below re-verifies),
@@ -63,7 +66,7 @@ Everything in this table was read off the installed 5.8.3 build on 2026-10-25. R
 | reflectable member names | **present** — `Prefs`, `EnableAimbot`, `AimbotPriorityMode`, `EnemyData`, `DungeonType`, `Nexus*`, `ProjectileCount` | string census |
 | imports | 206 `KERNEL32` (incl. `QueryPerformanceCounter`, `Sleep`, `VirtualProtect`, `LoadLibraryExW`), 29 `WS2_32` (incl. `WSASend`, `WSARecv`, `WSASocketW`), 37 `ADVAPI32` | import table |
 | graphics | the exe imports **no** dxgi/d3d12; `mgruntime-dx12.dll` imports `dxgi!CreateDXGIFactory2` + 3 `d3d12` functions | import tables |
-| direct launch | `DarzasDominionGame.exe` alone **exits with code 0**; `steam://rungameid/1895130` starts it normally | measured |
+| direct launch | `DarzasDominionGame.exe` alone **exits with code 0**; `steam://rungameid/1895130` starts it normally | measured — **and corrected in N0.4: that 0 is a *launcher's* exit code.** The image is two-stage: stage 1 `CreateProcessW`s an identical second copy, returns 0 after ~1.1 s, and the copy is the game. An appid is needed (`steam_appid.txt` in the **working directory**, or `SteamAppId` in the environment); `steam_api64` is loaded at runtime, not imported. See [NATIVE-MAP.md](NATIVE-MAP.md) §N0.4 |
 | the old IL dump | survives at `hook/work/probe-api/World.il` — 89 MB, 2.22 M lines, 3 584 classes, 23 953 methods — but its method bodies are **control-flow obfuscated** (`switch` dispatcher + `xor` against `hehe…`), and its 1 027 `ldstr` literals are blank in this dump | measured |
 
 Two readings of that last row matter for everything below:
@@ -153,7 +156,7 @@ be more convenient:
 
 | what we need | native anchor | what it gives |
 |---|---|---|
-| a frame tick | `QueryPerformanceCounter` (called by the tick loop) and `DXGI Present` (via `mgruntime-dx12`'s `CreateDXGIFactory2`) | per-frame callback + a return address **inside** the AOT frame loop |
+| a frame tick | `QueryPerformanceCounter` — **doubtful: N0.2 measured only five readers, all runtime infrastructure**; hook the timing helper at `0x16589b2`, `Sleep`/`SleepEx`, `GetTickCount64` and the send path together and let the cadence decide — and `DXGI Present` (via `mgruntime-dx12`'s `CreateDXGIFactory2`) | per-frame callback + a return address **inside** the AOT frame loop |
 | the movement we send | `WSASend` | the exact bytes the client sends this frame, with a call stack into the game's net layer |
 | the world as the server sees it | `WSARecv` / completion | spawns, movements, health — the relay's own view |
 | the client's own input | `GetCursorPos`/`GetKeyboardState`/`GetRawInputData`, imported by **`mgruntime-dx12.dll`** (not by the exe); `dinput8.dll` is also loaded | the value the movement law is about to consume |
@@ -435,13 +438,20 @@ N4 and N5 may run in parallel with N3 once N2 closes — they share only the pla
 
 ## 9. The first three actions
 
-1. **N0.** Stand up `hook/tools/native/` on iced-x86 and import the image into Ghidra headless;
-   measure. No game involved.
-2. **The 30-minute probe.** Inject a DLL that hooks `QueryPerformanceCounter` and `WSASend` and logs
-   return addresses for one minute of play. This single run answers whether the anchor strategy is
-   real, and it is the cheapest experiment in the plan.
-3. **N0.4.** Settle the launch question — why the exe exits with code 0 on direct launch — because it
-   decides whether the injection path is "start it ourselves" or "wait for Steam".
+1. **N0 — done.** `hook/tools/native/` is built on iced-x86 (a full cross-reference scan of the
+   7.1 M-instruction image takes 17 s and answers `nmap at|callers|callees|blocks|disasm`), the
+   plan's §1 table is one command, and the metadata container is parsed: 76 assemblies, 7 388 types,
+   2 298 of them the game's own. Ghidra is deliberately **not** installed: the iced path answers
+   every N0 question. Results: [NATIVE-MAP.md](NATIVE-MAP.md) §N0.1–§N0.3.
+2. **The 30-minute probe — built, not yet flown.** `hook/tools/native/N1Probe/` is the probe DLL and
+   its synthetic host; `Test-Probe.ps1` passes 11/11 offline. It watches QPC **and** `Sleep`,
+   `SleepEx`, `GetTickCount64`, the send path, because N0.2 found QPC's five readers are all runtime
+   infrastructure. The live minute — inject, play, read the rate — is the outstanding step and the
+   first half of Gate 1.
+3. **N0.4 — done.** See [NATIVE-MAP.md](NATIVE-MAP.md) §N0.4: the exit-0 question is answered (a
+   self-relaunching launcher, not the game), the injector is built and passes its synthetic test, and
+   the hazard that a naive name-match injection lands in stage 1 — and loses the hook a second later
+   — is measured and fixed (`--settle 2000`). The Steam launch is the supported path.
 
 If (2) produces AOT return addresses with plausible frame cadence, Gate 1 is one torture loop away,
 and the program is worth starting.

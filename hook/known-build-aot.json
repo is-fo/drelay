@@ -1,0 +1,66 @@
+{
+  "_what_this_is": "The calibration record PLAN-NATIVE-HOOK.md section 3.3 replaces the old IL-hash pin with: the exe's hash, the date it was measured, and the facts a derivation produced against it. It is written by a run that DERIVED its answers, not by a human editing numbers into a file. A build whose hash differs is named as new rather than silently mis-read; `Test-NativeTools.ps1` skips the pinned numbers on a different build instead of failing them.",
+  "_status": "opened by N0 (the static workbench), 2026-10-25. No offset has been derived yet: every entry under `derived` is null, which is the honest state of a plan whose spikes have not run.",
+  "image": {
+    "name": "DarzasDominionGame.exe",
+    "size": 94584320,
+    "sha256": "ddc65ad6779760421f1dddcd814f30876a22ff42139e06058e63464ab4372188",
+    "measured": "2026-10-25",
+    "path_measured_on": "E:\\SteamLibrary\\steamapps\\common\\Darza's Dominion\\DarzasDominionGame.exe"
+  },
+  "steam": {
+    "appid": "1895130",
+    "buildid": "26186040",
+    "last_updated": "2026-10-25",
+    "game_version": "5.8.3"
+  },
+  "facts": {
+    "_source": "`python hook/tools/native/nmap.py info` and `size-hist`; each one is a check in `hook/tools/Test-NativeTools.ps1`",
+    "toolchain": "NativeAOT, net10.0-windows7.0, win-x64",
+    "clr_header": "absent (data directory 14 is 0/0)",
+    "preferred_base": 5368709120,
+    "image_size": 95137792,
+    "sections": {
+      ".text": 23986808,
+      ".rdata": 65451196,
+      ".data": 2381800,
+      ".pdata": 1581180,
+      ".rsrc": 372812,
+      ".reloc": 1342464
+    },
+    "runtime_functions": 131765,
+    "median_function_bytes": 73,
+    "exports": 39,
+    "imports": {
+      "ADVAPI32.dll": 37,
+      "KERNEL32.dll": 206,
+      "WS2_32.dll": 29,
+      "USER32.dll": 1
+    },
+    "guard_flags": 256,
+    "guard_cf_function_table": 0,
+    "guard_cf_function_count": 0
+  },
+  "anchors": {
+    "_what_this_is": "Import-table slots of the native APIs the plan proposes to detour, as RVAs. These are static facts of the image and are safe to pin; what they LEAD to is a derivation and is not pinned here.",
+    "KERNEL32!QueryPerformanceCounter": 23995912,
+    "WS2_32!WSASend": 23996848,
+    "WS2_32!WSARecv": 23996840
+  },
+  "derived": {
+    "_what_this_is": "The answers a spike derives, filled in by the spike that derives them. A self-check that has not been written is null, not true.",
+    "frame_tick": null,
+    "derived_update": null,
+    "player_object": null,
+    "player_offsets": null,
+    "world_container": null,
+    "input_struct": null,
+    "collision_grid": null
+  },
+  "self_checks": {
+    "_what_this_is": "The named checks a derivation must pass before anything is written to the game (PLAN-NATIVE-HOOK.md section 3.3, N6). Named here so a spike cannot quietly add an unvalidated fact. None is implemented yet.",
+    "position_agrees_with_gmmove_0.01": "not implemented",
+    "health_agrees_with_gmhealthupdate": "not implemented",
+    "grid_dimensions_match_gmmapinfo": "not implemented"
+  }
+}
