@@ -1,7 +1,8 @@
 # Plan — the native hook: an AOT image, and what can still be recovered from it
 
-**Date opened:** 2026-10-25. **Branch:** `feat/autofarm` (the plan itself is branch-neutral).
-**Status: plan, not started.** Nothing in this document has been built.
+**Date opened:** 2026-10-25. **Applies to:** the installed 5.8.3 build measured in §1
+(`DarzasDominionGame.exe`, NativeAOT). **Status: plan, not started.** Nothing in this document has
+been built.
 
 **Read with:** [HOOK-ARCHITECTURE.md](HOOK-ARCHITECTURE.md) §6 (the gate this plan has to replace),
 [CLIENT-FINDINGS.md](CLIENT-FINDINGS.md) (the 5.8.2 client semantics every spike below re-verifies),
@@ -34,7 +35,6 @@ native image, using dynamic anchors and the relay as ground truth?** The honest 
 | Can we still read enemies, projectiles, the grid? | Unknown. Projectiles are the hardest and are the dodge's prerequisite. Spike **N3**. |
 | Can we still steer? | Probably, by writing the same input fields. The old actuator's evidence protocol carries over unchanged. Spike **N4**. |
 | Does the decision code survive? | Yes, as source — ≈420 KB of pure-data C# that never touches game types. Where it *runs* is Spike **N5**. |
-| Effort, if every gate passes | **7–11 focused engineer-weeks.** If N2 fails, it stops there, ~3 weeks in. |
 
 Two things this plan will not do: pretend the old IL-hash gate still exists (§3.3), and promise a
 detour mechanism before it has been measured against the AOT collector (N1, the second-largest risk).
@@ -145,7 +145,7 @@ So do not put our frame on an AOT stack at all. Every anchor in this plan is a *
 calls from managed code through a P/Invoke**. At that instant the thread is already in a transition
 the collector understands, and a foreign frame *inside* the native call is — **hypothesis** — legal.
 That hypothesis is N1, and it is the program's first gate. If it is false there is a fallback
-worth one day (hook only threads the collector treats as foreign, e.g. the render thread), and after
+worth trying (hook only threads the collector treats as foreign, e.g. the render thread), and after
 that the program stops.
 
 This is also why the plan anchors on APIs rather than on game code even where a game function would
@@ -187,7 +187,7 @@ Each spike states its question, the method, the deliverable, the **exit criterio
 "answered") and the **kill criterion** (what makes the program stop or re-scope). Effort is one
 focused engineer.
 
-### N0 — workbench: the image becomes readable (2–3 days)
+### N0 — workbench: the image becomes readable
 
 **Question:** can a function be named, xref'd and disassembled reproducibly, offline?
 
@@ -201,7 +201,7 @@ focused engineer.
   containing function (from `.pdata`), its callers and callees (from xrefs), and its basic blocks.
 - **N0.3 metadata blob.** Locate and parse the NativeAOT reflection metadata the census already
   found (`Prefs`, `EnableAimbot`, `EnemyData`, …): which types and members survive, and is any of
-  them on our list? A free anchor or a dead end, either way answered in a day.
+  them on our list? A free anchor or a dead end, either way answered cheaply.
 - **N0.4 launch and injection.** Explain the observed **exit code 0** on direct launch; confirm that
   Steam-launched injection works (poll for the process, `CreateRemoteThread` + `LoadLibraryW`). No
   early-injection requirement exists any more — the old "before `Main`" constraint died with the JIT
@@ -211,9 +211,9 @@ focused engineer.
 skeleton, and a note on the metadata result.
 **Exit:** "what calls this address / what does this function look like" answered reproducibly, and
 the game accepting a late `LoadLibraryW` injection.
-**Kill:** none — timeboxed at three days; Ghidra being unusable only changes N0.1's tool.
+**Kill:** none — Ghidra being unusable only changes N0.1's tool.
 
-### N1 — the frame, and whether a foreign frame survives the AOT collector (1 week)
+### N1 — the frame, and whether a foreign frame survives the AOT collector
 
 **Question:** can we run our own code at 50–60 Hz inside the game's process without the collector
 killing it, and did we find the real frame loop?
@@ -240,7 +240,7 @@ matches the relay's frame window; the derived `Update` identified by three indep
 **Kill:** if *every* variant — including a detour that only reads memory and returns — dies in the
 collector, and the render-thread fallback also dies, the program stops here.
 
-### N2 — the player (1–2 weeks) — **the decisive gate**
+### N2 — the player — **the decisive gate**
 
 **Question:** can the player object and its field offsets be recovered without symbols, with enough
 certainty to write to them?
@@ -266,10 +266,11 @@ Method, in the order that fails cheapest:
 **Exit:** 10 minutes of live play in which the snapshot's position agrees with the relay's `GmMove`
 within 0.01 units on ≥95 % of frames, across two launches, and health agrees with `GmHealthUpdate`
 on every change.
-**Kill:** if no candidate survives the walk/stand test within the timebox, **the program stops** —
+**Kill:** if no candidate survives the walk/stand test before the spike is called off, **the program
+stops** —
 this is the gate that decides whether anything here is possible.
 
-### N3 — the world: enemies, projectiles, the grid (2–3 weeks)
+### N3 — the world: enemies, projectiles, the grid
 
 **Question:** can the dodge's threat set be read at all, and can the client's collision grid?
 
@@ -287,10 +288,11 @@ this is the gate that decides whether anything here is possible.
 
 **Exit:** per class — enemies ≥95 % of relay-known objects per frame; projectiles ≥95 % with position
 error below half a tile; grid dimensions exact on three maps.
-**Kill / re-scope:** if projectiles cannot be validated in the timebox, the deliverable degrades to
+**Kill / re-scope:** if projectiles cannot be validated before the spike is called off, the
+deliverable degrades to
 **auto-aim + escape** (no dodge), which is still a usable product and still needs N2 and N4.
 
-### N4 — actuation (1–2 weeks)
+### N4 — actuation
 
 **Question:** can we steer, and does the server accept it?
 
@@ -310,7 +312,7 @@ the frame and still a native transition.
 **Kill:** if no write in any frame phase moves the character without a kick, the product is
 auto-aim-only (no steering).
 
-### N5 — the decision host (1–2 weeks)
+### N5 — the decision host
 
 **Question:** where does the existing C# solver run, and at what cost?
 
@@ -320,7 +322,7 @@ slice, [PHASE3-SCOPE.md](PHASE3-SCOPE.md) §5.2):
 | option | shape | cost | risk |
 |---|---|---|---|
 | **A. private CLR in-process** | the shim hosts `hostfxr`/CoreCLR and loads a solver-only build of `Drelay.Bootstrap.dll`; it never registers a startup hook and never hooks the JIT | smallest code change; reuses ≈420 KB of tuned C# | two collectors in one process — ours operates on its own thread and never touches AOT frames; must be measured |
-| **B. port to C++** | reimplement `DodgeSolver`/`DodgeSnapshot`/`TrajectorySampler` natively | 4–6 extra weeks, and every tuning change is made twice | none of A, but it is the largest single item in the plan |
+| **B. port to C++** | reimplement `DodgeSolver`/`DodgeSnapshot`/`TrajectorySampler` natively | every tuning change is made twice | none of A, but it is the largest single item in the plan |
 | **C. decision in the relay** | snapshot → shared memory → Java solver → back | keeps one runtime, reuses nothing (the solver is C#) | the latency this project was built to avoid, and a rewrite |
 
 The plan recommends **A**, with **B** as the fallback if the two-runtime arrangement cannot be made
@@ -331,7 +333,7 @@ path planner, dungeon solver) without a port.
 slice; a documented waiver if it cannot be met.
 **Kill:** none — this is a choice, not a gate.
 
-### N6 — the gate (3–5 days)
+### N6 — the gate
 
 **Question:** what refuses a bad derivation before it writes to the game?
 
@@ -343,7 +345,7 @@ The old gate's guarantee — "an update produces one line and does nothing, not 
 **Exit:** every injected fault is refused, with a named reason, and the game is untouched.
 **Kill:** none.
 
-### N7 — end to end (2 weeks)
+### N7 — end to end
 
 In the order that pays back fastest:
 
@@ -357,18 +359,18 @@ In the order that pays back fastest:
 
 ---
 
-## 5. Order, effort and the three gates
+## 5. Order and the three gates
 
-| # | spike | effort | depends on | gate |
-|---|---|---|---|---|
-| N0 | workbench, injection, metadata census | 3 d | — | — |
-| N1 | frame anchor + foreign-frame GC safety | 1 w | N0 | **Gate 1: mechanism** |
-| N2 | the player, and the write-watch | 1–2 w | N1 | **Gate 2: the program** |
-| N3 | enemies, projectiles, grid | 2–3 w | N2 | **Gate 3: scope** |
-| N4 | actuation | 1–2 w | N2 | — |
-| N5 | decision host | 1–2 w | N2 | — |
-| N6 | calibration gate | 1 w | N2 | — |
-| N7 | auto-aim → dodge → farmer | 2 w | N3–N6 | — |
+| # | spike | depends on | gate |
+|---|---|---|---|
+| N0 | workbench, injection, metadata census | — | — |
+| N1 | frame anchor + foreign-frame GC safety | N0 | **Gate 1: mechanism** |
+| N2 | the player, and the write-watch | N1 | **Gate 2: the program** |
+| N3 | enemies, projectiles, grid | N2 | **Gate 3: scope** |
+| N4 | actuation | N2 | — |
+| N5 | decision host | N2 | — |
+| N6 | calibration gate | N2 | — |
+| N7 | auto-aim → dodge → farmer | N3–N6 | — |
 
 **Gate 1 (after N1):** if foreign frames cannot survive the AOT collector, stop.
 **Gate 2 (after N2):** if the player cannot be located and validated, stop. This is the real bet;
@@ -396,8 +398,8 @@ N4 and N5 may run in parallel with N3 once N2 closes — they share only the pla
    the deliverable that makes updates survivable).
 6. **Anti-cheat.** None observed — no driver, no integrity check, and `IsDebuggerPresent` is the only
    debugger-related import. If that changes, this ends.
-7. **Effort.** 7–11 weeks assumes every gate passes first time; the 5.8.2 program's own history says
-   expect two misdiagnoses per spike.
+7. **Effort.** The 5.8.2 program's history says expect two misdiagnoses per spike; this plan is
+   counted in spikes, not in dates.
 
 ---
 
@@ -434,7 +436,7 @@ N4 and N5 may run in parallel with N3 once N2 closes — they share only the pla
 ## 9. The first three actions
 
 1. **N0.** Stand up `hook/tools/native/` on iced-x86 and import the image into Ghidra headless;
-   measure. One to two days, no game involved.
+   measure. No game involved.
 2. **The 30-minute probe.** Inject a DLL that hooks `QueryPerformanceCounter` and `WSASend` and logs
    return addresses for one minute of play. This single run answers whether the anchor strategy is
    real, and it is the cheapest experiment in the plan.
@@ -442,7 +444,7 @@ N4 and N5 may run in parallel with N3 once N2 closes — they share only the pla
    decides whether the injection path is "start it ourselves" or "wait for Steam".
 
 If (2) produces AOT return addresses with plausible frame cadence, Gate 1 is one torture loop away,
-and the program is worth its first two weeks.
+and the program is worth starting.
 
 ---
 
