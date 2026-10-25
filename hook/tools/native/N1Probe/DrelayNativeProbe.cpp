@@ -522,9 +522,19 @@ static void Start(void)
     n = GetEnvironmentVariableA("DRELAY_PROBE_LOG", path, sizeof path);
     if (n == 0 || n >= sizeof path)
     {
+        // Default beside the **DLL**, not beside the process.  The game is started
+        // by Steam, so nothing we set in our own environment reaches it, and a
+        // default that writes next to the game's exe would be a probe that modifies
+        // the install.  This one lands in the build directory it was loaded from.
         char self[MAX_PATH];
         char* slash;
-        GetModuleFileNameA(NULL, self, sizeof self);
+        HMODULE selfModule = NULL;
+        if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                (LPCSTR)&Start, &selfModule) || !selfModule)
+            return;
+        if (GetModuleFileNameA(selfModule, self, sizeof self) == 0)
+            return;
         slash = strrchr(self, '\\');
         if (slash) *(slash + 1) = 0; else self[0] = 0;
         _snprintf_s(path, sizeof path, _TRUNCATE, "%sdrelay-native-probe.log", self);

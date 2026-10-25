@@ -76,10 +76,22 @@ wsasend  WS2_32.dll!WSASend                 hooked hits=162 rate=32.3/s sites=1
 - the site RVAs are the root set for N0.2's call-graph questions — `nmap.py at 0x…`,
   `nmap.py callers`, `nmap.py disasm`.
 
+## The first live run (2026-10-25, menu state)
+
+Injected into the running game for 60 s: `QueryPerformanceCounter` at ~400 000/s with one
+site carrying ~391 000/s (a spin helper) and **seven sites at 58.8/s** — the frame
+cadence, measurable and independent of the noise; `Sleep` ~500/s on one site;
+`SwitchToThread` ~300/s; `WSASend`/`WSARecv` zero (no login). ≈56 M intercepted calls, no
+fault. The numbers and what they mean are in
+[NATIVE-MAP.md §N1](../../../../docs/hook/NATIVE-MAP.md). Note that the game runs
+**elevated**: the injector needs an elevated shell (`OpenProcess` error 5 otherwise).
+
 ## What this does not prove
 
 The offline self-test proves the *mechanism*: the IAT walk finds the anchors, a
 trampoline logs the right caller, the rate is right, the payload arrives, the slots are
-restored. It proves nothing about the game. **Gate 1 — whether a foreign frame survives
-the AOT collector — is N1's live step and needs the game, a person and the forced-GC
-torture loop**; this directory is only its instrument.
+restored. The live run proves the mechanism survives the real AOT process for 60 s, which
+is **not** Gate 1: the collector was never forced to collect under the detour. **Gate 1 —
+whether a foreign frame survives a forced full compacting collection — is still N1's
+outstanding step**, and the wire anchors are still untested until a run with a character
+in a world.

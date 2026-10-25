@@ -4,8 +4,9 @@
 `ddc65ad6…372188`, 94 584 320 bytes (the build pinned in
 [`known-build-aot.json`](../../hook/known-build-aot.json)). **Status: N0 (the static
 workbench, the launch question and the metadata) is answered and every number here is
-reproducible from one command; the N1 probe is built and self-tested offline, but has
-not yet run against the game.** This is the forward map for
+reproducible from one command; the N1 probe has flown once — injected into the live
+game, 60 s of menu-state play, a 58.8 Hz frame cadence measured — and Gate 1's torture
+loop has not run.** This is the forward map for
 [PLAN-NATIVE-HOOK.md](PLAN-NATIVE-HOOK.md); it records what has been *measured*,
 with the command that measured it, and nothing else. Where a spike has not run, the
 section says so rather than guessing.
@@ -685,12 +686,49 @@ wsasend  WS2_32.dll!WSASend                 hooked hits=162 rate=32.3/s sites=1
 The rate, not the total, is the point: a cumulative count cannot tell a frame loop from
 a startup helper, and `rate=…/s` plus `sites=N` can.
 
-**The live run** — one minute of play, injected after the window exists — is the plan's
-§9 action 2 and Gate 1's first half. It needs the game and a person; the injection path
-is `hook/tools/native/NativeInject` (N0.4), whose measured hazard applies here: poll for
-the process, use `--settle 2000`, and do not inject into stage 1.
+### The live run — 2026-10-25, menu state
 
----
+The probe was injected into the running game (60 s, 13 snapshots; raw log:
+`hook/obj/native/n1-probe-live-menu.log`). Two facts about the run itself:
+
+- **the injection works on the real image** — Steam launched it, `NativeInject --pid`
+  resolved `LoadLibraryW` in the target and the module appeared in the target's list, so
+  N0's open exit criterion ("the game accepting a late `LoadLibraryW` injection") is
+  **closed**;
+- **the game runs elevated** (Steam is started as administrator on this machine), so an
+  injector at medium integrity gets `OpenProcess` error 5. Injection needs an elevated
+  shell; the run above was done from one.
+
+What the 60 s of menu-state play measured:
+
+| anchor | rate | shape |
+|---|---|---|
+| `QueryPerformanceCounter` | **321 000 – 518 000 /s** | one site, `0x8ac186` (inside `0x8ac040`), carries **~391 000/s** of it — a spin/timing helper. **Seven other sites sit at 58.8/s** (`0x90476e`, `0x8677a7`, `0x867887`, `0x5f53a1`, `0x22ef85`, `0x8ac07e`, and `0xd69572` at 2× that) |
+| `GetTickCount64` | 315 000 – 512 000 /s | same story: `0x15e4054` (a 4000 ms cached-tick helper) carries ~391 000/s; `0xd03d2f` is 200/s, `0xcfc7a9` 30/s, `0xd01c52` 20–27/s |
+| `Sleep` | 394 – 556 /s | a single site, `0xcf9771` — a wait loop, not a tick |
+| `SwitchToThread` | 227 – 520 /s | a single site, `0xcf8436` |
+| `SleepEx`, `GetSystemTimeAsFileTime` | 0 | not used by this build in menu state |
+| `WSASend`, `WSARecv` | **0** | the session never authenticated — the wire anchors are untested |
+
+**The plan's assumption is now measured and it was wrong in an instructive way.**
+§3.2 said "`QueryPerformanceCounter` (called by the tick loop)". It is called by *everything*:
+half a million times a second, dominated by a spin-wait helper. A detour that treated
+"a QPC call" as "a frame" would run its body 391 000 times a second. What the data does
+give is exactly what the spike needs — **a frame cadence of 58.8 Hz visible on seven
+independent sites**, which is the 5.8.2 numbers' shape (the old `frameTick` ran at
+53.8–60 Hz), and a hot anchor to avoid.
+
+The other measurement worth recording: **≈56 million intercepted calls in 60 s with no
+fault** — `QueryPerformanceCounter` and `GetTickCount64` alone put ~28 M each through the
+trampoline, from inside the AOT process, and the game neither crashed nor hung. That is
+the first evidence for §3.2's foreign-frame hypothesis, and it is **not** Gate 1: the
+collector was never forced to collect under the detour. Gate 1 remains N1's torture loop
+(eight runs × 650 forced collections), which needs the game and a person.
+
+**Still open in N1:** the derived `Update` (the seven 58.8 Hz sites have no common direct
+caller, so the tick has to be found from the stacks, not from the QPC call graph), the GC
+torture, and one run with a character in a world so the wire anchors produce anything at
+all.---
 
 ## What this document does not establish
 

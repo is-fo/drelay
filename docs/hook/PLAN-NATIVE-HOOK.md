@@ -443,11 +443,12 @@ N4 and N5 may run in parallel with N3 once N2 closes — they share only the pla
    plan's §1 table is one command, and the metadata container is parsed: 76 assemblies, 7 388 types,
    2 298 of them the game's own. Ghidra is deliberately **not** installed: the iced path answers
    every N0 question. Results: [NATIVE-MAP.md](NATIVE-MAP.md) §N0.1–§N0.3.
-2. **The 30-minute probe — built, not yet flown.** `hook/tools/native/N1Probe/` is the probe DLL and
-   its synthetic host; `Test-Probe.ps1` passes 11/11 offline. It watches QPC **and** `Sleep`,
-   `SleepEx`, `GetTickCount64`, the send path, because N0.2 found QPC's five readers are all runtime
-   infrastructure. The live minute — inject, play, read the rate — is the outstanding step and the
-   first half of Gate 1.
+2. **The 30-minute probe — flown once (menu state).** `hook/tools/native/N1Probe/` is the probe DLL
+   and its synthetic host; `Test-Probe.ps1` passes 11/11 offline. Injected into the live game for
+   60 s it measured what the plan assumed: QPC is called **half a million times a second**, mostly
+   by a spin helper, and the **frame cadence of 58.8 Hz is visible on seven separate sites**.
+   ≈56 M intercepted calls, no fault. The wire anchors saw nothing (no login), and Gate 1's torture
+   loop is still the outstanding step: [NATIVE-MAP.md](NATIVE-MAP.md) §N1.
 3. **N0.4 — done.** See [NATIVE-MAP.md](NATIVE-MAP.md) §N0.4: the exit-0 question is answered (a
    self-relaunching launcher, not the game), the injector is built and passes its synthetic test, and
    the hazard that a naive name-match injection lands in stage 1 — and loses the hook a second later
