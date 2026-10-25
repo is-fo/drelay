@@ -500,10 +500,74 @@ static DWORD WINAPI WriterThread(LPVOID param)
 // ---------------------------------------------------------------------------
 //  Entry points.
 // ---------------------------------------------------------------------------
+// Forward declaration: `DllDirectory` takes `&Start` as the address that
+// identifies this module, so the name has to exist before its definition.
+static void Start(void);
+
+// The directory the DLL was loaded from.  A probe injected into somebody else's
+// process cannot rely on the working directory, and the game is started by Steam,
+// so this is the only place a default can safely live: beside the DLL, never beside
+// the game's exe.
+static bool DllDirectory(char* out, size_t outSize)
+{
+    char self[MAX_PATH];
+    char* slash;
+    HMODULE selfModule = NULL;
+
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCSTR)&Start, &selfModule) || !selfModule)
+        return false;
+    if (GetModuleFileNameA(selfModule, self, sizeof self) == 0)
+        return false;
+    slash = strrchr(self, '\\');
+    if (slash) *(slash + 1) = 0; else self[0] = 0;
+    strcpy_s(out, outSize, self);
+    return true;
+}
+
+// `key = value`, one per line, `#` starts a comment.  Deliberately smaller than an
+// ini parser: the file has at most three keys and no sections.
+static bool IniGet(const char* iniPath, const char* key, char* out, size_t outSize)
+{
+    char line[512];
+    FILE* f = NULL;
+    size_t keyLen = strlen(key);
+
+    if (fopen_s(&f, iniPath, "r") != 0 || !f) return false;
+    while (fgets(line, sizeof line, f))
+    {
+        char* p = line;
+        char* eq;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '#' || *p == ';' || *p == '\0') continue;
+        eq = strchr(p, '=');
+        if (!eq) continue;
+        while (eq > p && (eq[-1] == ' ' || eq[-1] == '\t')) eq--;
+        if ((size_t)(eq - p) != keyLen || _strnicmp(p, key, keyLen) != 0) continue;
+        eq = strchr(p, '=') + 1;
+        while (*eq == ' ' || *eq == '\t') eq++;
+        {
+            size_t n = strlen(eq);
+            while (n && (eq[n - 1] == '\r' || eq[n - 1] == '\n' ||
+                         eq[n - 1] == ' ' || eq[n - 1] == '\t')) n--;
+            if (n >= outSize) n = outSize - 1;
+            memcpy(out, eq, n);
+            out[n] = 0;
+            fclose(f);
+            return true;
+        }
+    }
+    fclose(f);
+    return false;
+}
+
 static void Start(void)
 {
+    char dir[MAX_PATH];
+    char ini[MAX_PATH + 32];
     char path[MAX_PATH * 2];
-    DWORD n;
+    char value[512];
     unsigned long long seconds;
 
     g_anchors[A_QPC].replacement    = (void*)&Probe_Qpc;
@@ -519,40 +583,39 @@ static void Start(void)
     g_anchors[A_RECV].replacement   = (void*)&Probe_Recv;
     g_anchors[A_SELECT].replacement = (void*)&Probe_Select;
 
-    n = GetEnvironmentVariableA("DRELAY_PROBE_LOG", path, sizeof path);
-    if (n == 0 || n >= sizeof path)
+    if (!DllDirectory(dir, sizeof dir)) return;
+    _snprintf_s(ini, sizeof ini, _TRUNCATE, "%sdrelay-probe.ini", dir);
+
+    // Precedence: environment, then the ini beside the DLL, then the compiled
+    // default.  The environment is what a run started by us can set; the ini is what
+    // reaches a process *we did not start* -- the game comes from Steam, so
+    // `DRELAY_PROBE_SECONDS=120` typed into an operator's shell never arrives there.
+    path[0] = 0;
+    if (GetEnvironmentVariableA("DRELAY_PROBE_LOG", path, sizeof path) == 0 ||
+        path[0] == '\0')
     {
-        // Default beside the **DLL**, not beside the process.  The game is started
-        // by Steam, so nothing we set in our own environment reaches it, and a
-        // default that writes next to the game's exe would be a probe that modifies
-        // the install.  This one lands in the build directory it was loaded from.
-        char self[MAX_PATH];
-        char* slash;
-        HMODULE selfModule = NULL;
-        if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                                (LPCSTR)&Start, &selfModule) || !selfModule)
-            return;
-        if (GetModuleFileNameA(selfModule, self, sizeof self) == 0)
-            return;
-        slash = strrchr(self, '\\');
-        if (slash) *(slash + 1) = 0; else self[0] = 0;
-        _snprintf_s(path, sizeof path, _TRUNCATE, "%sdrelay-native-probe.log", self);
+        if (!IniGet(ini, "log", path, sizeof path) || path[0] == '\0')
+            _snprintf_s(path, sizeof path, _TRUNCATE, "%sdrelay-native-probe.log", dir);
     }
     g_log = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ, NULL,
                         CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (g_log == INVALID_HANDLE_VALUE) return;
 
     seconds = 60;
+    if (IniGet(ini, "seconds", value, sizeof value))
+        seconds = _strtoui64(value, NULL, 10);
+    if (GetEnvironmentVariableA("DRELAY_PROBE_SECONDS", value, sizeof value) > 0)
+        seconds = _strtoui64(value, NULL, 10);
+
+    if (IniGet(ini, "payloads", value, sizeof value))
     {
-        char tmp[32];
-        if (GetEnvironmentVariableA("DRELAY_PROBE_SECONDS", tmp, sizeof tmp) > 0)
-            seconds = _strtoui64(tmp, NULL, 10);
-        if (GetEnvironmentVariableA("DRELAY_PROBE_PAYLOADS", tmp, sizeof tmp) > 0)
-        {
-            long v = atol(tmp);
-            if (v >= 0 && v < 1000) g_payload_limit = v;
-        }
+        long v = atol(value);
+        if (v >= 0 && v < 1000) g_payload_limit = v;
+    }
+    if (GetEnvironmentVariableA("DRELAY_PROBE_PAYLOADS", value, sizeof value) > 0)
+    {
+        long v = atol(value);
+        if (v >= 0 && v < 1000) g_payload_limit = v;
     }
 
     g_running = 1;

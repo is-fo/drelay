@@ -65,8 +65,11 @@ Check 'it reports its own module base' ($text -match 'base=0x[0-9a-f]+')
 Check 'the IAT walk found the anchors' (
     ($text -match 'qpc\s+KERNEL32\.dll!QueryPerformanceCounter\s+hooked') -and
     ($text -match 'wsasend\s+WS2_32\.dll!WSASend\s+hooked'))
-Check 'QueryPerformanceFrequency was hooked but not called by the host' (
-    $text -match 'qpf\s+KERNEL32\.dll!QueryPerformanceFrequency\s+hooked hits=0')
+# A hooked anchor the host never calls is the control: it proves the report
+# distinguishes "hooked and idle" from "hooked and running".  `ftime` is the
+# anchor the synthetic host does not call at all.
+Check 'a hooked anchor that is never called reports zero hits' (
+    $text -match 'ftime\s+KERNEL32\.dll!GetSystemTimeAsFileTime\s+hooked hits=0')
 
 # The rate is the point of the instrument: a snapshot that says "called 162 times"
 # cannot distinguish a frame loop from a startup helper, and one that says 32/s can.

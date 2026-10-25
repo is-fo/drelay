@@ -46,9 +46,12 @@ python hook\tools\native\nmap.py aot-type DarzaCore.pkhc3s
 
 The sibling directories, which are *not* static and say so in their own READMEs:
 
-| directory | what it is |
+| path | what it is |
 |---|---|
+| `Run-N1Probe.ps1` | **the operator run**: launch, wait past the launcher, inject elevated, record 60 s, report, close. One command; the guide is [NATIVE-OPERATOR-RUNS.md](../../../docs/hook/NATIVE-OPERATOR-RUNS.md) |
+| `probe_report.py` | reads a probe log and sorts every site into `FRAME` / `MULTIPLE` / `NOISE` / `PAYLOADS` — the part that is easy to get wrong by eye |
 | `N1Probe/` | the N1 probe DLL and its synthetic host: which native API is called per frame, from where, at what rate (`Test-Probe.ps1`, 11 checks, no game needed) |
+| `Test-RunN1Probe.ps1` | the operator script's own test, against the synthetic host in `--inject-me` mode (19 checks) |
 | `NativeInject/` | `NativeInject.exe --settle 2000 --name DarzasDominionGame.exe --dll <path>`: wait for the process, then `CreateRemoteThread` + `LoadLibraryW` resolved in the target |
 | `Test-DirectLaunch.ps1`, `Watch-GameLaunch.ps1`, `Trace-LaunchModules.ps1`, `Read-ErrorDialog.ps1` | the N0.4 launch instruments — why a direct launch returns 0, and what the surviving instance does |
 

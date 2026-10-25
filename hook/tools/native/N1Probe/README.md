@@ -36,19 +36,25 @@ Against the synthetic host (no game, ~12 s, 11 checks):
 .\hook\tools\native\N1Probe\Test-Probe.ps1
 ```
 
-Against the game — the live step, which needs a person at the keyboard:
+**Against the game, use the operator script** — it makes the run directory, writes the
+probe's own ini, launches through Steam, waits past the launcher stage, injects from an
+elevated process, waits for the window to end and reports:
 
 ```powershell
-# 1. launch through Steam, and wait for the window (stage 1 exits by itself in ~1 s)
-Start-Process "steam://rungameid/1895130"
+.\hook\tools\native\Run-N1Probe.ps1
+```
 
-# 2. inject once the surviving instance exists; --settle skips the launcher
+One command, and the guide for it (including the run in a *world*, with the relay, for
+the wire anchors) is [NATIVE-OPERATOR-RUNS.md](../../../../docs/hook/NATIVE-OPERATOR-RUNS.md).
+
+Doing it by hand is possible and is what the script automates:
+
+```powershell
+Start-Process "steam://rungameid/1895130"          # stage 1 exits by itself in ~1 s
 .\hook\obj\native\bin\NativeInject.exe --settle 2000 `
     --name DarzasDominionGame.exe `
     --dll hook\tools\native\N1Probe\bin\DrelayNativeProbe.dll
-
-# 3. play for 60 s, then read the log (DRELAY_PROBE_LOG, or <dll dir>\drelay-native-probe.log)
-Get-Content $env:DRELAY_PROBE_LOG
+# then read <dll dir>\drelay-native-probe.log (or drelay-probe.ini's `log =`)
 ```
 
 Environment: `DRELAY_PROBE_LOG` (path), `DRELAY_PROBE_SECONDS` (default 60, then it

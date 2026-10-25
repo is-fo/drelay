@@ -3,18 +3,28 @@
 //
 //  The probe is injected into the game for its real answer, but its *mechanism*
 //  -- does the IAT walk find the anchors, does a trampoline log the right return
-//  address, is the rate right, does it restore every slot -- can be checked
-//  without the game.  This host calls the same imports the plan's anchors name, at
-//  a known rate, and nothing else:
+//  address, is the rate right, does the payload arrive, are the slots restored --
+//  can be checked without the game.  This host calls the same imports the plan's
+//  anchors name, at a known rate, and nothing else:
 //
-//    * QueryPerformanceCounter once per "frame", at 60 Hz (Sleep(16) between);
+//    * QueryPerformanceCounter once per "frame";
 //    * GetTickCount64 once per frame;
 //    * QueryPerformanceFrequency once at start;
 //    * one WSASend per frame over a loopback TCP connection, so the payload dump
 //      has something to print.
 //
-//  Usage:  ProbeHost.exe <path-to-DrelayNativeProbe.dll> [seconds]
-//  Exit:   0 the probe load and unload succeeded, 1 otherwise.
+//  Two modes:
+//
+//    ProbeHost.exe <path-to-DrelayNativeProbe.dll> [seconds]
+//        LoadLibrary the probe itself, run, FreeLibrary it.  Tests the probe.
+//
+//    ProbeHost.exe --inject-me [seconds]
+//        Run the same frame loop but load nothing, and wait to be injected.
+//        Tests the *operator run script*: Run-N1Probe.ps1 starts this, waits for
+//        the process, injects the probe into it, and the probe's own log is the
+//        evidence that the harness worked end to end.
+//
+//  Exit: 0 success, 1 failure.
 // ============================================================================
 
 #define WIN32_LEAN_AND_MEAN
@@ -24,41 +34,60 @@
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #pragma comment(lib, "ws2_32.lib")
 
-int main(int argc, char** argv)
+typedef struct
 {
-    HMODULE   probe;
-    WSADATA   wsa;
-    SOCKET    listener = INVALID_SOCKET;
-    SOCKET    client = INVALID_SOCKET;
-    SOCKET    server = INVALID_SOCKET;
-    struct sockaddr_in addr;
-    int       addrlen;
-    LARGE_INTEGER freq, now;
-    int       seconds = 20;
-    int       frames = 0;
-    ULONGLONG deadline;
-    char      payload[64];
-    const char* dll;
+    SOCKET client;
+    SOCKET server;
+} Net;
 
-    if (argc < 2)
+// The frame loop.  Deliberately the same shape in both modes: a run that is
+// injected must present the same calls as a run that loaded the probe itself, or
+// the two would not be comparable.
+static void RunFrames(int seconds, Net* net, int* framesOut)
+{
+    LARGE_INTEGER now;
+    ULONGLONG deadline;
+    int frames = 0;
+    char payload[64];
+
+    deadline = GetTickCount64() + (ULONGLONG)seconds * 1000;
+
+    while (GetTickCount64() < deadline)
     {
-        fprintf(stderr, "usage: ProbeHost.exe <probe.dll> [seconds]\n");
-        return 1;
+        WSABUF buf;
+        DWORD  sent = 0;
+
+        QueryPerformanceCounter(&now);       // one per frame: the frame anchor
+        (void)GetTickCount64();              // one per frame: the second anchor
+        sprintf_s(payload, sizeof payload, "frame %d at %lld", frames, now.QuadPart);
+        buf.buf = payload;
+        buf.len = (ULONG)strlen(payload);
+        if (net->server != INVALID_SOCKET)
+            WSASend(net->client, &buf, 1, &sent, 0, NULL, NULL);
+        frames++;
+        Sleep(16);                           // ~60 Hz, and the sleep anchor
     }
-    dll = argv[1];
-    if (argc > 2) seconds = atoi(argv[2]);
-    if (seconds < 6) seconds = 6;
+    *framesOut = frames;
+}
+
+static int OpenSockets(Net* net)
+{
+    WSADATA wsa;
+    struct sockaddr_in addr;
+    int addrlen;
+    SOCKET listener;
 
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0)
     {
         fprintf(stderr, "WSAStartup failed\n");
-        return 1;
+        return 0;
     }
 
-    // A loopback pair, so WSASend has a real socket without a network.
+    net->client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     ZeroMemory(&addr, sizeof addr);
     addr.sin_family = AF_INET;
@@ -69,61 +98,78 @@ int main(int argc, char** argv)
         listen(listener, 1) != 0)
     {
         fprintf(stderr, "loopback listener failed\n");
-        return 1;
+        return 0;
     }
     addrlen = sizeof addr;
     getsockname(listener, (struct sockaddr*)&addr, &addrlen);
-
-    client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (client == INVALID_SOCKET ||
-        connect(client, (struct sockaddr*)&addr, sizeof addr) != 0)
+    if (net->client == INVALID_SOCKET ||
+        connect(net->client, (struct sockaddr*)&addr, sizeof addr) != 0)
     {
         fprintf(stderr, "loopback connect failed\n");
-        return 1;
+        return 0;
     }
-    server = accept(listener, NULL, NULL);
-
-    // Load the probe *after* the socket exists: the probe rewrites the host's IAT
-    // on its own thread, and the host's clock calls start after that.
-    probe = LoadLibraryA(dll);
-    if (!probe)
-    {
-        fprintf(stderr, "LoadLibrary(%s) failed: %lu\n", dll, GetLastError());
-        return 1;
-    }
-    printf("host: probe loaded from %s\n", dll);
-
-    QueryPerformanceFrequency(&freq);
-
-    deadline = GetTickCount64() + (ULONGLONG)seconds * 1000;
-    while (GetTickCount64() < deadline)
-    {
-        WSABUF buf;
-        DWORD  sent = 0;
-        QueryPerformanceCounter(&now);       // one per frame: the frame anchor
-        (void)GetTickCount64();              // one per frame: the second anchor
-        sprintf_s(payload, sizeof payload, "frame %d at %lld", frames, now.QuadPart);
-        buf.buf = payload;
-        buf.len = (ULONG)strlen(payload);
-        if (server != INVALID_SOCKET)
-            WSASend(client, &buf, 1, &sent, 0, NULL, NULL);
-        frames++;
-        Sleep(16);                           // ~60 Hz, and the sleep anchor
-    }
-
-    printf("host: %d frames\n", frames);
-    Sleep(200);                              // let the last snapshot win the race
-
-    if (!FreeLibrary(probe))
-    {
-        fprintf(stderr, "FreeLibrary failed: %lu\n", GetLastError());
-        return 1;
-    }
-    printf("host: probe unloaded\n");
-
-    if (server != INVALID_SOCKET) closesocket(server);
-    closesocket(client);
+    net->server = accept(listener, NULL, NULL);
     closesocket(listener);
+    (void)addrlen;
+    return 1;
+}
+
+int main(int argc, char** argv)
+{
+    Net     net;
+    int     seconds = 20;
+    int     frames = 0;
+    int     passive = 0;
+    HMODULE probe = NULL;
+
+    if (argc < 2)
+    {
+        fprintf(stderr, "usage: ProbeHost.exe <probe.dll> [seconds]\n"
+                        "       ProbeHost.exe --inject-me [seconds]\n");
+        return 1;
+    }
+
+    passive = (strcmp(argv[1], "--inject-me") == 0);
+    seconds = argc > 2 ? atoi(argv[2]) : 20;
+    if (seconds < 6) seconds = 6;
+
+    if (!OpenSockets(&net)) return 1;
+
+    if (!passive)
+    {
+        probe = LoadLibraryA(argv[1]);
+        if (!probe)
+        {
+            fprintf(stderr, "LoadLibrary(%s) failed: %lu\n", argv[1], GetLastError());
+            return 1;
+        }
+        printf("host: probe loaded from %s\n", argv[1]);
+    }
+    else
+    {
+        // Nothing is loaded: the probe will arrive by injection.  Print the pid so a
+        // caller that is watching by hand can find it.
+        printf("host: waiting to be injected (pid %lu, %d s)\n",
+               (unsigned long)GetCurrentProcessId(), seconds);
+        fflush(stdout);
+    }
+
+    RunFrames(seconds, &net, &frames);
+    printf("host: %d frames\n", frames);
+    Sleep(500);                              // let the last snapshot win the race
+
+    if (probe)
+    {
+        if (!FreeLibrary(probe))
+        {
+            fprintf(stderr, "FreeLibrary failed: %lu\n", GetLastError());
+            return 1;
+        }
+        printf("host: probe unloaded\n");
+    }
+
+    if (net.server != INVALID_SOCKET) closesocket(net.server);
+    closesocket(net.client);
     WSACleanup();
     return 0;
 }

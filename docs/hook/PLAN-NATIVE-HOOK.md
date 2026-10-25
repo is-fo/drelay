@@ -11,7 +11,8 @@ has been built into the hook.
 [CLIENT-FINDINGS.md](CLIENT-FINDINGS.md) (the 5.8.2 client semantics every spike below re-verifies),
 [PHASE3-HANDOFF.md](PHASE3-HANDOFF.md) (the actuator protocol and the movement numbers to reproduce),
 [SPIKE3.2-OFFLINE-SOLVER.md](SPIKE3.2-OFFLINE-SOLVER.md) (the solver that survives this update),
-[VERIFICATION.md](VERIFICATION.md) (how a run is proved), and
+[NATIVE-OPERATOR-RUNS.md](NATIVE-OPERATOR-RUNS.md) (the command for each live run, and
+what to do while it runs), [VERIFICATION.md](VERIFICATION.md) (how a run is proved), and
 [PLAN-AUTOFARM.md](PLAN-AUTOFARM.md) (the feature set that waits behind this work).
 
 ---

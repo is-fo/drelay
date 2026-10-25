@@ -61,22 +61,21 @@ function Invoke-Cl {
 # another process's frame.
 $common = '/nologo /W4 /WX /MD /O2 /GS /guard:cf /D_CRT_SECURE_NO_WARNINGS /DUNICODE /D_UNICODE'
 
-Invoke-Cl ('cl ' + $common + ' /LD /Fe:"' + (Join-Path $bin 'DrelayNativeProbe.dll') + '" ' +
-           '/Fo:"' + (Split-Path -Leaf (Join-Path $obj 'probe.obj')) + '" ' +
-           '/Fd:"' + (Join-Path $obj 'probe.pdb') + '" "' + (Join-Path $here 'DrelayNativeProbe.cpp') + '" ' +
-           'advapi32.lib') 'probe'
+# /Fo and /Fd take an ABSOLUTE path, and a forward slash ends the directory without
+# ending the quote.  The earlier version passed a bare file name and cl wrote every
+# object into the *current directory* -- which is the repository root when an operator
+# runs this from there, so `host.obj` and `probe.obj` kept appearing next to `.git`.
+$objSlash = ($obj -replace '\\', '/') + '/'
+$binSlash = ($bin -replace '\\', '/') + '/'
+$hereSlash = ($here -replace '\\', '/') + '/'
 
-Invoke-Cl ('cl ' + $common + ' /Fe:"' + (Join-Path $bin 'ProbeHost.exe') + '" ' +
-           '/Fo:"' + (Split-Path -Leaf (Join-Path $obj 'host.obj')) + '" ' +
-           '/Fd:"' + (Join-Path $obj 'host.pdb') + '" "' + (Join-Path $here 'ProbeHost.c') + '" ' +
-           'ws2_32.lib') 'host'
+Invoke-Cl ('cl ' + $common + ' /LD /Fe:"' + $binSlash + 'DrelayNativeProbe.dll" ' +
+           '/Fo:"' + $objSlash + 'probe.obj" /Fd:"' + $objSlash + 'probe.pdb" ' +
+           '"' + $hereSlash + 'DrelayNativeProbe.cpp" advapi32.lib') 'probe'
 
-# Both objects and PDBs land in $obj because /Fo and /Fd are absolute there, but
-# cl is invoked from the current directory; move anything it dropped here.
-Get-ChildItem -LiteralPath $here -Filter '*.obj' -ErrorAction SilentlyContinue |
-    Move-Item -Destination $obj -Force
-Get-ChildItem -LiteralPath $here -Filter '*.pdb' -ErrorAction SilentlyContinue |
-    Move-Item -Destination $obj -Force
+Invoke-Cl ('cl ' + $common + ' /Fe:"' + $binSlash + 'ProbeHost.exe" ' +
+           '/Fo:"' + $objSlash + 'host.obj" /Fd:"' + $objSlash + 'host.pdb" ' +
+           '"' + $hereSlash + 'ProbeHost.c" ws2_32.lib') 'host'
 
 $dll = Get-Item -LiteralPath (Join-Path $bin 'DrelayNativeProbe.dll')
 $exe = Get-Item -LiteralPath (Join-Path $bin 'ProbeHost.exe')

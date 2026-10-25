@@ -11,6 +11,9 @@ loop has not run.** This is the forward map for
 with the command that measured it, and nothing else. Where a spike has not run, the
 section says so rather than guessing.
 
+**To run one of the live spikes, read:** [NATIVE-OPERATOR-RUNS.md](NATIVE-OPERATOR-RUNS.md)
+— the command for each run, what to do while it runs, and how to read what comes back.
+
 **Read with:** [PLAN-NATIVE-HOOK.md](PLAN-NATIVE-HOOK.md) (the program),
 [`hook/tools/native/README.md`](../../hook/tools/native/README.md) (the workbench and
 its usage), [CLIENT-MAP.md](CLIENT-MAP.md) (the 5.8.2 shape — right about shape, wrong
@@ -19,7 +22,7 @@ about addresses).
 **How to check this document is still true:**
 
 ```powershell
-.\hook\tools\Test-NativeTools.ps1                 # 33 checks; pinned numbers are skipped, not failed, on a new build
+.\hook\tools\Test-NativeTools.ps1                 # 34 checks; pinned numbers are skipped, not failed, on a new build
 .\hook\tools\native\N1Probe\Test-Probe.ps1        # the probe's mechanism, 11 checks, no game
 python hook\tools\native\nmap.py info             # the §1 table of the plan, one command
 python hook\tools\native\nmap.py aot-info         # the metadata blob: 76 scopes, 7 388 types
