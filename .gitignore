@@ -71,3 +71,11 @@ __pycache__/
 # Research agents download reference sources into a scratch directory. It is regenerable and never
 # published; the distilled findings live under docs/.
 /.research/
+
+### Session scratch files ###
+# `.tmp-*` is the name a working session gives a throwaway instrument -- a capture script, a CDP
+# probe, a decoded packet dump -- written beside whatever it is inspecting rather than in a
+# component's `work/` directory. None of it is evidence or a source, so it is ignored wherever it
+# lands; deliberately unanchored for that reason, unlike `/private/` and `/.research/`, which are
+# one path each.
+.tmp-*
