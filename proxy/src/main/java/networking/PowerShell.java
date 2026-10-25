@@ -6,6 +6,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
 import java.util.Locale;
 
@@ -167,10 +168,23 @@ final class PowerShell {
         }
     }
 
-    /** Starts PowerShell source detached: the caller terminates while it keeps going. */
+    /**
+     * Starts PowerShell source detached: the caller terminates while it keeps going.
+     *
+     * <p>The source goes in as {@code -EncodedCommand}, never {@code -Command}. This is not a matter
+     * of taste: {@code -Command} hands the text to Windows' command-line parser and then to
+     * PowerShell's own argument parser, and the double quotes do not survive the trip. The updater's
+     * {@code ("[{0}] {1}" -f ...)} arrives as {@code ([{0}] {1} -f ...)} and the whole script fails to
+     * parse - before its first statement, so its own error log is never written. The failure is
+     * therefore completely silent: the launcher has already printed "the updated jar starts in a
+     * moment" and exits with code 10, and the jar is never swapped. Base64-encoded UTF-16 cannot
+     * contain a quote, so nothing in the source can be rewritten; see the note on {@link #inline}.
+     */
     static void startDetached(String source) {
+        String encoded = Base64.getEncoder().encodeToString(source.getBytes(StandardCharsets.UTF_16LE));
         try {
-            new ProcessBuilder(executable(), "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", source)
+            new ProcessBuilder(executable(), "-NoProfile", "-ExecutionPolicy", "Bypass",
+                    "-EncodedCommand", encoded)
                     .redirectOutput(ProcessBuilder.Redirect.DISCARD)
                     .redirectError(ProcessBuilder.Redirect.DISCARD)
                     .start();

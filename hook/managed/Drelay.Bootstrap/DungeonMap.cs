@@ -26,7 +26,7 @@
 // without also resetting the map.
 //
 // =====================================================================================
-// FOUR CELL STATES, AND THE THIRD ONE IS THE DUNGEON
+// FIVE CELL STATES, AND THE LAST TWO ARE THE DUNGEON
 // =====================================================================================
 //
 //   0  UNKNOWN          nothing has been painted here yet.
@@ -34,6 +34,10 @@
 //   2  WALL             a nonzero collision byte, or outside the map. Permanent: the server does
 //                       not turn a collision cell into floor.
 //   3  PROVISIONAL WALL a `NoWalk` tile. A wall, but a PLACEHOLDER while a map streams in.
+//   4  SETTLED          near the character for longer than the streamer's delivery delay and still
+//                       not floor. A WALL for every purpose -- no frontier, no boundary, not
+//                       optimistically traversable -- but a later FLOOR observation overrides it,
+//                       because it is an inference from absence rather than the server's answer.
 //
 // The third state exists because of a measurement, not a theory. In River Maze one boss-room cell
 // read `NoWalk` for seventy frames and then became the boss's floor (`20261020-181445-p4196`). A
@@ -45,6 +49,12 @@
 // for a cell the streamer has not reached. That is UNKNOWN, and the collision byte is the only
 // honest answer: zero bytes are what the server sends for space it has not painted. Reading null
 // as a wall is what sealed every dungeon in the 2026-10-20 sessions.
+//
+// THE FIFTH STATE IS THE INFESTED CELLAR'S SPAWN ROOM. Its walls are void: absent tiles that look
+// exactly like the unexplored space beyond a doorway, so every one of them was a frontier and the
+// character walked to all of them. A cell that has been within `SettleRadius` of the character for
+// `SettleFrames` and is still UNKNOWN or PROVISIONAL is settled by `SettleNear` -- the streamer had
+// its chance -- and the walk stops being a wall-cell-by-wall-cell sweep. See `DungeonMap.SettleNear`.
 //
 // =====================================================================================
 // STATE IS PER MAP, AND IT IS INSTANCE STATE
@@ -79,7 +89,7 @@ namespace Drelay.Bootstrap
         public const byte SourceFloor = 3;
         public const byte SourceOutOfMap = 4;
 
-        // --- The four cell states ------------------------------------------------------------
+        // --- The five cell states ------------------------------------------------------------
 
         public const byte Unknown = 0;
         public const byte Floor = 1;
@@ -87,10 +97,62 @@ namespace Drelay.Bootstrap
         public const byte ProvisionalWall = 3;
 
         /// <summary>
+        /// A cell the streamer has had its chance to paint and did not: the character has been
+        /// within <see cref="SettleRadius"/> cells of it for <see cref="SettleFrames"/> frames and it
+        /// is still <see cref="Unknown"/> or <see cref="ProvisionalWall"/>.
+        ///
+        /// THIS IS THE INFESTED CELLAR'S SPAWN ROOM. Its walls are VOID: either no tile at all
+        /// (`Unknown`, indistinguishable from an area the streamer has not reached) or a `NoWalk`
+        /// placeholder. The map could not tell them from an unexplored opening, so every wall cell
+        /// stayed a frontier or a boundary and the character touched the whole room. A cell that has
+        /// been beside the character for a second and a half without becoming floor is not an
+        /// opening; it is a wall, and walking to it again is the same experiment again.
+        ///
+        /// IT IS NOT <see cref="Wall"/>, AND THAT DISTINCTION IS DELIBERATE. A settlement is an
+        /// inference from absence, not the server's own answer, so a later FLOOR observation still
+        /// overrides it (a slow `GmTiles` burst can arrive after the streamer looked dead). A hard
+        /// wall stays a hard wall; a settled void is only "do not spend another walk on it".
+        /// </summary>
+        public const byte Settled = 4;
+
+        /// <summary>
+        /// How near, in cells, the character must have been for a cell to count as streamer-settled.
+        ///
+        /// IT IS DELIBERATELY SMALLER THAN THE STREAMER'S OWN REVEAL. A cell inside this disc has
+        /// had the same proximity the streamer uses, so "still unpainted" is the map's answer; a
+        /// larger disc would stamp real corridor cells that the reveal radius has not reached yet,
+        /// and the settlement would wall off the corridor the character is walking down. The
+        /// offline fixtures reveal within three cells, and measured door conversions happen at the
+        /// cell beside the character, so two is the honest radius.
+        /// </summary>
+        public const int SettleRadius = 2;
+
+        /// <summary>
+        /// Frames a cell must survive near the character before it is settled. The measured
+        /// placeholder-to-floor delay is up to 70 frames (`DUNGEON-SOLVER.md` section 8.1), so 90
+        /// leaves a margin for the streamer and still ends the sweep within a second and a half.
+        /// </summary>
+        public const int SettleFrames = 90;
+
+        /// <summary>
+        /// How much a frontier's distance to the goal counts against the path length to reach it.
+        ///
+        /// A FRONTIER IS CHOSEN TO MAKE THE WALK SHORT, WITH THE GOAL AS A NUDGE. Ranking by goal
+        /// distance alone is what produced the operator's *"touch a wall at one end of the room and
+        /// then crawl to the other side and then back"*: every wall cell of a void-walled spawn room
+        /// is a frontier, the goal is outside the room, and the goal-nearest frontier is often the
+        /// opposite end -- so the character crosses the room, touches it, and the next nearest is
+        /// behind it again. A quarter of a cell of goal distance per cell of path is enough to
+        /// prefer the boss side when two edges are equally near, and not enough to pay a
+        /// cross-room walk for (four cells of detour can buy one cell of goal progress).
+        /// </summary>
+        public const float FrontierGoalWeight = 0.25f;
+
+        /// <summary>
         /// The largest map this will keep a cache for, in cells. A dungeon is 1 024 x 1 024 (1.05 M,
-        /// about 16 MB with the search arrays); a realm is 2 698 x 2 634 (7.1 M, 90 MB) and the realm
-        /// walk does not need this module. The refusal is in <see cref="Reason"/>, so a run can tell
-        /// it from "the map is empty".
+        /// about 30 MB with the search arrays and the settle stamps); a realm is 2 698 x 2 634
+        /// (7.1 M, 90 MB) and the realm walk does not need this module. The refusal is in
+        /// <see cref="Reason"/>, so a run can tell it from "the map is empty".
         /// </summary>
         public const int MaxCells = 2000000;
 
@@ -113,6 +175,7 @@ namespace Drelay.Bootstrap
         public long FloorCells { get; private set; }
         public long WallCells { get; private set; }
         public long ProvisionalCells { get; private set; }
+        public long SettledCells { get; private set; }
 
         private object _key;
         private byte[] _cells;
@@ -123,6 +186,24 @@ namespace Drelay.Bootstrap
         private int[] _depth;
         private int[] _queue;
         private int[] _path = new int[0];
+
+        /// <summary>
+        /// The frame each cell was first within <see cref="SettleRadius"/> of the character, or 0.
+        /// The stamp is what makes "the character has been near it" a measurement rather than a
+        /// guess: a cell stamped at frame N is settled at N + <see cref="SettleFrames"/> if it is
+        /// still unpainted, whether or not the character is still standing beside it.
+        /// </summary>
+        private int[] _nearFrame;
+
+        /// <summary>
+        /// Cells stamped but not yet settled, oldest first. Kept as a list rather than a full scan
+        /// because the map is up to a million cells and this runs on the frame path. A cell is
+        /// appended once per lifetime (its first near observation); an upgrade to floor or wall
+        /// makes the pending entry a no-op when it is drained.
+        /// </summary>
+        private int[] _pending = new int[0];
+        private int _pendingHead;
+        private int _pendingCount;
 
         // --- The optimistic search's scratch -------------------------------------------------
         //
@@ -210,10 +291,14 @@ namespace Drelay.Bootstrap
             _parent = new int[cells];
             _depth = new int[cells];
             _blocked = new byte[cells];
+            _nearFrame = new int[cells];
             _g = new int[cells];
             _gStamp = new int[cells];
             _reachable = new int[cells];
             _reachableGeneration = 0;
+            _pending = new int[4096];
+            _pendingHead = 0;
+            _pendingCount = 0;
             // The optimistic search can push a node more than once (a cheaper route found later);
             // four entries per expanded node is generous and bounds the heap at the budget's order.
             int heap = Math.Min(cells, DungeonSolver.PlanNodeBudget * 4);
@@ -232,6 +317,7 @@ namespace Drelay.Bootstrap
             FloorCells = 0;
             WallCells = 0;
             ProvisionalCells = 0;
+            SettledCells = 0;
             Version = 1;
             Available = true;
             Reason = "ready";
@@ -251,11 +337,18 @@ namespace Drelay.Bootstrap
             {
                 Array.Clear(_blocked, 0, _blocked.Length);
             }
+            if (_nearFrame != null)
+            {
+                Array.Clear(_nearFrame, 0, _nearFrame.Length);
+            }
+            _pendingHead = 0;
+            _pendingCount = 0;
             PathCount = 0;
             BoundaryCount = 0;
             FloorCells = 0;
             WallCells = 0;
             ProvisionalCells = 0;
+            SettledCells = 0;
             Version++;
         }
 
@@ -271,6 +364,10 @@ namespace Drelay.Bootstrap
             _depth = null;
             _queue = null;
             _blocked = null;
+            _nearFrame = null;
+            _pending = new int[0];
+            _pendingHead = 0;
+            _pendingCount = 0;
             _g = null;
             _gStamp = null;
             _heapNode = null;
@@ -286,6 +383,7 @@ namespace Drelay.Bootstrap
             FloorCells = 0;
             WallCells = 0;
             ProvisionalCells = 0;
+            SettledCells = 0;
             Version = 0;
             Reason = "not bound";
         }
@@ -301,6 +399,10 @@ namespace Drelay.Bootstrap
             _depth = null;
             _queue = null;
             _blocked = null;
+            _nearFrame = null;
+            _pending = new int[0];
+            _pendingHead = 0;
+            _pendingCount = 0;
             _g = null;
             _gStamp = null;
             _heapNode = null;
@@ -314,6 +416,7 @@ namespace Drelay.Bootstrap
             FloorCells = 0;
             WallCells = 0;
             ProvisionalCells = 0;
+            SettledCells = 0;
             Reason = reason;
         }
 
@@ -395,7 +498,11 @@ namespace Drelay.Bootstrap
                     next = Wall;
                     break;
                 case SourceNoWalk:
-                    next = prior == Wall ? Wall : ProvisionalWall;
+                    // A SETTLED CELL HAS ALREADY ANSWERED THIS QUESTION. Re-reading the same
+                    // `NoWalk` placeholder must not reopen it, or a solid wall would be settled,
+                    // reopened and probed again for ever. Only a FLOOR observation -- the streamer
+                    // changing its answer -- overrides a settlement.
+                    next = prior == Settled ? Settled : ProvisionalWall;
                     break;
                 default:
                     return;
@@ -415,12 +522,150 @@ namespace Drelay.Bootstrap
             if (prior == Floor) { FloorCells--; }
             else if (prior == Wall) { WallCells--; }
             else if (prior == ProvisionalWall) { ProvisionalCells--; }
+            else if (prior == Settled) { SettledCells--; }
 
             if (next == Floor) { FloorCells++; }
             else if (next == Wall) { WallCells++; }
             else if (next == ProvisionalWall) { ProvisionalCells++; }
+            else if (next == Settled) { SettledCells++; }
         }
 
+        /// <summary>
+        /// Records that the character is near a cell, and settles the cells that have had their
+        /// chance. THIS IS THE VOID-WALL RULE: a cell the character has been within
+        /// <see cref="SettleRadius"/> of for <see cref="SettleFrames"/> and which is still unpainted
+        /// (or still a `NoWalk` placeholder) is not an unexplored opening -- it is a wall, and the
+        /// solver must stop walking to it.
+        ///
+        /// WHY THIS IS NOT JUST A LONGER DWELL. A dwell only prunes the cell the character happened
+        /// to stand on; the Infested Cellar's spawn room therefore cost one walk and one dwell per
+        /// wall cell, and the goal-distance frontier order made it cross the room between them. A
+        /// proximity stamp prunes everything the character has passed, keeps the character moving,
+        /// and lets the frontier behind it resolve while it walks the next stretch. One perimeter
+        /// pass instead of one probe per cell.
+        ///
+        /// The stamp is recorded on the FIRST near frame and settles at first-near + frames; it does
+        /// not require the character to stay, because tile delivery does not either -- the streamer
+        /// delivers around the character and a `GmTiles` burst that is late still lands.
+        /// </summary>
+        public void SettleNear(float x, float y, long frame)
+        {
+            if (!Available || _cells == null || _nearFrame == null)
+            {
+                return;
+            }
+            if (float.IsNaN(x) || float.IsNaN(y) || float.IsInfinity(x) || float.IsInfinity(y))
+            {
+                return;
+            }
+            DrainSettled(frame);
+            int cx = (int)x;
+            int cy = (int)y;
+            int radius = SettleRadius;
+            for (int dy = -radius; dy <= radius; dy++)
+            {
+                int ny = cy + dy;
+                if (ny < 0 || ny >= Height)
+                {
+                    continue;
+                }
+                for (int dx = -radius; dx <= radius; dx++)
+                {
+                    if ((dx * dx) + (dy * dy) > radius * radius)
+                    {
+                        continue;
+                    }
+                    int nx = cx + dx;
+                    if (nx < 0 || nx >= Width)
+                    {
+                        continue;
+                    }
+                    int i = (ny * Width) + nx;
+                    byte kind = _cells[i];
+                    if (kind != Unknown && kind != ProvisionalWall)
+                    {
+                        // Floor, a hard wall and a settled void are not waiting on the streamer.
+                        _nearFrame[i] = 0;
+                        continue;
+                    }
+                    if (_nearFrame[i] == 0)
+                    {
+                        _nearFrame[i] = frame <= 0
+                            ? 1
+                            : (frame >= int.MaxValue ? int.MaxValue - 1 : (int)frame);
+                        EnqueuePending(i);
+                    }
+                }
+            }
+        }
+
+        /// <summary>
+        /// Settles every stamped cell whose settle time has arrived. The list is appended in frame
+        /// order, so the head is always the oldest and the drain can stop at the first live stamp.
+        /// </summary>
+        private void DrainSettled(long frame)
+        {
+            while (_pendingHead < _pendingCount)
+            {
+                int index = _pending[_pendingHead];
+                int stamp = _nearFrame[index];
+                if (stamp == 0)
+                {
+                    _pendingHead++;
+                    continue;
+                }
+                if (frame - stamp < SettleFrames)
+                {
+                    break;
+                }
+                _pendingHead++;
+                byte kind = _cells[index];
+                if (kind == Unknown || kind == ProvisionalWall)
+                {
+                    SetSettled(index);
+                }
+            }
+            if (_pendingHead >= _pendingCount)
+            {
+                _pendingHead = 0;
+                _pendingCount = 0;
+            }
+        }
+
+        private void EnqueuePending(int index)
+        {
+            if (_pendingCount == _pending.Length)
+            {
+                GrowPending();
+            }
+            _pending[_pendingCount++] = index;
+        }
+
+        private void GrowPending()
+        {
+            int live = _pendingCount - _pendingHead;
+            int length = _pending.Length == 0 ? 4096 : _pending.Length * 2;
+            int[] grown = new int[length];
+            if (live > 0)
+            {
+                Array.Copy(_pending, _pendingHead, grown, 0, live);
+            }
+            _pending = grown;
+            _pendingHead = 0;
+            _pendingCount = live;
+        }
+
+        private void SetSettled(int index)
+        {
+            byte prior = _cells[index];
+            if (prior != Unknown && prior != ProvisionalWall)
+            {
+                return;
+            }
+            AdjustCounts(prior, Settled);
+            _cells[index] = Settled;
+            Version++;
+        }
         /// <summary>
         /// Marks a frontier as walked and dry. This is the exploration memory and the whole reason a
         /// dead end costs one visit: a tried frontier is never chosen again, so the next choice is
@@ -1009,7 +1254,7 @@ namespace Drelay.Bootstrap
             _parent[start] = -1;
             _depth[start] = 0;
 
-            int bestDepth = int.MaxValue;
+            float bestScore = float.MaxValue;
             float bestGoal2 = float.MaxValue;
             int budget = nodeBudget < 0 ? 0 : nodeBudget;
             BoundaryCount = 0;
@@ -1040,15 +1285,19 @@ namespace Drelay.Bootstrap
                 if (_tried[current] == 0 && HasUnknownNeighbour(current))
                 {
                     int depth = _depth[current];
-                    // GOAL DISTANCE FIRST, PATH LENGTH AS THE TIE-BREAK. Nearest-first was the
-                    // right rule for a small room and the wrong one for the 1 108-cell Infested
-                    // Cellar component measured on 2026-10-20: it explored the whole south half
-                    // while the boss was north, then cycled between the two ends. The commitment
-                    // and the tried set still prevent the old ping-pong; this only decides WHICH
-                    // unexplored edge is worth walking first.
-                    if (d2 < bestGoal2 || (d2 == bestGoal2 && depth < bestDepth))
+                    // THE WALK IS SHORT; THE GOAL IS A TIE-BREAK. `depth` is the path length to
+                    // this frontier -- the travel it costs -- and the goal distance is a small
+                    // preference on top. Goal-distance-first was the fix for one 1 108-cell
+                    // Infested Cellar component and the cause of the operator's cross-room wall
+                    // sweep: every void wall cell is a frontier, so "nearest the boss" is an edge at
+                    // one end of the room and the next one is at the other. See
+                    // `FrontierGoalWeight` for the measurement and the arithmetic.
+                    float goalDistance = (float)Math.Sqrt(d2);
+                    float score = depth + (goalDistance * FrontierGoalWeight);
+                    if (result.FrontierNode < 0 || score < bestScore
+                        || (score == bestScore && d2 < bestGoal2))
                     {
-                        bestDepth = depth;
+                        bestScore = score;
                         bestGoal2 = d2;
                         result.FrontierNode = current;
                         result.FrontierDepth = depth;

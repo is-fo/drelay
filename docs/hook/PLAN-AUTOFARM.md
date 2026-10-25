@@ -32,7 +32,7 @@ arranged around it. Three findings reorganise the work:
 
 | finding | consequence |
 |---|---|
-| **Firing needs no work at all: the client already ships auto-fire.** `InputOptions.AutoFire` is an in-game input option, and with it on the client holds its own `Shooting` input; `Player.Shoot` then overrides the angle with `AimbotSystem.CalculateAimAngle(...)` whenever `Prefs.enable_aimbot` is set (`Player.cs:2970-2977`) — which the auto-aim module already forces on. | §3. **Nothing to build.** The attack loop is *auto-fire (a client setting) + the existing auto-aim module*, and the hook writes no firing input at all. It is recorded here because an earlier draft of this plan wrongly treated it as a feature. |
+| **Firing needs no work _while the game window is focused_: the client ships auto-fire.** `InputOptions.AutoFire` is an in-game input option, and with it on the client holds its own `Shooting` input; `Player.Shoot` then overrides the angle with `AimbotSystem.CalculateAimAngle(...)` whenever `Prefs.enable_aimbot` is set (`Player.cs:2970-2977`) — which the auto-aim module already forces on. **The measured exception is focus:** `DesktopInput.Update` clears `Shooting` on every frame the window is not focused (`DesktopInput.cs:313-321`), so an alt-tabbed farmer walks and dodges but stops shooting. §3 records the finding, the exception, and the small actuator (`FireControl`, `--hold-fire`, implied by `--autofarm`) that repairs it without touching the client's own Auto-Fire option. | §3. **The attack loop is *auto-fire (a client setting) + the existing auto-aim module* while focused, and *the hook holding the client's own `GameInput.Shooting`* while unfocused.** The hook writes no other firing input and never calls `Player.Shoot`. |
 | **A tuned, hazard-aware A\* already exists and is already wired to the actuator's slot** (`PathPlanner.cs`, `DodgeAdapter`'s one-frame `DodgeCommand` slot consumed by `SteeringPilot`). | 2a and 3c are mostly *goal plumbing*, not pathfinding work. §4 and §7. |
 | **Portal entry is `GmActivateObject` (id 84) and the client's own entry point is `Portal.Activate(0)`; but there is no realm/dungeon/portal *target* field anywhere in the client, and `docs/` does not mention portals at all.** | 2b and 3d are **blocked on measured data**, not on code. §5 and §8, and the collection instrument in §6. |
 
@@ -51,7 +51,7 @@ operator's, and that session should be doing §6's collection list. §3 is not w
 | path → a preference | `DodgeSolver` scores each admissible candidate by alignment with the planner's waypoint | `DodgeSolver.cs:2973-2982` |
 | movement actuation | three writes at the movement integrator's entry: `GameInput.MoveAngle.Radians`, `.Moving`, `.MoveSpeed`, with `WorldRotation` compensation | `SteeringPilot.cs:951-1000`, `:762-818` |
 | the decision → actuation slot | `DodgeCommand {None, Move, Stop}` published per frame by the adapter, consumed once by the pilot | `DodgeAdapter.cs:1149-1203`, `SteeringPilot.cs:1137-1147` |
-| firing | **a client input option, not hook work**: `InputOptions.AutoFire` (`DarzasDominion.Data/InputOptions.cs:16`) holds `Shooting`; the client's own path is `GameInput.Shooting` → `Player.Attacking` → `Player.Shoot` → the aimbot angle → the weapon gates, cooldown, animation and outbound shot. The hook does not write it — see §3 | `World.cs:12805`, `:12828`; `Player.cs:2938-2977` |
+| firing | **the client's setting while focused, the hook's one write while unfocused**: `InputOptions.AutoFire` (`DarzasDominion.Data/InputOptions.cs:16`) holds `Shooting`; the client's own path is `GameInput.Shooting` → `Player.Attacking` → `Player.Shoot` → the aimbot angle → the weapon gates, cooldown, animation and outbound shot. `DesktopInput.Update` clears `Shooting` when the window is not focused, which is what `FireControl` repairs by writing that same field before the movement integrator reads it. See §3 | `World.cs:12805`, `:12828`; `Player.cs:2938-2977`; `DesktopInput.cs:313-321`; `FireControl.cs` |
 | the collision grid | the only `byte[,]` on `World`, resolved structurally, windowed 128×128 around the player | `DodgeAdapter.cs:686-714`, `:1007-1045` |
 | whole-map grid | **not built** — specified | `HANDOFF-DIRECTED-DODGE.md` §5.2 |
 | player position, speed, course | measured every frame | `DodgeAdapter.cs:764-767`, `:1061-1120` |
@@ -91,7 +91,8 @@ per frame (frame tick, the existing sensor path)
         the same DodgeCommand slot -> SteeringPilot -> GameInput
 
 and nothing else: the aim is the auto-aim module's, and the fire is the client's own
-auto-fire option (§3).  The farmer moves; it does not shoot.
+auto-fire while the window is focused and `FireControl`'s single `GameInput.Shooting`
+write while it is not (§3).  The farmer still moves; it never aims or fires by itself.
 ```
 
 Consequences that follow from that placement, and they are the whole of the safety argument:
@@ -109,12 +110,18 @@ Consequences that follow from that placement, and they are the whole of the safe
 
 ---
 
-## 3. Firing: already a client setting — no work here
+## 3. Firing: a client setting while focused, one hook write while unfocused
 
-**There is nothing for the hook to build, and the earlier draft of this plan was wrong to call it a
-missing actuator.** The client ships **auto-fire as an input option** (`InputOptions.AutoFire`,
-`DarzasDominion.Data/InputOptions.cs:16`), toggled from the game's own input settings, and with it on
-`DesktopInput` holds `Shooting` true every frame. The rest is already in place:
+**The original finding in this section was half right, and the half it missed is the reason the
+farmer stopped shooting in the operator's sessions. It is kept here, corrected, because the
+distinction between the two halves is the whole design.**
+
+### 3.1 What is still true: the client ships the whole attack loop
+
+The client ships **auto-fire as an input option** (`InputOptions.AutoFire`,
+`DarzasDominion.Data/InputOptions.cs:16`), toggled from the game's own input settings, and with it
+on `DesktopInput` holds `Shooting` true every frame the window is focused. The rest is already in
+place:
 
 ```
 World.hehe_EB2C_E5A5_EE82_E9C5_EF68(logicDt, frameDt)     // the movement integrator
@@ -127,27 +134,99 @@ Player.Shoot (Player.cs:2938)
   :2975       angle = AimbotSystem.CalculateAimAngle(this, GetCurrentTarget(), equipmentData)
 ```
 
-So the complete attack loop is **auto-fire (a client setting) + the auto-aim module (already built)**:
-auto-aim chooses the target, the client's own `Player.Shoot` overrides the passing angle with
-`CalculateAimAngle` — the client's own leading, wand and curve math — and the weapon gates, cooldown,
-animation and outbound shot are all the client's. The hook writes nothing.
+So while the window is focused the complete attack loop is **auto-fire (a client setting) + the
+auto-aim module (already built)**: auto-aim chooses the target, the client's own `Player.Shoot`
+overrides the passing angle with `CalculateAimAngle` — the client's own leading, wand and curve
+math — and the weapon gates, cooldown, animation and outbound shot are all the client's.
 
-Three consequences for the rest of this plan:
+### 3.2 What is false: the client clears `Shooting` when the window is not focused
 
-1. **The hook must not write firing input.** Adding a `Shooting` write would duplicate a client setting
-   that already does the job and would take a switch away from the player for no capability. The hook's
-   only contribution is the aim, and that is `AUTOAIM.md`'s module, unchanged.
-2. **Auto-fire is an operator-facing prerequisite**, on the same footing as `--autoaim`: the farmer
-   README and the run checklist say *turn auto-fire on* (`PLAN-HOOK-CONTROL.md` can surface the state
-   as a diagnostic, but it is not a toggle the hook owns). A farmer that walks to a mob and does not
-   shoot is now a one-line diagnosis rather than a code hunt.
-3. **Laser and sweep weapons still take their branch before the aimbot override** (`Player.cs:2960`,
-   `:2965`), so for those the shot goes along the mouse angle and auto-aim does not steer it. That is a
-   property of the client and not something this plan changes; **ship projectile weapons first and name
-   the laser/sweep case as a limitation.**
+`DesktopInput.Update` opens with a focus gate, and it does not merely skip the auto-fire latch —
+it **writes the input false and returns**:
 
-Nothing else in this document depends on this section; it is here so that the next reader does not
-re-derive it.
+```csharp
+if (!base.Scene.WindowFocused) {
+    F418 = false;                 // the touch/controller hold
+    Shooting = false;             // <-- this line
+    AutoShooting = false;
+    Moving = false;
+    ...; return;
+}                                 // DesktopInput.cs:313-321
+```
+
+The world keeps updating: `DarzaWindow.Update` calls `CurrentScene.UpdateScene` unconditionally
+(`DarzaWindow.cs:1839-1843`), which is why an unfocused farmer keeps walking and dodging. But
+`World`'s movement integrator then reads `GameInput.Shooting` at `World.cs:12805` and finds the
+false the input poll just wrote. **The character stops attacking, and no client setting can fix
+it.** This is measured behavior, not a hypothesis: the operator's report is auto-fire on, the
+farmer following and dodging, and no shots the moment the game is not the foreground window.
+
+### 3.3 The repair: hold the client's own `Shooting` input, and only when the client says it is unfocused
+
+`FireControl.cs` is the actuator, and it is deliberately one field wide:
+
+```
+per movement-integrator call, before the original:
+    if the client says Scene.WindowFocused            -> write NOTHING (the client's poll owns it)
+    if the world is safe, or the player is dead/spirit -> write NOTHING (the client's own gates)
+    GameScene.GameInput.Shooting = true
+    call the original                                    // Player.Attacking, Player.Shoot, ...
+```
+
+Four properties make it the smallest change that fixes the defect:
+
+1. **It writes the field the client itself reads, through the client's own path.** It does not
+   call `Player.Shoot`, does not set `Player.Attacking`, and does not emit anything. Everything
+   downstream — the aimbot angle, the weapon's cooldown, the animation, the outbound shot — is
+   still the client's code, exactly as with auto-fire.
+2. **It writes only on a frame `Scene.WindowFocused` is false** — the same property
+   `DesktopInput.Update` tests at `:313` — so a focused frame is byte-for-byte the client's own
+   behaviour. The game's Auto-Fire option remains meaningful: with it off, a focused player still
+   does not shoot.
+3. **It runs where the input poll cannot overwrite it.** The write is at the top of the movement
+   integrator's existing managed replacement, after `DesktopInput.Update` and before
+   `World.cs:12805`; the movement integrator is also the one call that measures the movement the
+   pilot wrote, so no new hook point and no new patch are introduced.
+4. **It is one switch, implied by the farmer.** `--hold-fire` requests it alone;
+   `--autofarm` implies it (`Options.ApplyImplications`), because a farmer that stops shooting
+   when the operator looks at another window is not farming. In the configuration file it is
+   `"HoldFire": true`, and the written template ships that.
+
+`FireControl` is resolved and warmed by the bootstrap on every run (`StartupHook`), and it rides
+the same published replacement as the steering pilot. The native side patches that replacement
+when `DRELAY_HOOK_FIRE_REPLACEMENT=1` **or** the steering switch is on (`DrelayFrame.cpp`,
+`movementIntegrator`), so a `--hold-fire`-only run does not claim to be steering the player.
+
+### 3.4 The alternative that was rejected: spoofing window focus
+
+The client has a built-in way to pretend it is focused: `Scene.PreUpdate` treats the window as
+input-active while `DarzaWindow.ForceInputActiveUntilMs` is in the future (`Scene.cs:673-703`), a
+field its own focus-request path sets to `now + 167 ms`. Setting it to a huge value once would
+have kept the auto-fire latch working with no actuator at all.
+
+It was rejected because it restores **all** input, not one field: mouse position and buttons, the
+keyboard, every menu and ability binding — and it suppresses the client's own `ResetInputState` on
+focus loss (`Scene.cs:685-695`). A game reading input from a window it does not own, for the sake
+of one boolean, is a much larger change than writing that boolean after the poll that clears it.
+The actuator also leaves the failure mode inspectable: `bootstrap.log` names the switch, the
+held-frame count and how often the client's own `Player.Attacking` was true after the call.
+
+### 3.5 What still belongs to the operator, and what is still unproven
+
+- **Auto-fire is still the focused-play setting.** `--hold-fire` does not turn
+  `InputOptions.AutoFire` on or off; it only stops the focus-loss clear from taking the attack
+  away. A focused player with the option off still does not shoot.
+- **It holds the input; it does not aim.** Without `--autoaim` the shot follows the last mouse
+  angle the client recorded before focus was lost, because `GameInput.ShootAngle` is only updated
+  by the focused input poll. With `--autoaim` (the farm's default) `Player.Shoot` overrides that
+  angle with the client's own `CalculateAimAngle`, which is the loop this plan assumes.
+- **Laser and sweep weapons still take their branch before the aimbot override**
+  (`Player.cs:2960`, `:2965`), so for those the shot goes along the mouse angle and auto-aim does
+  not steer it. That is a property of the client and not something this plan changes; **ship
+  projectile weapons first and name the laser/sweep case as a limitation.**
+- **The live server has not been asked about held fire while unfocused.** Nothing about the
+  packet shape changes — the client's own `Player.Shoot` produces the shot — but no session with
+  `--hold-fire` has been read at the relay for `GmKicked`, and the honest status is unverified.
 
 ---
 
@@ -314,19 +393,21 @@ a bit they see (usually two) portals they can enter."* So:
 
 ### 5.3 Farming a realm
 
-With §4 in place and auto-fire on, farming is:
+With §4 in place, auto-fire on and `--hold-fire` (implied by `--autofarm`), farming is:
 
 ```
 repeat:
     target = nearest enemy within FarmEngageRadius        (§4.2, sticky)
-    if target: walk at it while the client's auto-fire and the auto-aim module do the shooting
+    if target: walk at it while the client's auto-fire and the auto-aim module do the shooting,
+               and FireControl holds the client's own Shooting input on unfocused frames (§3)
     else:      travel — the operator's start position first, then the route (§7) or a sweep
     bound every loop with: a per-loop time budget, a maximum death/nexus count,
                            and a check that `PlayerDead`/`SafeWorld` has not changed the state
 ```
 
 The farmer's whole job is *where to walk*. It never fires, never aims and never touches a weapon —
-§3 is the reason, and it is also why the loop above has no attack step in it.
+§3 is the reason, and it is also why the loop above has no attack step in it: the attack is the
+client's own path plus the one input `FireControl` holds when the client has stopped polling.
 
 The operator's own observation — *"the bottom part of the map is probably the best place to start
 farming"* — is a **route or a target point**, not a policy: after entering a realm, the first travel
@@ -642,7 +723,7 @@ Ordered so that each row is independently testable and only the last two need th
 | 7 | §8.1 the full-grid mirror | identity measurement from §6 | 4 |
 | 8 | §8.2–8.4 the dungeon whitelist, clear-and-advance, exit | yes | 5, 6, 7 |
 | 9 | §8.6 boss-specific behaviour | **blocked on research, not on this plan** | — |
-| — | §3 firing | **not a work item** — auto-fire is an in-game input option | — |
+| — | §3 firing | **built** — the client's auto-fire covers focused play; `FireControl` holds `GameInput.Shooting` on unfocused frames, because the client's own input poll clears it (`DesktopInput.cs:313-321`) |
 
 Rows 1–2 are the first deliverable and they are entirely offline: **a character that walks at the
 nearest mob and stops at its edge, while the client's own auto-fire and the existing auto-aim module do
@@ -722,11 +803,13 @@ at zero cost and with no code.
 - **What has *not* been tested is a client that walks itself while firing.** Neither half is new —
   the dodge's steering is measured server-accepted with no `GmKicked` ever observed, and auto-fire is
   the operator's own setting — but the *combination* is a session nobody has run, and the run
-  checklist's live check is exactly that: auto-fire on, the farmer walking, the relay watching for a
-  kick. The relay is the witness, and it is a log read.
-- **Auto-fire is a prerequisite the plan cannot assert.** It is a client input option (§3); if it is
-  off, the farmer walks to mobs and nothing happens, which is a one-line diagnosis and not a bug to
-  chase.
+  checklist's live check is exactly that: auto-fire on, `--hold-fire` on (or `--autofarm`, which
+  implies it), the farmer walking, the relay watching for a kick. The relay is the witness, and it
+  is a log read. §12.10 records the unfocused-window correction that made `--hold-fire` necessary.
+- **Auto-fire is still the focused-play prerequisite, and `--hold-fire` is a different thing.** The
+  client option (§3) decides whether a *focused* player keeps shooting; the hook's switch only stops
+  the client's focus-loss clear from taking the attack away. With both off, the farmer walks to mobs
+  and nothing happens, which is a one-line diagnosis and not a bug to chase.
 - **No anti-detection claim of any kind is made.** The project's stated position is unchanged: the
   traffic shape is what a player could produce with a keyboard and a mouse, the relay and the hook
   are documented, and use is at the operator's own risk (`README.md` disclaimer).
@@ -1158,12 +1241,57 @@ Two smaller measurements worth having. The realm reports `CanTeleport = true`, a
 appears between two samples of a character that was farming (f 10990 → 11020) — so positions in that
 map are not always walks, and a recorder that treats every pair of samples as a step records a
 teleport as one. And the whole lobby is four portals inside a 30-unit square, which makes §5.2's
-"walk down a bit" a route of a few seconds rather than a navigation problem.
+"walk down a bit" a route of a few seconds rather than a navigation problem.### 12.10 The correction to §3: the attack input is the hook's on unfocused frames
+
+The operator's report after a live session was that auto-fire is on, the farmer keeps walking and
+dodging, and **the character stops shooting as soon as the game window is not focused**. §3's
+earlier claim — "firing needs no work at all" — was true of focused play and false of the run the
+farmer is actually used for. The defect is the client's own focus gate:
+
+```csharp
+if (!base.Scene.WindowFocused) {
+    Shooting = false; AutoShooting = false; Moving = false;
+    ...; return;
+}                                   // DesktopInput.cs:313-321
+```
+
+The world keeps updating (`DarzaWindow.cs:1839-1843`), which is why movement survived; the input
+poll does not, which is why the attack did not. `World.cs:12805` reads the false it wrote.
+
+**What was built.** `FireControl.cs` (new, `Drelay.Bootstrap`) writes the client's own
+`GameScene.GameInput.Shooting = true` from the existing movement-integrator replacement, before
+the original runs, and **only when `Scene.WindowFocused` is false**. It reads the same property
+`DesktopInput.Update` tests, through an emitted getter
+(`FieldAccessor.BoolProperty`), so a focused frame is untouched and the game's Auto-Fire option
+still governs focused play. It gates on the same dead/safe/spirit state the steering pilot reads,
+and after the original it reads `Player.Attacking` to count how often the client accepted the
+write. It never calls `Player.Shoot` and writes no other firing input.
+
+**How it is switched.** `--hold-fire` (or `"HoldFire": true`) sets
+`DRELAY_HOOK_FIRE_REPLACEMENT=1` and `DRELAY_HOLD_FIRE=1`; the native side patches the movement
+integrator when either that flag or the steering switch is on (`DrelayFrame.cpp`), so the two
+features share one replacement and one trampoline. `--autofarm` implies `--hold-fire`
+(`Options.ApplyImplications`), and the first-run template ships `"HoldFire": true`. A run with
+none of them still publishes the replacement and only calls through.
+
+**What checks it.** `FireControlVerify` (`tools\FireControlVerify`) compiles the real
+`FireControl.cs` and `FieldAccessor.cs` against a fake game shaped like the client and drives the
+module through `Resolve`/`BeforeOriginal`/`AfterOriginal`: a focused frame writes nothing, the
+startup grace writes nothing, the first post-grace unfocused frame holds `Shooting`, and the
+safe/dead/spirit/zero-health gates are honoured (18 assertions). `LauncherHarness` C11 pins the
+switch, the two names it writes, the three it does not (`DRELAY_HOOK_MOVE_REPLACEMENT`,
+`DRELAY_MOVE_STEER`, `DRELAY_FRAME_REPLACEMENT`), the config spelling and the stale-inherited-value
+rule; C6 and C10 assert the template and the farm implication. `Test-HookOffline.ps1` runs all of
+them. The bootstrap build compiles `FireControl` against the real field names, and the 11 accessors
+it resolves are the ones §1's inventory already names.
+
+**What is not proven.** No live session with `--hold-fire` has been read at the relay, so
+`GmKicked` is unverified for held fire exactly as it is for auto-aim; and the first live run
+should read `<run-dir>\bootstrap.log` for `fire control: the window is unfocused ...` with a
+non-zero held-frame count. The focus gate itself is a client behaviour measured from the
+decompiled `DesktopInput.Update`, not a server fact.
 
 
-
-
-### 13. The private module: what ships, what does not, and how to drop it in
 
 The operator's constraint, recorded before the next row was built:
 
@@ -1222,11 +1350,18 @@ Both go through the launcher's single implication pass, so the two spellings pro
 | the dodge (`DRELAY_DODGE=1`) | the farmer publishes a POINT GOAL; the solver is the only thing that turns it into a heading. A goal nobody reads is a number. |
 | the live actuator (`DRELAY_DODGE_ACT=1`, `DRELAY_MOVE_STEER=dodge`) | the decision has to reach the input or the character never walks. This is the *same* actuator `--dodge-act` names — `--autofarm` does not add a second way to move the player. |
 | `AutoAim = "closest"`, **only when no other source chose a mode** | `Player.Shoot` aims through the aimbot, so without a mode the client shoots somewhere other than where the character walked. An operator's `--autoaim highesthp` or config `AutoAim` is left alone. |
+| the attack input held (`DRELAY_HOLD_FIRE=1`, with `DRELAY_HOOK_FIRE_REPLACEMENT=1` to patch the replacement it writes from) | the client's own `DesktopInput.Update` clears `GameInput.Shooting` on every frame the window is not focused (`DesktopInput.cs:313-321`), so without this the farmer walks and dodges with auto-fire on and never shoots. This is §3's actuator; it writes only that one field and only on unfocused frames, so focused play is still the client's own Auto-Fire option. |
 | `DRELAY_DODGE_FARM=1` | the module's own switch (`DodgeConfig.FarmMode`). Nothing else in the launcher writes it, and a stale value in the operator's shell is dropped when the launcher writes its own. |
 
-**Firing is still not the hook's, and must not be.** `PLAN-AUTOFARM.md` §3: auto-fire is the client's
-`InputOptions.AutoFire`, and the hook writes no firing input on any run. The launcher help says so,
-because "it walked up and did not shoot" is the one failure `--autofarm` cannot diagnose for you.
+**Firing is now the hook's business for exactly one case, and the earlier absolute claim is
+retracted with its reason.** `PLAN-AUTOFARM.md` §3: auto-fire remains the client's
+`InputOptions.AutoFire` and is what the client does while the window is focused. What the hook
+adds is the one input the client stops writing on an unfocused frame — the client's *own*
+`GameInput.Shooting`, written before the movement integrator reads it — so the farmer that is
+walking and dodging while the operator is in another window keeps attacking too. It never calls
+`Player.Shoot` and never writes any other firing input. The launcher help says which switch does
+it (`--hold-fire`, implied by `--autofarm`), because "it walked up and did not shoot" still has
+one other cause: the game's own Auto-Fire option being off while the window is focused.
 
 Two contradictions are handled rather than discovered: `--autofarm --move-steer X` is **refused** by
 name (two pilots, both typed by hand), and `"Farm": {"Enabled": true}` in the file beside
@@ -2118,6 +2253,54 @@ and no route to the marker is a dungeon this module cannot solve, and the answer
 but the decision to leave (§8.4's nexus) -- deliberately still unwritten. And the only proof that
 matters is the next run: one Infested Cellar session whose `MAPROUTE` line shows the floor growing
 while the character is moving, and a boss reached.
+
+### 14.14 Quest pathing as two switches: the world, and the dungeon
+
+The operator's sentence is the requirement: *"Pathing to quest should be a toggle in the config
+file. Two options, on/off in world, on/off in dungeons."* The single `DodgeConfig.FarmQuest` (and its
+`DRELAY_DODGE_FARM_QUEST` environment switch) is therefore split into two, and the configuration file
+is the surface that names them:
+
+```jsonc
+"Farm": {
+  "Enabled": false,
+  "QuestWorld": true,        // the realm and the lobby
+  "QuestDungeons": true      // MapInfo.Difficulty >= 2
+}
+```
+
+**(a) The boundary is the client's own tier.** §12.9 measured `MapInfo.Difficulty` as 0 = lobby,
+1 = realm, 2 = dungeon, and nothing else about a map is a reliable identity. `QuestReader` resolves
+`World.MapInfo` and its `Difficulty` byte, publishes `DodgeSnapshot.InDungeon` every frame, and
+`DodgeConfig.QuestPathingHere(inDungeon)` is the one place the choice is made. The lobby is on the
+WORLD side: a quest NPC in the Tavern is a legitimate destination, and two switches were asked for,
+not three. A frame or a build where `MapInfo` cannot be read is the world side too -- a marker the
+reader can see is not refused because the tier is unknown.
+
+**(b) The switch is a READ gate, not a second policy.** `QuestReader.Fill` returns before it publishes
+a marker when the applicable switch is off, and the private farmer clears its hold and never calls
+`ChooseQuest`. The snapshot's quest list is left as `Clear()` left it -- empty -- so a run with quest
+pathing off is byte-identical to one whose reader found nothing, which is the same A/B property the
+old switch had. Nothing downstream changes: a published marker is still a POINT, and the planner,
+admission, the score terms, the hysteresis and the escape floor are the code they were.
+
+**(c) The launcher carries both values explicitly.** `Farm.QuestWorld`/`QuestDungeons` are nullable
+per-field sources, so the merged run gets the compiled default (on) when the file is silent;
+`EnvironmentBlock` writes `DRELAY_DODGE_FARM_QUEST_WORLD` and `..._DUNGEONS` as `1` or `0` whenever
+the farmer is on. The hook's `DodgeConfig.FromEnvironment` reads the specific name first and falls
+back to the old master `DRELAY_DODGE_FARM_QUEST`, which still turns both off -- so an operator's
+existing environment keeps working. The two flags exist because every config field has one (§13 C7 of
+`HANDOFF-LAUNCH-CONFIG.md`); the config file is the on/off surface, and a flag re-enables one value
+for a run.
+
+**(d) What checks it.** `WorldLogVerify` drives the real private reader against the fake client with
+`Difficulty = 2` and `Difficulty = 1`: the dungeon publishes nothing with `QuestDungeons` false and
+its markers with it true, the realm does the symmetric test for `QuestWorld`, and the snapshot's
+`InDungeon` is asserted rather than inferred. `LauncherHarness`'s C6 pins the template's two keys and
+their on defaults, C7 the schema/flag table in both directions, and C10 the environment the farmer
+writes -- including an explicit `0` for a file that set one off, and the absence of both names on a
+run that did not ask for the farmer. The build prints `questWorld=`/`questDungeons=` on the farm
+settings line, so a live session's arm-time log says which pair it is actually running.
 
 ### 15. The rewrite: `DungeonMap` + `DungeonSolver` replace `MapRoute`
 

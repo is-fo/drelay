@@ -2,7 +2,9 @@
 
 **Status: built and offline-verified. Not run in the live client.** Written 2026-10-20 on branch
 `feat/dungeon-solver`, replacing the earlier `MapRoute.cs` attempt. This is the record of the
-rewrite: what the old module got wrong, what the new one is, and which checks hold it.
+rewrite: what the old module got wrong, what the new one is, and which checks hold it. §8.6 is the
+2026-10-22 revision for the operator's spawn-room report: void walls settle after the streamer's
+delivery window, the walk no longer stops at a frontier, and the frontier rank is local.
 
 Read with: [`PLAN-AUTOFARM.md`](PLAN-AUTOFARM.md) §8 (the dungeon work in the farmer plan) and
 §14.6–14.13 (the measurements that forced each rule). The operator's specification is in §14.13:
@@ -18,15 +20,16 @@ Read with: [`PLAN-AUTOFARM.md`](PLAN-AUTOFARM.md) §8 (the dungeon work in the f
 ```
 DodgeAdapter.RefreshGrid (every 30 frames, and on a grid/map change)
     classify each window cell: out-of-map | collision | NoWalk tile | floor tile | no tile
-    └─ DungeonMap.Observe(x, y, source)                  <- the only place knowledge enters
+    └─ DungeonMap.Observe(x, y, source)                  <- the tile half of knowledge
 
-DodgeAdapter.FillSnapshot (every frame, farm run, quest goal, planner blind)
-    └─ DungeonSolver.TryWaypoint(player, goal, out waypoint)
+DungeonSolver.TryWaypoint (every frame the dungeon owns the goal)
+    └─ DungeonMap.SettleNear(player, frame)              <- void walls become walls
+    └─ the committed frontier is spent / advanced
          ├─ goal is reachable over known floor?  -> route to it
          ├─ a reachable floor cell is within 3   -> route to that (marker on a wall/occupied tile)
+         ├─ a hard frontier (floor beside unknown) exists -> walk to it, spend it on approach
          ├─ optimistic A*: cross NoWalk placeholders toward the goal -> walk to the first wall
          │     └─ tile converts? continue : mark that wall blocked and recompute
-         ├─ a hard frontier (floor beside unknown) exists -> committed frontier walk
          └─ otherwise                            -> boundary probe (floor beside a NoWalk wall)
     └─ snapshot.GoalX/Y = waypoint; GoalKeepWalking = true
 ```
@@ -60,7 +63,7 @@ game accessor, and both compile into `SolverHarness` with no client in sight.
 
 ---
 
-## 2. `DungeonMap` — four states, and the third one is the dungeon
+## 2. `DungeonMap` — five states, and the last two are the dungeon
 
 | state | meaning | may it be walked on? |
 |---|---|---|
@@ -68,8 +71,18 @@ game accessor, and both compile into `SolverHarness` with no client in sight.
 | `Floor` (1) | a tile exists and is walkable | yes, and the only state a route uses |
 | `Wall` (2) | nonzero collision byte, or outside the map | no, permanently |
 | `ProvisionalWall` (3) | a `NoWalk` tile | no, but a later floor tile **may** override it |
+| `Settled` (4) | absent or `NoWalk` and near the character longer than the streamer's delivery delay | no; no frontier, no boundary, not optimistically traversable; a later floor tile **may** override it |
 
-The third state is a measurement, not a guess. In River Maze one boss-room cell read `NoWalk` for
+The fifth state is the Infested Cellar's spawn room. Its walls are **void** — absent tiles, which
+are exactly what unexplored space looks like — so every wall cell was a frontier and the character
+walked to all of them. `DungeonMap.SettleNear` stamps every cell within `SettleRadius` (2) of the
+character when it first comes near, and `SettleFrames` (90) later turns a cell that is still
+`Unknown` or `ProvisionalWall` into `Settled`. The measured placeholder-to-floor delay is 70 frames,
+and the settle radius is smaller than the reveal the streamer uses, so a real tile has already had
+its chance. A later floor observation still overrides a settlement: it is an inference from absence,
+not the server's answer.
+
+The third state is still a measurement, not a guess. In River Maze one boss-room cell read `NoWalk` for
 seventy frames and then became the boss's floor (`20261020-181445-p4196`). A cache that treats
 `NoWalk` as permanent closes a room that is still arriving; a cache that treats it as unknown turns
 a real wall into a frontier and the character presses it. So:
@@ -77,6 +90,8 @@ a real wall into a frontier and the character presses it. So:
 - **floor is final** — the streamer does not turn a walkable tile into a wall;
 - **a hard wall is final** — the server's nonzero collision byte does not become floor;
 - **`NoWalk` is provisional** — a later floor observation overrides it;
+- **a settlement is provisional too** — only floor overrides it, and re-reading the same `NoWalk`
+  does not reopen it (or a solid wall would be settled and probed for ever);
 - **an absent tile is no information** — `GetTile` returns null for anything the streamer has not
   reached, and reading that null as a wall is what sealed every dungeon in the 2026-10-20 sessions.
 
@@ -95,15 +110,19 @@ that must be refused, and a 1 024 × 1 024 dungeon (1.05 M) fits.
 **Search.** One breadth-first walk over `Floor` cells answers three questions in a single pass:
 
 - is the goal's own cell reachable? Then the route is the parent chain to it;
-- if not, which untried frontier is nearest **by path length**? The frontier list is collected
-  during the walk, so no second scan is needed;
+- if not, which untried frontier is cheapest to walk to? The frontier list is collected during the
+  walk, so no second scan is needed;
 - which reachable floor cell is nearest the goal? The solver uses this only to decide that a marker
   sitting on a wall or an occupied tile is "a wall away" rather than "another room away".
 
-A frontier is *a floor cell with a 4-neighbour that has never been painted*. A `NoWalk` wall is not
-a frontier. That single definition is what retired the Infested Cellar's east wall. The node budget
-is 40 000; the budget is a frame-cost bound, and the best frontier found so far is still a useful
-direction when it runs out.
+A frontier is *a floor cell with a 4-neighbour that has never been painted*. A `NoWalk` wall and a
+`Settled` wall are not frontiers. That single definition is what retired the Infested Cellar's east
+wall; the settlement state is what retires the spawn room's void ring once the character has walked
+past it. A frontier is ranked by `path depth + 0.25 × distance to the goal`: the walk is kept short
+and the goal is a nudge. Pure goal-distance order is what made the character cross the spawn room
+between opposite walls, because every void wall cell was a frontier and the boss was outside the
+room. The node budget is 40 000; the budget is a frame-cost bound, and the best frontier found so far
+is still a useful direction when it runs out.
 
 **Boundary probes are the other half.** A live dungeon defeats the frontier rule completely: the
 streamer paints the whole window `NoWalk` before the real tiles arrive, so a room can have **zero
@@ -152,20 +171,22 @@ The route to it is recomputed when the plan is stale (30 frames), when the chara
 6 units off it, or when the map resolves the frontier. **The choice is the state; the path is a
 derived value.** That split is the fix for the two-point ping-pong.
 
-The frontier is chosen **nearest first by BFS depth**, with distance to the goal only as a
-tie-break. Nearest-first is what makes a dead end cheap: a stub is entered, spent, and the next
-choice is generally the junction it came from. A goal-biased choice would pick the east wall again.
+The frontier is chosen to **minimise the walk to it**, with the goal distance as a small preference
+(`path depth + 0.25 × goal distance`). The nearest-first part is what makes a dead end cheap: a stub
+is entered, spent, and the next choice is generally the junction it came from. Pure goal-distance
+order is what made the character cross the Infested Cellar's spawn room between opposite walls; the
+goal is still a tie-break so a fork prefers the boss side.
 
 ### 3.3 How a dead end is spent (this is the backtrack)
 
-A frontier leaves the committed state in exactly four ways, and each is counted separately:
+A frontier leaves the committed state in exactly five ways, and each is counted separately:
 
 | way | signal | counter |
 |---|---|---|
 | the map **opened** at it | when it stops being a frontier, a floor neighbour other than the way in | `explored` |
 | the map **closed** at it | it stops being a frontier, but the only floor neighbour is the way in | `dead end` |
-| the character stood on it and nothing changed | `DwellFrames` (60) with no version growth | `dead end` |
-| a boundary probe revealed nothing | `BoundaryDwellFrames` (75) at a `NoWalk` edge with no growth; its nearby boundary cells are spent with it | `dead end` |
+| the character **walked up to it** and it is still a frontier | `SpendRadius` (1.5) with no map growth; the walk continues | `dead end` |
+| a boundary probe was passed | `SpendRadius` at a `NoWalk` edge with no growth; its nearby boundary cells are spent with it | `dead end` |
 | the character could not reach it | `ExploreTimeoutFrames` (300) | `timeout` |
 | an optimistic wall did not convert | 75 frames at the floor cell before it; the wall cell is `MarkBlocked` | `dead end` |
 
@@ -182,13 +203,20 @@ and it needs no special case in the follower.
 says the character did not get there. They look identical in `refused`, and they need different
 answers.
 
-### 3.4 Standing still is part of the algorithm
+### 3.4 The character does not stop
 
-While the character is on the committed frontier and it has not resolved, the solver publishes that
-same cell. The existing arrival policy stands there, and the streamer paints. A dungeon does not
-reveal itself to a character that keeps walking; `DwellFrames` is the measured one second that gives
-a cell time to arrive. Publishing the frontier itself (rather than "wait") is what keeps the whole
-contract one point.
+The streamer reveals around the character, not on its command: a tile arrives because the character
+came near, and it lands whether or not the character is still standing there. The earlier build made
+the character stand on every frontier for 60 frames (75 at a boundary) to give the tile time, and the
+operator measured the cost — *"it does this at a snails pace"*. The spawn-room fixture cost one
+60-frame stop every two cells, which was the whole of that pace.
+
+So a hard frontier and a boundary probe are spent the moment the character comes within
+`SpendRadius` (1.5) of them; only the **optimistic wall** still waits, because there the character is
+by definition testing whether a specific placeholder converts. The void cells the character passes
+settle into walls on their own (`DungeonMap.SettleNear`), so the next plan already knows the wall
+behind it is a wall. The module still writes one point, and it is still a place to walk *to*, not a
+place to stand.
 
 ### 3.5 The goal
 
@@ -211,17 +239,26 @@ units; this is the same rule the planner's point-goal snap uses.
   binding identity is the same `byte[,]` and dimensions the window uses.
 - `DodgeAdapter.FillSnapshot` asks for a waypoint only when the frame carries a **quest goal**
   (`s.GoalIsQuest`), the goal is more than 10 units away, the solver has a map, and either the last
-  planner answer was blind (`NoTarget` / `Unreachable` / `NodeCap`) or the goal is beyond 80 units.
-  A 45-frame hold stops the two goal sources alternating (the waypoint has a path; the boss's own
-  position may not).
+  planner answer was blind (`NoTarget` / `Unreachable` / `NodeCap`), the goal is beyond 80 units, or
+  the solver **holds a route**. A 120-frame hold stops the two goal sources alternating (the waypoint
+  has a path; the boss's own position may not). `HasActiveRoute` is the flag that makes the walk
+  continuous: without it the dungeon stops being asked once the planner has a route to the last
+  waypoint, and the character reverts to the boss marker mid-walk.
 - The published goal sets `GoalKeepWalking = true`, so the farm arrival policy does not stop at
   each waypoint.
 - **Enemy goals are deliberately excluded.** A farmer stops three units from a mob and lets
   auto-fire work; a chain of waypoints would walk the character through the mob it was meant to
   shoot.
 - The report line is `PHASE 3 DODGE DUNGEON | <Status()> | goal from the dungeon <n> frame(s)`.
-  `floor` must grow while the character is moving; `frontier` is what says whether there is still
-  somewhere to go; `dead end` and `backtrack` are the operator's requested behaviour, counted.
+  `floor` must grow while the character is moving; `settled` is the void ring being retired;
+  `frontier` is what says whether there is still somewhere to go; `opt` is the optimistic A* and
+  `probe` is the boundary walk, counted separately so a run can prove that the preferred route —
+  the goal-directed A* through placeholders — is what is actually being used. `dead end` and
+  `backtrack` are the operator's requested behaviour, counted.
+- `PHASE 3 DODGE SPEED` is the pace instrument: move frames counted by the commanded
+  `SpeedScale` (`1.00`, `0.70`, `0.35`, other) plus the held count. A character that looks slower
+  than full speed while a dungeon route is being followed must show up here as `0.35`/`0.70` frames;
+  if the speed is full, the line says so and the impression is wrong.
 - Arm-time warming covers `TryWaypoint`, `Observe`, `Bind`, `Status` and `DungeonMap.Observe`, so a
   first call cannot be JIT-compiled inside a patched game frame.
 
@@ -234,13 +271,14 @@ They run on **every** `SolverHarness` invocation, including the short run in
 
 | # | check | result |
 |---|---|---|
-| D1 | the four cell states; floor is final, a hard wall is final, `NoWalk` upgrades, an absent tile is unknown; the same array keeps the map, a new array clears it, an over-cap map is refused by name. | PASS |
+| D1 | the five cell states; floor is final, a hard wall is final, `NoWalk` upgrades, an absent tile is unknown, a nearby unpainted/`NoWalk` cell settles after `SettleFrames` while a distant unknown does not, and a later floor observation overrides the settlement; the same array keeps the map, a new array clears it, an over-cap map is refused by name. | PASS |
 | D2 | a U-corridor whose goal is behind the wall is walked the long way round; the first waypoint goes east along the U, not south into the wall; the walk arrives. | PASS: 7 goal plans, 166 steps |
-| D3 | a blind stub toward the goal is entered, found **closed**, marked a dead end, backtracked out of, and the goal beyond it reached; the most-visited cell is bound (5). | PASS: 1 dead end, 1 backtrack, goal in 86 frames, max 5 visits |
-| D4 | a room with one entrance is left through that entrance and the goal beyond its wall is reached. | PASS: left the room, goal in 88 frames |
+| D3 | a blind stub toward the goal is entered, found **closed**, marked a dead end, backtracked out of, and the goal beyond it reached; the most-visited cell is bound. | PASS: goal in 82 frames, max 4 visits |
+| D4 | a room with one entrance is left through that entrance and the goal beyond its wall is reached. | PASS: left the room, goal in 90 frames (was 596 with the dwell) |
 | D5 | state is per map: a new array starts empty, an empty map refuses rather than inventing a route, counters survive a rebind, `Reset` clears everything. | PASS |
-| D6 | a room whose entire boundary is a `NoWalk` placeholder, with two doorways left as placeholders, is probed at the boundary, the door converts, and the goal beyond is reached. | PASS: boundary probe and arrival |
-| D7 | a REAL `NoWalk` wall on the direct goal line is planned through optimistically, bumped, blocked, and the route recomputed around it through a placeholder door. | PASS: all 10 wall rows blocked, goal reached, first waypoint east |
+| D6 | a room whose entire boundary is a `NoWalk` placeholder, with two doorways left as placeholders, is probed at the boundary, the door converts, and the goal beyond is reached. | PASS: boundary probe and arrival in 36 frames |
+| D7 | a REAL `NoWalk` wall on the direct goal line is planned through optimistically, bumped, blocked, and the route recomputed around it through a placeholder door. | PASS: wall rows blocked, goal reached, first waypoint east |
+| D8 | **the operator's spawn room**: a room whose walls are void (absent tiles), an exit SOUTH, and a boss marker NORTH-EAST beyond the east wall. The void ring must settle, the character must not stop at a frontier, and it must leave through the real exit without crossing the room between opposite walls. | PASS: goal in 242 frames, 0 stalls, most-visited cell 3; the old rule did not reach it in 5 000 frames |
 
 The trace replay (`--trace <run>/trace.jsonl --goal X,Y [--map N]`) now feeds recorded `src` windows
 into `DungeonMap` and walks the result. It prints the measurement (`dungeon (trace, map N): ...`) and
@@ -256,8 +294,12 @@ Those are the next session's `PHASE 3 DODGE DUNGEON` line.
 ## 6. Limits, stated rather than hidden
 
 - **The map is only what the window has read.** `GmTiles` streams; `DungeonMap` can route only over
-  cells that have arrived as floor. A map that streams slower than 60 frames per cell costs one
-  dwell per cell.
+  cells that have arrived as floor. A tile that arrives after the settlement window is still accepted
+  — a floor observation overrides a `Settled` cell — but the walk may already have gone around it.
+- **The settlement is an inference.** `SettleRadius` (2) is deliberately smaller than the reveal the
+  streamer uses, and `SettleFrames` (90) is above the measured 70-frame placeholder delay. A streamer
+  that delivers a real tile to a cell two cells from the character later than 90 frames would be
+  walled off until the tile arrives, and then the floor observation reopens it.
 - **The search is a 4-neighbour BFS.** That is the map's own move model; diagonal moves are the
   planner's job, and this module only publishes a point.
 - **The budget is finite.** A dungeon larger than 40 000 nodes per plan returns the best frontier it
@@ -282,6 +324,11 @@ state.
 ---
 
 ## 8. The first live dungeon run: sealed by placeholders
+
+**THIS SECTION IS THE RECORD OF THE RUNS, IN ORDER.** Where an earlier run says "the fix is a
+dwell" or "the probe stands for 75 frames", §8.6 supersedes it: the current module spends a hard
+frontier and a boundary probe on approach and does not stop. The history is kept because the
+measurements are what the current rules are built on.
 
 `20261020-223237-p14412` is the session the operator described as “got stuck walking in circles
 inside a room” in **Chasm of Dread**, and “stuck in spawn room walking up and down” in **River Maze**.
@@ -491,3 +538,83 @@ it stops a solid wall from being tested ahead of an obvious opening.
 still in the spawn room, because real unknown edges are walked first. The unavoidable part remains:
 a doorway that has never been streamed cannot be known, so the character still has to walk near the
 room's boundary at least once. The aim is one perimeter pass, not a wall-cell-by-wall-cell probe.
+
+### 8.6 The seventh report: the void walls, and the pace
+
+The operator's next report is the one this revision answers:
+
+> It often gets stuck in Spawn Room touching all walls. ... It is two issues at once making this
+> unbearable. 1) it walks slower than full speed for some reason and 2) it will touch a wall at one
+> end of the room, and then crawl to the other side of the room and then back. ... The "walls" in the
+> Infested Cellar spawn room are void tiles, they might look like uncovered tiles.
+
+There is no live trace of this session in the repository, so the shape was made into the `D8`
+fixture: a room whose walls are **absent tiles** (not `NoWalk`), an exit SOUTH, and a boss marker
+NORTH-EAST beyond the east wall. The old build (goal-ranked frontiers plus the 60-frame dwell) did
+not reach the goal in 5 000 frames, spent 4 299 of them beside a void cell, entered its most-visited
+cell 136 times, and counted 49 dead ends and 49 backtracks. It was touching the whole room and
+crossing it.
+
+Three rules came out of that reproduction, and each addresses one half of the report:
+
+1. **Void walls settle.** `DungeonMap.SettleNear` stamps a cell when the character first comes within
+   `SettleRadius` (2) and turns it into `Settled` after `SettleFrames` (90) if it is still `Unknown`
+   or `ProvisionalWall`. The measured placeholder-to-floor delay is 70 frames, and the radius is
+   smaller than the streamer's reveal, so a real tile has already had its chance. A settled cell is
+   not a frontier and not a boundary, so the room stops offering its own walls as destinations. A
+   later floor observation still overrides it.
+2. **The walk does not stop.** A hard frontier and a boundary probe are spent at `SpendRadius` (1.5)
+   and the character keeps walking; only the optimistic wall still waits for its placeholder. The
+   streamer reveals around the character, and the `D8` run spends 0 of its 242 frames standing. The
+   old build's 60 frames per frontier was the "slower than full speed" half of the report.
+3. **The frontier is local, with the goal as a nudge.** A frontier is ranked by
+   `path depth + 0.25 × goal distance`, not goal distance first. The spawn room's void perimeter made
+   every wall cell a frontier, and the goal-nearest one was often on the opposite side of the room —
+   the crossing in the report. The commitment and the tried set still prevent the old ping-pong.
+
+The `D8` fixture now reaches the goal in 242 frames, 0 stalls, most-visited cell 3. `D3` fell from
+696 to 82 frames and `D4` from 596 to 90: the pace was the dwell, not the map. The two remaining
+risks are stated in §6: the settlement is an inference, and a tile that arrives after the window is
+reopened by its floor observation but the walk may already have gone around it.
+
+**What the next live run must show.** `settled` should climb while `floor` is roughly flat in a room
+whose walls are void, and `floor` should grow at the real doorway. `dead end` will be higher than
+before — a frontier spent on approach is still a dead end — but the position should not shuttle
+between the room's two ends and the character should not stand still. If `settled` climbs to the whole
+room and `edge` is 0 while the boss is still unreachable, the component really is sealed and the
+answer is the exit decision, not another probe.
+
+### 8.7 The 2026-10-23 session ran the old module
+
+`20261023-013427-p43352` was reported as the Infested Cellar being *decent* and River Maze being
+*terrible — stuck in the spawn room*. **It did not run this solver.** Its `bootstrap.log` carries
+`PHASE 3 DODGE MAPROUTE` 17 times and no `PHASE 3 DODGE DUNGEON`; the `hook/out/Drelay.Bootstrap.dll`
+that session used contained `MapRoute` and no `DungeonSolver`. The old module's River Maze line is the
+operator's complaint in numbers: `0 frontier left, 3111 plan, 2331 waypoint, 3001 refused, 0 dead
+end, 75 explored` and one goal plan — it was mapped, refusing, and walking a loop.
+
+The working-tree `DodgeAdapter` calls `DungeonSolver`, but `hook/out` had not been rebuilt from it.
+`build.ps1 -Managed` now produces a DLL containing `DungeonSolver`, `DungeonMap`, `SettleNear`,
+`HasActiveRoute` and `OptimisticPlans`. Replaying the same session's final River Maze `src` window
+through the current solver, with the session's own quest marker **(570.5, 488.5)**, gives:
+
+```
+dungeon map ON (... 1346 floor, 159 wall, 2400 provisional, 0 settled, 0 frontier, 220 edge,
+    1 plan (0 goal), 1 opt, 0 probe, ...)
+2 waypoint(s) walked from (514.5,513.5) to (524.5,509.5), 50.567 unit(s) from the goal (SHORT)
+```
+
+**One optimistic plan and no boundary probe.** The first waypoint is the wall between the main room
+and the disconnected floor chamber that is the doorway signal — the route the old module never took.
+The static replay stops there because a recording cannot convert the placeholder; the live streamer
+is what turns it into floor.
+
+The old run also shows the speed defect in the same log: the world log's raw displacement is
+**2.2 u/s** for long stretches while the adapter's recovered speed is **6.46 u/s**, i.e. the dodge was
+commanding `SpeedScale` 0.35 while walking straight lines. The rebuilt report now prints
+`PHASE 3 DODGE SPEED | move 1.00=… 0.70=… 0.35=… other=… | held …`, so the next session can say
+whether the pace is fixed in its own numbers rather than from an impression.
+
+**Before the next run:** launch the rebuilt `hook/out/Drelay.Launcher.exe` (or update whatever
+`--bootstrap` path the shortcut uses). The first dungeon line must read `PHASE 3 DODGE DUNGEON`, not
+`MAPROUTE`; a `MAPROUTE` line means an old bootstrap is still being loaded.

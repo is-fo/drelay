@@ -179,6 +179,11 @@ comes alive when the operator reaches a zone rather than at a moment decided by
   wall is between the player and the target; projectiles stop at walls in this game. The
   client's own selection has the same property, so this is not a regression, but a
   target behind a wall is still a target.
+* **It does not keep the attack input alive when the window is unfocused.** The client's
+  `DesktopInput.Update` clears `GameInput.Shooting` on every unfocused frame
+  (`DesktopInput.cs:313-321`), so auto-aim plus the game's Auto-Fire still stops shooting on
+  an alt-tab. `--hold-fire` (or `--autofarm`, which implies it) repairs that one input; see
+  `PLAN-AUTOFARM.md` §3 and §12.10. The two are independent switches.
 * **No manual override.** The chosen target wins for as long as it is in range and
   damageable; the module does not yield to the mouse.
 * **The server has not been asked.** Aiming is a client-side angle, and the angle that

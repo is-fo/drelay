@@ -285,6 +285,7 @@ namespace Drelay.Bootstrap
 
         private static long _loggedFrames;
         private static int _failureLogged;
+        private static int _fireFailureLogged;
         private static long _totalMoved;
 
         /// <summary>Whether the field lookups resolved, for the startup log and the summary.</summary>
@@ -1325,6 +1326,26 @@ namespace Drelay.Bootstrap
         [MethodImpl(MethodImplOptions.NoInlining)]
         public static void MovementIntegratorReplacement(IntPtr self, float logicDt, float frameDt)
         {
+            // THE ATTACK INPUT FIRST, AND IT IS INDEPENDENT OF STEERING. This replacement is
+            // patched for `--hold-fire` even when `DRELAY_MOVE_STEER` is unset, in which case
+            // `BeforeOriginal` below returns immediately and only this call acts. On a focused
+            // frame `FireControl` writes nothing, so the client's own input poll remains the only
+            // writer and a steering run's behaviour is unchanged.
+            try
+            {
+                FireControl.BeforeOriginal();
+            }
+            catch (Exception ex)
+            {
+                if (System.Threading.Interlocked.Exchange(ref _fireFailureLogged, 1) == 0)
+                {
+                    HookEntry.AppendLog("ERROR", "the fire control threw before the movement "
+                                                 + "replacement ran; the movement tick still runs: "
+                                                 + ex.GetType().Name + ": " + ex.Message);
+                    HookEntry.FlushLog();
+                }
+            }
+
             try
             {
                 BeforeOriginal();
@@ -1345,6 +1366,26 @@ namespace Drelay.Bootstrap
             }
 
             CallOriginal(self, logicDt, frameDt);
+
+            // THE RECEIPT, AFTER THE CLIENT HAS ACTED. `Player.Attacking` is recomputed from
+            // `GameInput.Shooting` inside the call above (`World.cs:12805`), so a true value here
+            // is the client accepting the held input rather than the hook merely asserting it.
+            // The steering pilot's own measurement runs before the call for the opposite reason;
+            // the two do not share state.
+            try
+            {
+                FireControl.AfterOriginal();
+            }
+            catch (Exception ex)
+            {
+                if (System.Threading.Interlocked.Exchange(ref _fireFailureLogged, 2) != 2)
+                {
+                    HookEntry.AppendLog("ERROR", "the fire control's post-call read threw; the "
+                                                 + "movement tick has already run: "
+                                                 + ex.GetType().Name + ": " + ex.Message);
+                    HookEntry.FlushLog();
+                }
+            }
         }
 
         /// <summary>

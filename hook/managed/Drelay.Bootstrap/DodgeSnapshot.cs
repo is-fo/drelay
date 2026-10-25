@@ -694,6 +694,19 @@ namespace Drelay.Bootstrap
 
         public PlayerView Player;
 
+        /// <summary>
+        /// True when the map the character is in is a DUNGEON rather than the open world or the
+        /// lobby, which is what the quest-pathing switches are split on.
+        ///
+        /// THE CLIENT'S OWN TIER IS THE TEST: `MapInfo.Difficulty` is measured as `0 = lobby`,
+        /// `1 = realm` and `2 = dungeon` (`PLAN-AUTOFARM.md` section 12.9), so "at least 2" is a
+        /// dungeon and anything below it is the world. The lobby is deliberately part of the
+        /// WORLD: a quest NPC in the Tavern is a legitimate destination and the operator asked for
+        /// two switches, not three. The reader fills it every frame before it decides whether to
+        /// publish markers, and `Clear` resets it so a frame with no world cannot inherit the flag.
+        /// </summary>
+        public bool InDungeon;
+
         /// <summary>The live threats, reused: `Threats.Count` is what is valid.</summary>
         public readonly System.Collections.Generic.List<Trajectory> Threats =
             new System.Collections.Generic.List<Trajectory>();
@@ -835,6 +848,7 @@ namespace Drelay.Bootstrap
             GoalKeepWalking = false;
             GoalIsQuest = false;
             GoalQuestActivate = false;
+            InDungeon = false;
         }
     }
 
@@ -1419,23 +1433,40 @@ namespace Drelay.Bootstrap
         public float FarmSwitchMargin;
 
         /// <summary>
-        /// Whether the farmer walks to an ACTIVE QUEST MARKER when the client has one
-        /// (`World.Quest`, or an entry of `World.EventQuests`). On by default for a farm run, and
-        /// off is `DRELAY_DODGE_FARM_QUEST=0`.
+        /// Whether the farmer walks to an ACTIVE QUEST MARKER when the character is IN THE WORLD --
+        /// the open realm, or the lobby -- as opposed to inside a dungeon. The two switches are
+        /// independent on purpose: an operator who wants the overworld's quest arrow followed and
+        /// the dungeon's boss marker left alone says so with `"Farm": { "QuestWorld": true,
+        /// "QuestDungeons": false }` before a session rather than with an environment variable.
         ///
         /// WHY IT IS A SEPARATE SWITCH AND NOT ALWAYS ON. A quest marker is a goal the OPERATOR may
         /// not want -- a delivery NPC, an event vendor, a level-50 dungeon whose boss this farmer
         /// cannot kill -- and the one thing a goal source must never do is take the character away
         /// from the operator's chosen farming loop without a way to say no. The switch makes the
-        /// feature A/B-able: `0` restores the pre-quest decisions exactly, with the same reader
+        /// feature A/B-able: off restores the pre-quest decisions exactly, with the same reader
         /// running and publishing nothing.
         ///
         /// THE MARKER OUTRANKS AN ENEMY TARGET while it exists, because otherwise a realm with a
         /// mob every twenty units would never reach a quest that is across the map: the acquisition
         /// radius would re-target the character onto the next pack forever. The dodge's admission
         /// rules are untouched -- the quest is a PREFERENCE for a direction, not a rule.
+        ///
+        /// THE CLIENT'S `MapInfo.Difficulty` DRAWS THE LINE (0 lobby, 1 realm, 2 dungeon), and
+        /// `QuestPathingHere` is the only place the choice is made. Both ship on, which is the
+        /// behaviour the single `FarmQuest` switch had before it was split.
         /// </summary>
-        public bool FarmQuest;
+        public bool FarmQuestWorld;
+        public bool FarmQuestDungeons;
+
+        /// <summary>
+        /// Whether quest pathing is on for the map the character is in. ONE PLACE FOR THE CHOICE,
+        /// so the reader that publishes markers and the farmer that walks to them cannot disagree
+        /// about which switch applies.
+        /// </summary>
+        public bool QuestPathingHere(bool inDungeon)
+        {
+            return inDungeon ? FarmQuestDungeons : FarmQuestWorld;
+        }
 
         /// <summary>
         /// HOW CLOSE the farmer has to be to an ACTIVATABLE quest marker before it calls the
@@ -1741,10 +1772,13 @@ namespace Drelay.Bootstrap
             c.FarmPortalRadius = 1.5f;
             // HOW FAR THE ROAM WAYPOINT IS when there is nothing to fight. See `FarmTravelRadius`.
             c.FarmTravelRadius = 25.0f;
-            // THE QUEST WALKER, ON BY DEFAULT FOR A FARM RUN. `DRELAY_DODGE_FARM_QUEST=0` is the
-            // off-switch; see `FarmQuest`. The activation radius is the client's own 2-unit
-            // `ActivateDistance`, rounded to the number the portal path already measured.
-            c.FarmQuest = true;
+            // THE QUEST WALKER, ON IN BOTH WORLDS BY DEFAULT, which preserves the single switch's
+            // old behaviour; `DRELAY_DODGE_FARM_QUEST=0` turns both off, and the two specific names
+            // split it. See `FarmQuestWorld`/`FarmQuestDungeons`. The activation radius is the
+            // client's own 2-unit `ActivateDistance`, rounded to the number the portal path already
+            // measured.
+            c.FarmQuestWorld = true;
+            c.FarmQuestDungeons = true;
             c.FarmQuestRadius = 2.0f;
             // THE ROUTES, OFF, WITH SECTION 7'S OWN STARTING VALUES. `RouteMode` ships false and
             // `RouteName` ships empty, which is the same switch: one variable names the route and
@@ -1964,10 +1998,13 @@ namespace Drelay.Bootstrap
             if (ignore != null) { c.FarmIgnore = ignore; }
             c.FarmPortalRadius = FloatAllowZero("DRELAY_DODGE_FARM_PORTAL", c.FarmPortalRadius);
             c.FarmTravelRadius = Float("DRELAY_DODGE_FARM_TRAVEL", c.FarmTravelRadius);
-            // THE QUEST WALKER'S SWITCH IS `!= "0"` RATHER THAN `== "1"` ON PURPOSE: it ships ON, and
-            // a variable that is absent must keep the default. `=0` is the only value that turns it
-            // off; see `FarmQuest`.
-            c.FarmQuest = Environment.GetEnvironmentVariable("DRELAY_DODGE_FARM_QUEST") != "0";
+            // THE QUEST WALKER'S TWO SWITCHES. `DRELAY_DODGE_FARM_QUEST=0` is the master off-switch
+            // and still works; the two specific names split it by world. An absent name keeps the
+            // master's value, which is why the default is `!= "0"` rather than `== "1"`: the
+            // feature ships ON and only an explicit `0` turns it off. See `FarmQuestWorld`.
+            bool questMaster = Environment.GetEnvironmentVariable("DRELAY_DODGE_FARM_QUEST") != "0";
+            c.FarmQuestWorld = BoolOr("DRELAY_DODGE_FARM_QUEST_WORLD", questMaster);
+            c.FarmQuestDungeons = BoolOr("DRELAY_DODGE_FARM_QUEST_DUNGEONS", questMaster);
             c.FarmQuestRadius = FloatAllowZero("DRELAY_DODGE_FARM_QUEST_RADIUS", c.FarmQuestRadius);
             // THE ROUTE'S KNOBS. `DRELAY_DODGE_ROUTE=<name>` is both the switch and the name, for the
             // reason the field records; the four numbers move one at a time from the command line.
@@ -2048,6 +2085,24 @@ namespace Drelay.Bootstrap
                 return parsed;
             }
             return fallback;
+        }
+
+        /// <summary>
+        /// A boolean switch whose ABSENCE keeps the fallback: `0` is off, anything else is on.
+        ///
+        /// IT EXISTS FOR THE TWO QUEST SWITCHES because their default is ON and they inherit the
+        /// master `DRELAY_DODGE_FARM_QUEST`. `== "1"` would make an unset name read OFF, which is
+        /// the opposite of what an unset value means everywhere else in this file. The spelling is
+        /// the same "only a literal 0 turns it off" rule the master switch has always used.
+        /// </summary>
+        private static bool BoolOr(string name, bool fallback)
+        {
+            string raw = Environment.GetEnvironmentVariable(name);
+            if (raw == null)
+            {
+                return fallback;
+            }
+            return raw != "0";
         }
 
         /// <summary>
@@ -2180,10 +2235,10 @@ namespace Drelay.Bootstrap
         {
             return string.Format(CultureInfo.InvariantCulture,
                 "farm on={0} engage={1} stop={2} margin={3} ignore='{4}' portal={5} travel={6} "
-                + "quest={7} questradius={8}",
+                + "questWorld={7} questDungeons={8} questradius={9}",
                 FarmMode, FarmEngageRadius, FarmStopRadius, FarmSwitchMargin,
                 FarmIgnore ?? "", FarmPortalRadius, FarmTravelRadius,
-                FarmQuest, FarmQuestRadius);
+                FarmQuestWorld, FarmQuestDungeons, FarmQuestRadius);
         }
 
         /// <summary>

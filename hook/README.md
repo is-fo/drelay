@@ -12,6 +12,14 @@ operator decision on 2026-10-13). No game file has been modified; the hook attac
 
 Branch: `autododge-research`. The proxy stays Java; the hook is C++.
 
+> **Status 2026-10-25: the hook is inert against the current game.** The 5.8.3 update replaced the
+> managed apphost with a **NativeAOT** image (`DarzasDominionGame.exe`, .NET 10, metadata trimmed,
+> control flow obfuscated). There is no assembly, no IL, no `clrjit` and no startup hook to attach
+> to, so Phases 1–3 cannot run — `Drelay.Launcher.exe` stops at `not found: …\DarzasDominion.exe`.
+> The work to recover the hook is
+> [`docs/hook/PLAN-NATIVE-HOOK.md`](../docs/hook/PLAN-NATIVE-HOOK.md) — a feasibility plan, not
+> started. Everything below this note describes the 5.8.2 build.
+
 ---
 
 ## Where the work stands
@@ -70,6 +78,11 @@ the flag has to be armed from the game's own thread before the target is ever ca
 The target is compiled only once a world exists, so the run's own log is in
 `<run dir>\bootstrap.log` — look for `auto-aim: the replacement answered its first call`.
 
+**Auto-aim aims; it does not keep the attack input alive.** If the game window loses focus, the
+client clears `GameInput.Shooting` and the character stops shooting even with Auto-Fire on.
+`--hold-fire` repairs that one input (see the section below); it is independent of auto-aim and
+can be combined with it.
+
 ### Recording the world (`--world-log`, the farmer's collection instrument)
 
 This is [`PLAN-AUTOFARM.md`](../docs/hook/PLAN-AUTOFARM.md) §6: the operator walks around and the hook
@@ -115,7 +128,8 @@ contains the module.
 `--autofarm` is one switch for the whole loop: walk to the nearest enemy, stop at its edge, and let
 the client's own auto-fire and aimbot do the shooting — while still dodging. It implies `--dodge-act`
 (the farmer only publishes a POINT GOAL; the dodge's solver turns it into steering and writes the
-input) and picks `--autoaim closest` when no other source chose an aim mode.
+input), `--hold-fire` (the attack input when the window is not focused, below), and picks
+`--autoaim closest` when no other source chose an aim mode.
 
 ```powershell
 .\\hook\\out\\Drelay.Launcher.exe --autofarm
@@ -124,17 +138,50 @@ input) and picks `--autoaim closest` when no other source chose an aim mode.
 From the configuration file, the same request is:
 
 ```json
-"Farm": { "Enabled": true }
+"Farm": { "Enabled": true, "QuestWorld": true, "QuestDungeons": true }
 ```
+
+The two `Quest` keys are the quest pathing switches: `QuestWorld` governs the open realm and the
+lobby, `QuestDungeons` governs a dungeon (`MapInfo.Difficulty >= 2`; 0 is the lobby, 1 the realm, 2
+the dungeon). They are independent and are read only while the farmer is on. Both default to true,
+which is the behaviour the single environment switch had before it was split; set either to false
+to leave the farmer's quest walking to the other kind of map — for example
+`"QuestDungeons": false` keeps it to the open world.
 
 Two things the launcher cannot check, and each is a one-line diagnosis when wrong:
 
 - **the build must contain the private farm module** ([`PLAN-AUTOFARM.md`](../docs/hook/PLAN-AUTOFARM.md) §13).
   A public build accepts the flag, turns the dodge on, and cannot walk: `out\VERSION.txt` says
   `farm module: public stub`, and arm time logs *"public farmer stub: no target will be chosen"*.
-- **the game's own Auto-Fire input option must be ON.** The hook writes no firing input
-  ([`PLAN-AUTOFARM.md`](../docs/hook/PLAN-AUTOFARM.md) §3); without it the character walks to a mob
-  and does not shoot.
+- **the game's own Auto-Fire input option should still be ON for focused play.** `--hold-fire`
+  (implied by `--autofarm`) covers the unfocused frame; while you are at the keyboard the client's
+  own option is what decides whether you keep shooting.
+
+### Keeping the attack going while the game is not focused (`--hold-fire`)
+
+The client clears `GameInput.Shooting` on every frame its window is not focused
+(`DesktopInput.Update`, `DesktopInput.cs:313-321`), so the game's own Auto-Fire stops the moment
+you alt-tab — even though the world keeps updating and the dodge/farmer keep walking. `--hold-fire`
+repairs exactly that:
+
+```powershell
+.\hook\out\Drelay.Launcher.exe --autoaim closest --hold-fire
+```
+
+The hook writes the client's own `GameInput.Shooting = true` from the movement integrator's
+replacement — after the input poll that cleared it and before `World.cs:12805` reads it — and
+**only on a frame the client reports as unfocused** (`Scene.WindowFocused`, the same predicate
+that caused the clear). On a focused frame it writes nothing: the game's Auto-Fire option, the
+mouse button and touch input are untouched, and `Player.Attacking`, `Player.Shoot`, the aimbot
+angle and every weapon gate are still the client's. It does not move the player and it does not
+change the Auto-Fire setting. **It does not aim**: pair it with `--autoaim`, or the shot follows
+the last mouse angle the client recorded before focus was lost. `--autofarm` implies it, and the
+written config template ships `"HoldFire": true`.
+
+Read `<run dir>\bootstrap.log` for the module's evidence: the arm line, then
+`fire control: the window is unfocused ... held it true on N frame(s) and the client's own
+Player.Attacking was true after the call on M`. The design, the rejected focus-spoof alternative
+and what is not proven are in [`PLAN-AUTOFARM.md`](../docs/hook/PLAN-AUTOFARM.md) §3 and §12.10.
 
 `--autofarm` cannot be combined with `--move-steer`: both claim the one actuator that moves the
 player, and two typed together is refused by name. The decision window is still the dodge's
@@ -149,6 +196,16 @@ $env:DRELAY_DODGE_FARM_STOP   = '3'        # [3]   how close it stands to a mob,
 $env:DRELAY_DODGE_FARM_IGNORE = 'critter'  # [critter] name/class substrings it will not walk at
 $env:DRELAY_DODGE_FARM_RANGE  = '20'       # [20]  how far away an enemy is still worth walking to
 $env:DRELAY_DODGE_FARM_TRAVEL = '25'       # [25]  the roam waypoint when there is nothing to fight
+
+# the quest pathing's two switches: 0 turns one off, absent keeps it on.
+# The config file's "Farm": { "QuestWorld": bool, "QuestDungeons": bool } is the
+# on/off surface the launcher writes these two from (PLAN-AUTOFARM.md section 12.9
+# for the MapInfo.Difficulty boundary).
+$env:DRELAY_DODGE_FARM_QUEST_WORLD    = '1'  # [1]  realm and lobby
+$env:DRELAY_DODGE_FARM_QUEST_DUNGEONS = '1'  # [1]  a dungeon, Difficulty >= 2
+$env:DRELAY_DODGE_FARM_QUEST          = '0'  # [1]  master: 0 turns both off
+                                              #      (the launcher writes the two specific
+                                              #      names on a farm run and those win)
 ```
 
 The ignore list is matched, case-insensitively, against the client's own `Data.Name` and `Data.Class`.
@@ -207,6 +264,8 @@ which is what the written file says. `%LOCALAPPDATA%\drelay\hook` then holds wha
   "GamePath": "E:\\SteamLibrary\\steamapps\\common\\Darza's Dominion",
 
   "AutoAim": "closest",          // "closest" | "highesthp" | null (off)
+  "HoldFire": true,              // keep GameInput.Shooting held while the window is unfocused;
+                                 // focused play is still the game's own Auto-Fire option
   "Dodge": {
     "Enabled": true,             // run the solver every frame and log decisions
     "Act": true,                 // ...and let the decision steer the player.
@@ -533,6 +592,7 @@ first delivery passed every test it had and changed no decision.
 | **[PLAN-ENEMY-THREATS.md](../docs/hook/PLAN-ENEMY-THREATS.md)** | **built, then corrected** — read §8.8 before §8.1–§8.7. Enemies enter the dodge's danger field as stationary threats, so the path stops routing across a mob. `EnemyReader` fills `DodgeSnapshot.Bodies` from `World.GetEnemies()` (rule 7 stopped being vacuous), the body radius is the only radius that may refuse a candidate, and the emitter pad is a cost. **The first delivery passed every test it had and decided `NoThreat` on every frame whose only hazard was a body** — the no-threat gate tested the body against admission's reach and not the planner's, the emitter term read a point one frame away instead of a direction, and the intent early-out obeyed a heading that walked into a muzzle. §8.8 has the four defects, the `E10` invariant that now fails when a decision ignores a body on the route, and the re-run numbers | you are doing the smallest useful dodge change, or you are starting the farmer (the enemy-body rule is what gives the farmer its arrival behaviour) |
 | **[PLAN-AUTOFARM.md](../docs/hook/PLAN-AUTOFARM.md)** | **plan, not built**: the auto-farmer — walking to the closest enemy (a point goal for the existing path planner), the lobby state machine and portal entry (`GmActivateObject`, not the dead `EnterPortal`), the recorded route with bounded smooth deviation, and the dungeon whitelist with clear-and-advance. §3 records why firing is **not** hook work at all (auto-fire is a client input option and auto-aim is already built); §6 is the operator's data-collection checklist; §10 is the build order and §10.1 what may run in parallel | you are building the farmer, or you want to know exactly which of it is blocked on live data |
 | **[PLAN-HOOK-CONTROL.md](../docs/bridge/PLAN-HOOK-CONTROL.md)** | **plan, not built**: live toggles from the dashboard and starting the hook from the relay. The transport is the **existing `shared.block` file** (already mapped by three processes and already read on the native frame path) with a new control region, not the pagefile section `JAVA-BRIDGE.md` proposed — that one was tried and replaced by a file. Plus `--config <path>`, the launch button, and the elevation ordering problem | you are building items 3a/3b, or you are about to add any new setting and want to know whether it can be live |
+| **[PLAN-NATIVE-HOOK.md](../docs/hook/PLAN-NATIVE-HOOK.md)** | **plan, not started**: what the 5.8.3 NativeAOT build is (measured: 131 765 functions, no symbols, no IL, trimmed metadata, CFG unenforced), what of the old hook survives (the solver, the planner and the relay as ground truth — not the JIT detour, the IL-hash gate or reflection), and an eight-spike feasibility program with three go/no-go gates. **N2 — locating the player from the relay's own `GmMove` — decides whether the program exists at all.** | the hook no longer launches, or you are deciding whether an AOT image can be hooked |
 
 Supporting evidence lives in [`il/`](il) (the IL dump of the exact build), and the tools that produced
 every number are in [`tools/`](tools) — see below.

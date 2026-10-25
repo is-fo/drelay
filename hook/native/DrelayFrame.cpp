@@ -213,6 +213,28 @@ bool ReadMovementReplacementEnabled() {
     return enabled;
 }
 
+// THE ATTACK INPUT'S SWITCH, AND IT RIDES THE SAME TARGET.  `--hold-fire` (and `--autofarm`,
+// which implies it) needs the movement integrator's replacement because that is the one
+// last-writer point before `World.cs:12805` reads `GameInput.Shooting`; there is no second
+// managed replacement and no second patch.  The *value* (`DRELAY_HOLD_FIRE`) is read by
+// `FireControl` on the managed side; this flag only decides whether the `jmp` exists.
+//
+// IT IS A SEPARATE NAME RATHER THAN REUSING THE MOVEMENT ONE, so that a run which only wants
+// the attack input held does not also claim to be steering the player in the launcher's
+// environment, and so the two behaviours can be enabled and audited independently.
+bool ReadFireReplacementEnabled() {
+    static int resolved = -1;
+    static bool enabled = false;
+    if (resolved >= 0) {
+        return enabled;
+    }
+    resolved = 1;
+    char value[8] = {};
+    enabled = GetEnvironmentVariableA("DRELAY_HOOK_FIRE_REPLACEMENT", value, sizeof(value)) != 0 &&
+              value[0] == '1';
+    return enabled;
+}
+
 // The auto-aim module's switch.  `DRELAY_HOOK_AIM_REPLACEMENT` is set by the launcher's
 // `--autoaim`, so it is in the namespace an inherited shell variable cannot reach.  The
 // *value* (`DRELAY_AIM_MODE`) is read by the managed side, which is where the selection
@@ -787,8 +809,16 @@ static uint32_t PatchTargetsPass(bool initialPass) {
             // what the modes mean.  With the variable unset the replacement is published
             // anyway and does nothing but call through, so the plumbing is exercised
             // without the game being touched.
+            //
+            // `--hold-fire` PATCHES THE SAME TARGET WITHOUT MOVING THE PLAYER.  The attack
+            // input has to be written after `DesktopInput.Update` has cleared it and before
+            // `World.cs:12805` reads it, and this replacement is that point; `FireControl`
+            // writes only `GameInput.Shooting`, only when the client says the window is
+            // unfocused, and only when `DRELAY_HOLD_FIRE=1`.  A run with neither switch
+            // still publishes and verifies the replacement and only calls through.
             const uint64_t replacement = (g_shared != nullptr) ? g_shared->managedMovementReplacement : 0;
-            if (ReadMovementReplacementEnabled() && replacement != 0) {
+            if ((ReadMovementReplacementEnabled() || ReadFireReplacementEnabled()) &&
+                replacement != 0) {
                 detour = reinterpret_cast<void*>(static_cast<uintptr_t>(replacement));
                 managedReplacement = true;
                 trampolineSlot = &g_shared->managedMovementTrampoline;

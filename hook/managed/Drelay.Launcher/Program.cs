@@ -286,12 +286,19 @@ namespace Drelay.Launcher
             }
 
             // THE AUTO-FARMER'S ONE LINE, because the one thing it cannot do for the operator is
-            // turn on the game's own Auto-Fire, and a transcript that names the switch is also how
-            // a farm run is identified later. The module's own presence is the hook's to report
-            // (the adapter logs the stub at arm time); this is the launcher's half.
+            // turn on the game's own Auto-Fire for focused play, and a transcript that names the
+            // switch is also how a farm run is identified later. The module's own presence is the
+            // hook's to report (the adapter logs the stub at arm time); this is the launcher's half.
             if (options.AutoFarm)
             {
-                Console.WriteLine("autofarm      : on (walk the nearest enemy; the game's Auto-Fire must be ON)");
+                Console.WriteLine("autofarm      : on (walk the nearest enemy; the game's Auto-Fire "
+                                  + "governs focused play, and the attack input is held while the "
+                                  + "window is unfocused)");
+            }
+            if (options.HoldFire && !options.AutoFarm)
+            {
+                Console.WriteLine("hold-fire     : on (GameInput.Shooting is held while the window is "
+                                  + "unfocused; the game's Auto-Fire still governs focused play)");
             }
 
             // The environment is built, not inherited.  This is the one place the
@@ -760,6 +767,21 @@ namespace Drelay.Launcher
                        flag must be armed from the game's own thread before the target is
                        ever called (nothing compiles it otherwise), and the frame
                        replacement is the only game-thread entry point a run has.
+  --hold-fire          KEEP THE ATTACK INPUT HELD WHILE THE GAME WINDOW IS NOT FOCUSED.
+                       The client clears GameInput.Shooting on every frame the window is
+                       unfocused (DesktopInput.cs:313-321), so the game's own Auto-Fire stops
+                       as soon as the operator alt-tabs -- even though the world keeps
+                       updating and the dodge/farmer keep walking. The hook writes that one
+                       field from the movement integrator's replacement, after the input poll
+                       and before World.cs:12805 reads it, and ONLY on a frame the client
+                       reports as unfocused (Scene.WindowFocused is the same predicate). On a
+                       focused frame it writes nothing: the client's own Auto-Fire option,
+                       mouse button and touch input are untouched, and Player.Attacking,
+                       Player.Shoot and every weapon gate are still the client's.
+                       It implies the movement replacement (DRELAY_HOOK_FIRE_REPLACEMENT) but
+                       does not move the player, and it does not change the game's own
+                       Auto-Fire setting. `--autofarm` implies this switch. In the
+                       configuration file it is ""HoldFire"": true.
   --dodge              DELIVERABLE 3.3, DRY RUN: run the solver on live frames and LOG what
                        it would have done -- the heading, the magnitude, the reason, the
                        candidate count, the cost -- without writing the input at all. Sets
@@ -783,10 +805,23 @@ namespace Drelay.Launcher
                        IT NEEDS TWO THINGS THE LAUNCHER CANNOT CHECK FOR YOU: the private farm
                        module in the build (PLAN-AUTOFARM.md section 13 -- a public build accepts
                        this flag and cannot walk), and the game's own Auto-Fire input option turned
-                       ON (the hook writes no firing input; without it the character walks to a
-                       mob and does not shoot). The run's log says both: the harness prints
-                       ""farm module: ..."" in out\VERSION.txt, and arm time logs either the farmer
-                       or ""public farmer stub: no target will be chosen"".
+                       ON for focused play. --autofarm also implies --hold-fire, so the attack
+                       input is held while the window is unfocused; the run's log says both: the
+                       harness prints ""farm module: ..."" in out\VERSION.txt, and arm time logs
+                       either the farmer or ""public farmer stub: no target will be chosen"".
+  --farm-quest-world   THE FARMER'S QUEST PATHING IN THE WORLD (the realm and the lobby), ON.
+                       The two quest switches are independent and are sub-switches of
+                       --autofarm: they do nothing unless the farmer is also on. In the
+                       configuration file they are ""Farm"": { ""QuestWorld"": true|false,
+                       ""QuestDungeons"": true|false }; the config file is the on/off surface,
+                       and these flags re-enable one that the file turned off for this run. The
+                       boundary is the client's own MapInfo.Difficulty: 0 lobby, 1 realm,
+                       2 dungeon (PLAN-AUTOFARM.md section 12.9).
+  --farm-quest-dungeons   THE FARMER'S QUEST PATHING INSIDE DUNGEONS, ON.
+                       Set ""QuestDungeons"": false to keep the farm in the open world when a
+                       dungeon boss is not worth walking to. Writes
+                       DRELAY_DODGE_FARM_QUEST_DUNGEONS=0/1; the world switch does the same for
+                       DRELAY_DODGE_FARM_QUEST_WORLD.
   --dodge-disc K       THE RULE 6 DECISION WINDOW, as a multiple of the time a projectile takes
                        to cross the collision disc (player radius + projectile radius). The
                        window is how much of a bullet's path counts as the frame being spent and is refused

@@ -1772,7 +1772,10 @@ Exit codes: 0 = every invariant held, 1 = an invariant failed, 2 = usage or inpu
             float remaining = (float)Math.Sqrt(((cx - FixedGoalX) * (cx - FixedGoalX))
                                                + ((cy - FixedGoalY) * (cy - FixedGoalY)));
             Console.WriteLine("  dungeon (trace, map " + _mapReportedEpoch + "): " + _traceDungeon.Status() + "; "
-                              + steps + " waypoint(s) walked from (" + F(_mapReportedX) + ","
+                              + _traceDungeon.OptimisticPlans + " optimistic plan(s), "
+                              + (_traceDungeon.BoundaryProbes - _traceDungeon.OptimisticPlans)
+                              + " boundary probe(s), mode " + _traceDungeon.ModeName
+                              + "; " + steps + " waypoint(s) walked from (" + F(_mapReportedX) + ","
                               + F(_mapReportedY) + ") to (" + F(cx) + "," + F(cy) + "), "
                               + F(remaining) + " unit(s) from the goal ("
                               + (arrived ? "arrived" : "SHORT") + ")");
@@ -1831,15 +1834,43 @@ Exit codes: 0 = every invariant held, 1 = an invariant failed, 2 = usage or inpu
             map.Bind("d1-c", 20, 20);
             bool recovered = map.Available;
 
-            Report("D1  dungeon cells: floor, provisional wall, hard wall, unknown, and per-map state",
-                   classify && sameMap && newMap && capped && recovered,
+            // THE FIFTH STATE, AND THE RULE THAT PRODUCES IT. A cell the character has been beside
+            // for the streamer's own delivery window, and which is still unpainted or still a
+            // placeholder, settles into a wall. A floor observation still overrides it (the
+            // settlement is an inference, not the server's own answer); re-reading the same
+            // `NoWalk` does not reopen it.
+            var settledMap = new DungeonMap();
+            settledMap.Bind("d1-settle", 20, 20);
+            settledMap.Observe(2, 2, DungeonMap.SourceFloor);
+            settledMap.Observe(3, 2, DungeonMap.SourceNoWalk);
+            settledMap.SettleNear(2.5f, 2.5f, 1);
+            bool notYet = settledMap.KindAt(3, 2) == DungeonMap.ProvisionalWall
+                          && settledMap.KindAt(4, 2) == DungeonMap.Unknown;
+            settledMap.SettleNear(2.5f, 2.5f, DungeonMap.SettleFrames + 1);
+            bool didSettle = settledMap.KindAt(3, 2) == DungeonMap.Settled
+                             && settledMap.KindAt(4, 2) == DungeonMap.Settled
+                             && settledMap.KindAt(2, 2) == DungeonMap.Floor
+                             && settledMap.KindAt(6, 2) == DungeonMap.Unknown
+                             && settledMap.SettledCells > 0;
+            settledMap.Observe(3, 2, DungeonMap.SourceFloor);
+            settledMap.Observe(4, 2, DungeonMap.SourceNoWalk);
+            bool floorOverrides = settledMap.KindAt(3, 2) == DungeonMap.Floor
+                                  && settledMap.KindAt(4, 2) == DungeonMap.Settled;
+
+            Report("D1  dungeon cells: floor, provisional wall, hard wall, unknown, settled, and per-map state",
+                   classify && sameMap && newMap && capped && recovered
+                   && notYet && didSettle && floorOverrides,
                    "floor beats a later NoWalk and a NoWalk placeholder becomes floor; collision is "
                    + "permanent and out-of-map is a wall; an absent tile is unknown, not a wall "
                    + "(floor=" + map.FloorCells + " after rebind); same array kept the map: "
                    + (sameMap ? "yes" : "NO") + "; a new array cleared it: "
                    + (newMap ? "yes" : "NO") + "; a 4 000 000-cell map was "
                    + (capped ? "refused by the cap" : "ALLOCATED") + " and a valid map recovered: "
-                   + (recovered ? "yes" : "NO") + ".");
+                   + (recovered ? "yes" : "NO") + "; a nearby unpainted cell and a placeholder "
+                   + (notYet ? "wait their window" : "SETTLED IMMEDIATELY") + ", then "
+                   + (didSettle ? "settle into walls" : "DID NOT SETTLE") + " while distant unknowns "
+                   + "stay unknowns, floor is untouched, and a later floor observation "
+                   + (floorOverrides ? "overrides the settlement" : "CANNOT OVERRIDE IT") + ".");
         }
 
         /// <summary>
@@ -2486,6 +2517,136 @@ Exit codes: 0 = every invariant held, 1 = an invariant failed, 2 = usage or inpu
         }
 
         /// <summary>
+        /// D8: the Infested Cellar's spawn room, where the walls are VOID.
+        ///
+        /// THE OPERATOR'S REPORT, MADE GEOMETRY. *"It often gets stuck in Spawn Room touching all
+        /// walls... it will touch a wall at one end of the room, and then crawl to the other side of
+        /// the room and then back."* The spawn room's walls are not `NoWalk` tiles: they are absent,
+        /// so the map sees `Unknown` and cannot tell rock from the unexplored corridor beyond. Every
+        /// perimeter cell is therefore a frontier, and the goal-distance ranking walks the character
+        /// to the wall nearest the boss, dwells, and does it again at the next one.
+        ///
+        /// THE EXIT IS NOT ON THE GOAL SIDE. That is the part that makes the fixture honest: the
+        /// corridor leaves through the SOUTH wall, while the boss marker is NORTH-EAST beyond the
+        /// east wall. A solver that ranks frontiers by distance to the goal presses the east wall for
+        /// as long as it can; the only way out is to discover the south opening. The count of
+        /// wall-touches and the most-visited cell are the two numbers that say whether it crossed
+        /// the room between them.
+        ///
+        /// The reveal is `GmTiles`-shaped: true floor within three cells, nothing else observed at
+        /// all. The settlement rule is the only thing that can turn the void ring into walls.
+        /// </summary>
+        private void ReportDungeonVoidSpawn()
+        {
+            const int size = 70;
+            var solver = new DungeonSolver();
+            solver.Bind("d8-void", size, size);
+
+            var floor = new System.Collections.Generic.HashSet<int>();
+            // The spawn room.
+            for (int y = 10; y <= 23; y++)
+            {
+                for (int x = 10; x <= 23; x++)
+                {
+                    floor.Add(CellKey(x, y));
+                }
+            }
+            // The only exit: south through a one-cell gap at (16,24), then a corridor south, east
+            // and north to a goal that sits beyond the room's EAST wall.
+            for (int y = 24; y <= 40; y++)
+            {
+                floor.Add(CellKey(16, y));
+            }
+            for (int x = 17; x <= 42; x++)
+            {
+                floor.Add(CellKey(x, 40));
+            }
+            for (int y = 14; y <= 39; y++)
+            {
+                floor.Add(CellKey(42, y));
+            }
+
+            float px = 16.5f;
+            float py = 16.5f;
+            const float goalX = 42.5f;
+            const float goalY = 14.5f;
+            bool arrived = false;
+            int frames = 0;
+            int wallTouches = 0;
+            int maxVisits = 0;
+            int stalls = 0;
+            var visits = new System.Collections.Generic.Dictionary<int, int>();
+            for (int i = 0; i < 5000; i++)
+            {
+                frames++;
+                RevealAround(solver, floor, px, py, false);
+                int key = CellKey((int)px, (int)py);
+                int seen;
+                visits.TryGetValue(key, out seen);
+                visits[key] = seen + 1;
+                if (seen + 1 > maxVisits)
+                {
+                    maxVisits = seen + 1;
+                }
+                // A wall touch is the character beside a cell the true map says is not floor. Count
+                // the frames, not the cells: the complaint is time spent pressed against the wall.
+                if (!floor.Contains(CellKey((int)px + 1, (int)py))
+                    || !floor.Contains(CellKey((int)px - 1, (int)py))
+                    || !floor.Contains(CellKey((int)px, (int)py + 1))
+                    || !floor.Contains(CellKey((int)px, (int)py - 1)))
+                {
+                    wallTouches++;
+                }
+                float gex = px - goalX;
+                float gey = py - goalY;
+                if ((gex * gex) + (gey * gey) <= 6.0f)
+                {
+                    arrived = true;
+                    break;
+                }
+                float wx;
+                float wy;
+                if (!solver.TryWaypoint(px, py, goalX, goalY, out wx, out wy))
+                {
+                    break;
+                }
+                // THE PACE, IN ONE NUMBER. A frame that moves nowhere is the old "stand still so
+                // the streamer can paint" dwell reaching the arrival policy; the operator's *"snails
+                // pace"* is this count. A dungeon walk must not be made of stalls.
+                float dx = wx - px;
+                float dy = wy - py;
+                const float step = 0.5f;
+                bool moved;
+                if (Math.Abs(dx) >= Math.Abs(dy))
+                {
+                    moved = TryStep(floor, ref px, ref py, Math.Sign(dx) * Math.Min(step, Math.Abs(dx)), 0.0f)
+                            || TryStep(floor, ref px, ref py, 0.0f, Math.Sign(dy) * Math.Min(step, Math.Abs(dy)));
+                }
+                else
+                {
+                    moved = TryStep(floor, ref px, ref py, 0.0f, Math.Sign(dy) * Math.Min(step, Math.Abs(dy)))
+                            || TryStep(floor, ref px, ref py, Math.Sign(dx) * Math.Min(step, Math.Abs(dx)), 0.0f);
+                }
+                if (!moved)
+                {
+                    stalls++;
+                }
+            }
+
+            Report("D8  a void-walled spawn room is left by its real exit, without sweeping the walls",
+                   arrived && frames < 800 && maxVisits < 60 && stalls == 0
+                   && solver.Map.SettledCells > 0,
+                   "the character " + (arrived ? "left the room and reached the goal" : "did NOT reach the goal")
+                   + " in " + frames + " frame(s), spent " + wallTouches + " frame(s) beside a void cell, "
+                   + "entered its most-visited cell " + maxVisits + " time(s), and spent " + stalls
+                   + " frame(s) not moving. "
+                   + solver.Status()
+                   + ". The exit is SOUTH and the boss is NORTH-EAST, so a goal-ranked frontier presses"
+                   + " the east wall; the void ring must settle into walls instead. Zero stalls is the"
+                   + " pace half: the old probe stood still for 60-75 frames at every frontier.");
+        }
+
+        /// <summary>
         /// One frame of `GmTiles` streaming, as the live window sees it: floor within three cells of
         /// the character, and (when `paintWalls`) the rock next to the character painted as
         /// `NoWalk`. With `paintWalls` false the space beyond the known floor is left unpainted,
@@ -2775,6 +2936,9 @@ Exit codes: 0 = every invariant held, 1 = an invariant failed, 2 = usage or inpu
             // AND THE MOUSE LOOP: optimistic plan through a placeholder, bump the wall, block it,
             // and route around. See `ReportDungeonMouse`.
             ReportDungeonMouse();
+            // AND THE OPERATOR'S SPAWN ROOM: walls that are VOID, and an exit that is not on the
+            // goal side. See `ReportDungeonVoidSpawn`.
+            ReportDungeonVoidSpawn();
             Console.WriteLine();
 
             float previousX = float.NaN;

@@ -1097,6 +1097,41 @@ namespace Drelay.Bootstrap
                 }
             }
 
+            // THE ATTACK INPUT'S OWN MODULE. It rides the same movement-integrator replacement
+            // the steering pilot publishes below, so there is no second slot and no second patch;
+            // it resolves its own accessors and is warmed here, before any patch exists. The
+            // native side patches that target for `--hold-fire` as well as for `--move-steer`
+            // (`DrelayFrame.cpp`, the `movementIntegrator` branch).
+            try
+            {
+                bool fire = FireControl.Resolve(game);
+                FireControl.LogPlan();
+                if (!fire)
+                {
+                    // AN IDLE MODULE THAT CANNOT RESOLVE IS NOT AN ERROR FOR A RUN THAT DID NOT
+                    // ASK FOR IT. The synthetic host, for instance, has no `GameScene`; a run of
+                    // the game that did not pass `--hold-fire` should not be told the hook is
+                    // broken, while the run that did pass it must be told exactly why it will not
+                    // hold the attack input.
+                    string why = "the fire control is NOT available: "
+                                 + FireControl.UnresolvedReason
+                                 + " -- nothing else is affected"
+                                 + (FireControl.Enabled
+                                     ? ", but this run asked for it and the attack input cannot "
+                                       + "be held while the window is unfocused"
+                                     : " (DRELAY_HOLD_FIRE is unset, so this is only a warning)");
+                    AppendLog(FireControl.Enabled ? "ERROR" : "WARN", why);
+                    FlushLog();
+                }
+                FireControl.Warm();
+            }
+            catch (Exception ex)
+            {
+                AppendLog("ERROR", "resolving the fire control threw; it will not hold the attack "
+                                   + "input and nothing else is affected: " + ex);
+                FlushLog();
+            }
+
             // PHASE 3'S ACTUATOR, AND IT IS PUBLISHED ON EVERY RUN RATHER THAN ONLY WHEN
             // STEERING WAS ASKED FOR.  The address costs one JIT of a method that most runs
             // never enter, and in exchange the shared slot, the native dispatch by target

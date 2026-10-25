@@ -204,6 +204,43 @@ namespace Drelay.Bootstrap
             return (Action<object, float>)method.CreateDelegate(typeof(Action<object, float>));
         }
 
+        /// <summary>
+        /// `bool Get(object)` for a `bool` **property** -- a getter call, not a field read.
+        ///
+        /// THE ONE CALLER IS `Scene.WindowFocused`, and the distinction matters: the property's
+        /// backing field is private and obfuscated (`hehe_E331_E9CE_F5E3_EBF5_E911`), so resolving
+        /// the field would be a name that changes with the build, while the public property is the
+        /// same name the client's own `DesktopInput.Update` reads (`DesktopInput.cs:313`).  The
+        /// emitted body is `castclass Scene; callvirt get_WindowFocused`, which is one call and no
+        /// box; `PropertyInfo.GetValue` would box the result on every frame of the game's own
+        /// thread, which is the allocation this file exists to avoid.
+        /// </summary>
+        public static Func<object, bool> BoolProperty(PropertyInfo property)
+        {
+            if (property == null)
+            {
+                throw new ArgumentNullException(nameof(property), "BoolProperty needs a property");
+            }
+            if (property.PropertyType != typeof(bool))
+            {
+                throw new ArgumentException("BoolProperty needs a bool property, got "
+                                            + property.PropertyType.Name + " (" + property.Name + ")");
+            }
+            MethodInfo getter = property.GetGetMethod(nonPublic: true);
+            if (getter == null)
+            {
+                throw new ArgumentException("BoolProperty needs a readable property, and "
+                                            + property.Name + " has no getter");
+            }
+            DynamicMethod method = NewMethod(typeof(bool), property.Name, typeof(object));
+            ILGenerator il = method.GetILGenerator();
+            il.Emit(OpCodes.Ldarg_0);
+            EmitReceiver(il, property.DeclaringType);
+            il.Emit(OpCodes.Callvirt, getter);
+            il.Emit(OpCodes.Ret);
+            return (Func<object, bool>)method.CreateDelegate(typeof(Func<object, bool>));
+        }
+
         /// <summary>`object Get(object)` for a reference field.</summary>
         public static Func<object, object> Reference(FieldInfo field)
         {

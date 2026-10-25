@@ -366,6 +366,16 @@ namespace Drelay.Bootstrap
         private static long _framesEvaluated;
         private static long _framesMoved;
         private static long _framesWouldEscape;
+
+        /// <summary>
+        /// Move frames by the commanded `SpeedScale`. THE PACE IN ONE LINE: a character that looks
+        /// like it is walking at a third of its speed is a dodge holding a near-radius candidate,
+        /// and the counts say whether that is happening without needing a `WOULD MOVE` sample.
+        /// </summary>
+        private static long _scaleFull;
+        private static long _scaleMid;
+        private static long _scaleNear;
+        private static long _scaleOther;
         private static long _framesNoAdmissible;
         private static long _framesStandSafe;
         private static long _framesStandWalkOn;
@@ -1223,12 +1233,15 @@ namespace Drelay.Bootstrap
                                  || _lastPathReason == PathReason.Unreachable
                                  || _lastPathReason == PathReason.NodeCap
                                  || _dungeonHold > 0
-                                 // AN ACTIVE PROBE MUST FINISH, even if the local planner found a
-                                 // route to the waypoint it published. The second Infested Cellar
+                                 // AN ACTIVE DUNGEON ROUTE MUST BE FOLLOWED TO ITS END, even if the
+                                 // local planner finds a route to the waypoint that was just
+                                 // published. The second Infested Cellar
                                  // (`20261020-235250-p33652`) froze because the planner had a route
                                  // to the floor before the wall, so the solver stopped being asked
-                                 // mid-dwell and never converted or blocked the wall.
-                                 || _dungeon.HasActiveProbe;
+                                 // mid-dwell and never converted or blocked the wall. Exploration
+                                 // no longer dwells, but the same rule applies to the whole walk:
+                                 // the dungeon owns the goal while it holds a route.
+                                 || _dungeon.HasActiveRoute;
                     float wx;
                     float wy;
                     if (goalDistance > MinDungeonGoalUnits
@@ -1746,6 +1759,22 @@ namespace Drelay.Bootstrap
             {
                 case DodgeAction.Move:
                     _framesMoved++;
+                    if (d.SpeedScale >= 0.95f)
+                    {
+                        _scaleFull++;
+                    }
+                    else if (d.SpeedScale >= 0.5f)
+                    {
+                        _scaleMid++;
+                    }
+                    else if (d.SpeedScale > 0.0f)
+                    {
+                        _scaleNear++;
+                    }
+                    else
+                    {
+                        _scaleOther++;
+                    }
                     break;
                 case DodgeAction.Escape:
                     _framesWouldEscape++;
@@ -1998,6 +2027,14 @@ namespace Drelay.Bootstrap
             HookEntry.AppendLog("INFO",
                 "PHASE 3 DODGE DUNGEON | " + _dungeon.Status()
                 + " | goal from the dungeon " + _dungeonGoalFrames + " frame(s)");
+
+            // THE PACE. The operator's "it walks slower than full speed" is a `SpeedScale` claim,
+            // and the report had no number for it: a held near-radius move looks exactly like a
+            // normal one in every aggregate. This line is the count of move frames by scale, so a
+            // run that still crawls says so in its own log instead of in an impression.
+            HookEntry.AppendLog("INFO", string.Format(CultureInfo.InvariantCulture,
+                "PHASE 3 DODGE SPEED | move 1.00={0} 0.70={1} 0.35={2} other={3} | held {4}",
+                _scaleFull, _scaleMid, _scaleNear, _scaleOther, _framesHeld));
 
             // AND THE FARMER'S OWN LINE, ON ITS OWN FOR THE SAME REASON, AND ONLY WHEN IT RAN. It
             // carries the plan's `stand held for range` counter, which is the one number that says

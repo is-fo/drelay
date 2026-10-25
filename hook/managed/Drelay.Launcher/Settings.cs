@@ -65,6 +65,14 @@ namespace Drelay.Launcher
         public bool? DodgeAct;
         public bool? WorldLog;
         public bool? AutoFarm;
+        public bool? HoldFire;
+
+        // THE QUEST WALKER'S TWO SWITCHES (`DodgeConfig.FarmQuestWorld`/`FarmQuestDungeons`), in
+        // the configuration file as `Farm.QuestWorld`/`Farm.QuestDungeons`. Both default ON, which
+        // is the behaviour the single environment switch had before it was split; see
+        // `FarmQuestWorld` in `DodgeSnapshot.cs` for why the tier boundary is `MapInfo.Difficulty`.
+        public bool? FarmQuestWorld;
+        public bool? FarmQuestDungeons;
 
         // Values that are not switches.
         public string AutoAim;
@@ -86,7 +94,8 @@ namespace Drelay.Launcher
                     && NoWait == null && PauseAfterRun == null && DbgDump == null
                     && FrameHelper == null && FrameReplacement == null && Trace == null
                     && Dodge == null && DodgeAct == null && WorldLog == null
-                    && AutoFarm == null
+                    && AutoFarm == null && HoldFire == null
+                    && FarmQuestWorld == null && FarmQuestDungeons == null
                     && AutoAim == null && MoveSteer == null && TestTargets == null
                     && WorldLogEvery == null;
             }
@@ -404,9 +413,51 @@ namespace Drelay.Launcher
         // flag still parses, still turns the dodge on, and still writes the variable -- and the
         // farmer cannot walk, which the adapter says out loud at arm time.
         //
-        // FIRING IS NOT HERE, AND MUST NOT BE. `PLAN-AUTOFARM.md` section 3: auto-fire is the
-        // client's own `InputOptions.AutoFire`, and the hook writes no firing input on any run.
+        // FIRING IS NOW THE HOOK'S BUSINESS, BUT ONLY WHILE THE WINDOW IS UNFOCUSED.
+        //
+        // THIS REVERSES `PLAN-AUTOFARM.md` SECTION 3'S ORIGINAL FINDING, and the defect that
+        // forced the reversal is measured rather than argued: the client's own
+        // `DesktopInput.Update` clears `GameInput.Shooting` on every frame the window is not
+        // focused (`DesktopInput.cs:313-321`), before its auto-fire latch can set it (`:798`).
+        // The world keeps updating, so a farmer kept walking and dodging while it stopped
+        // shooting; auto-fire was necessary but not sufficient.
+        //
+        // The hook's answer is the smallest one: `FireControl` writes the client's own
+        // `GameInput.Shooting = true` from the movement integrator's replacement -- after the
+        // input poll and before `World.cs:12805` reads it -- and **only on frames the client
+        // reports as unfocused** (`Scene.WindowFocused`, the same predicate that caused the
+        // clear). On a focused frame it writes nothing, so the client's own auto-fire option,
+        // mouse button and touch input remain exactly as they were. Nothing downstream is
+        // reimplemented: `Player.Attacking`, `Player.Shoot`, the aimbot angle, the weapon gates
+        // and the outbound shot are still the client's.
+        //
+        // IMPLIED BY `--autofarm`, because a farmer that stops shooting when the operator looks
+        // at another window is not farming. Requested alone it is `--hold-fire` (or
+        // `"HoldFire": true` in the configuration file), which is what a `--autoaim`-only or
+        // `--dodge-act`-only session adds when it wants the same repair.
         public bool AutoFarm;
+
+        // THE QUEST WALKER'S TWO SWITCHES, AND THE MAP DECIDES WHICH APPLIES.
+        //
+        // `QuestWorld` governs the open realm and the lobby; `QuestDungeons` governs a dungeon,
+        // which is `MapInfo.Difficulty >= 2` (0 lobby, 1 realm, 2 dungeon -- measured in
+        // `PLAN-AUTOFARM.md` section 12.9). They are independent because the operator asked for
+        // exactly that: quest pathing that works in the world is not automatically wanted in a
+        // dungeon whose boss the farmer cannot reach.
+        //
+        // BOTH SHIP ON, which is the behaviour the old single `DRELAY_DODGE_FARM_QUEST` switch had.
+        // They are sub-switches of the farmer -- nothing reads them unless `Farm.Enabled` is on --
+        // so "off unless asked" is still the rule for the run as a whole.
+        public bool FarmQuestWorld = true;
+        public bool FarmQuestDungeons = true;
+
+        // THE ATTACK INPUT, WHEN THE WINDOW IS NOT FOCUSED: `--hold-fire`, or `"HoldFire": true`.
+        //
+        // See the note above `AutoFarm`: this is the switch the hook owns now, and it is
+        // deliberately narrower than an "auto-fire" setting. The client's own Auto-Fire option
+        // stays the operator's; this only stops the focus-loss clear from taking the attack away,
+        // and it writes nothing on a frame the client reports as focused.
+        public bool HoldFire;
 
         // THE RULE 6 DECISION WINDOW, PASSED AT STARTUP RATHER THAN REBUILT.
         //
@@ -532,6 +583,9 @@ namespace Drelay.Launcher
             if (from.DodgeAct.HasValue) { DodgeAct = from.DodgeAct.Value; }
             if (from.WorldLog.HasValue) { WorldLog = from.WorldLog.Value; }
             if (from.AutoFarm.HasValue) { AutoFarm = from.AutoFarm.Value; }
+            if (from.HoldFire.HasValue) { HoldFire = from.HoldFire.Value; }
+            if (from.FarmQuestWorld.HasValue) { FarmQuestWorld = from.FarmQuestWorld.Value; }
+            if (from.FarmQuestDungeons.HasValue) { FarmQuestDungeons = from.FarmQuestDungeons.Value; }
             if (from.WorldLogEvery.HasValue) { WorldLogEvery = from.WorldLogEvery.Value; }
 
             if (from.AutoAim != null) { AutoAim = from.AutoAim; }
@@ -559,6 +613,11 @@ namespace Drelay.Launcher
             {
                 Dodge = true;
                 DodgeAct = true;
+                // A FARMER THAT STOPS SHOOTING WHEN THE OPERATOR LOOKS ELSEWHERE IS NOT FARMING.
+                // `--hold-fire` is the attack-half of the loop now; the private module still owns
+                // the walking. See the note on `HoldFire` above for why this is only a repair of
+                // the client's focus-loss clear and not a second auto-fire implementation.
+                HoldFire = true;
                 if (string.IsNullOrEmpty(AutoAim)) { AutoAim = "closest"; }
             }
 

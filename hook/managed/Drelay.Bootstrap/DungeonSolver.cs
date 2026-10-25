@@ -11,11 +11,12 @@
 //      over FLOOR cells (`DungeonMap.Search`), not by a distance -- a boss thirty units east behind
 //      a wall may be eighty cells away along a U, and a distance gradient walks into the wall.
 //
-//   2. IF IT DOES NOT, EXPLORE. The target is the UNTRIED frontier nearest by path length, with
-//      the goal distance only as a tie-break. Nearest-first is what makes a dead end cheap: the
-//      stub is entered, found to be dry, spent, and the next choice is generally the junction it
-//      came from. That is the backtrack, and `Map.MarkTried` is what makes it a decision rather
-//      than a hope.
+//   2. IF IT DOES NOT, EXPLORE. The target is the untried frontier that minimises the walk to it,
+//      with a small preference for the goal side (`DungeonMap.FrontierGoalWeight`). Nearest-first
+//      is what makes a dead end cheap: the stub is entered, found to be dry, spent, and the next
+//      choice is generally the junction it came from. That is the backtrack, and `Map.MarkTried` is
+//      what makes it a decision rather than a hope. Pure goal-distance order is what made the
+//      character cross the Infested Cellar's spawn room between opposite walls; see that constant.
 //
 // The choice is COMMITTED. It is not re-derived from the goal's distance every frame -- that
 // recomputation is exactly the two-point ping-pong measured in the Infested Cellar
@@ -30,12 +31,14 @@
 // A frontier is a floor cell with an unpainted neighbour. It is spent in three ways, and each is a
 // different measurement:
 //
-//   * IT RESOLVES ITSELF. A tile arrives on the unknown neighbour while the character stands there,
-//     so the cell is no longer a frontier. That is a successful exploration, counted as `explored`.
-//   * IT IS WALKED TO AND REVEALS NOTHING. The character stands on it for `DwellFrames` and the map
-//     does not grow. It is marked TRIED and counted as a `dead end`. A dungeon does not reveal
-//     itself to a character that keeps walking, so standing still beside the unknown is part of the
-//     algorithm, not a stall.
+//   * IT RESOLVES ITSELF. A tile arrives on the unknown neighbour, so the cell is no longer a
+//     frontier. That is a successful exploration, counted as `explored`.
+//   * IT IS WALKED TO AND REVEALS NOTHING. The character comes within `SpendRadius`, the map has not
+//     grown, and the cell is still a frontier. It is marked TRIED and counted as a `dead end`. THE
+//     CHARACTER DOES NOT STOP: the streamer reveals around it, not on its command, and standing at
+//     every frontier for a second was the operator's "snails pace". The void cells the character has
+//     passed settle into walls on their own (`DungeonMap.SettleNear`), so the next plan already knows
+//     that the wall behind it is a wall.
 //   * IT CANNOT BE REACHED. Walking to it took longer than `ExploreTimeoutFrames`; it is marked
 //     TRIED and counted as a `timeout`. The dungeon's floor is unchanged; the character was simply
 //     not going to get there.
@@ -85,8 +88,22 @@ namespace Drelay.Bootstrap
         /// <summary>How far along the route the published waypoint sits, in world units.</summary>
         private const float WaypointAhead = 6.0f;
 
-        /// <summary>A route node this close behind the character is dropped as walked past.</summary>
+        /// <summary>
+        /// A route node this close behind the character is dropped as walked past.
+        /// </summary>
         private const float AdvanceRadius = 2.5f;
+
+        /// <summary>
+        /// How close the character must come to a committed frontier before it is spent as dry.
+        ///
+        /// IT IS TIGHTER THAN <see cref="AdvanceRadius"/> ON PURPOSE. Exploration no longer stops at
+        /// a frontier (see `UpdateCommitted`), so this is the only thing that guarantees the
+        /// character actually walked up to the unexplored edge instead of turning around two and a
+        /// half cells early. At 1.5 the unknown neighbour is 2.5 cells away, inside the reveal the
+        /// streamer uses, while the route advance radius stays generous so the follower is not
+        /// given a one-cell waypoint.
+        /// </summary>
+        private const float SpendRadius = 1.5f;
 
         /// <summary>Step off the route by more than this and it is replanned rather than followed.</summary>
         private const float DeviationRadius = 6.0f;
@@ -105,25 +122,18 @@ namespace Drelay.Bootstrap
         private const float GoalNearUnits = 3.0f;
 
         /// <summary>
-        /// Frames the character stands on a frontier before it is declared dry. One second at the
-        /// measured frame rate: a dungeon cell's tile arrives tens of frames after the character
-        /// came near it, and half a second was too short to tell "still arriving" from "dead end".
-        /// </summary>
-        private const int DwellFrames = 60;
-
-        /// <summary>
-        /// Frames the character stands on a BOUNDARY probe. One and a quarter seconds, not half:
-        /// the measured streamer delay for a placeholder that becomes floor is up to seventy frames
-        /// (`PLAN-AUTOFARM.md` section 14.12), and the 30-frame probe was leaving before the tile
-        /// arrived. A failed probe is then spent with its neighbours; see `BoundarySpendRadius`.
+        /// Frames the character waits at an OPTIMISTIC WALL for the placeholder to convert. One and
+        /// a quarter seconds: the measured streamer delay for a placeholder that becomes floor is
+        /// up to seventy frames (`PLAN-AUTOFARM.md` section 14.12). This is now the only dwell in
+        /// the module -- a hard frontier and a boundary probe are spent without stopping.
         /// </summary>
         private const int BoundaryDwellFrames = 75;
 
         /// <summary>
-        /// Boundary cells this close to a failed probe are spent with it. The streamer paints a
-        /// neighbourhood, so if standing at one cell for a full dwell did not open the wall, probing
-        /// the cell next to it is the same experiment again. This is what keeps a room's whole wall
-        /// from costing one probe per cell.
+        /// Boundary cells this close to a spent probe are spent with it. The streamer paints a
+        /// neighbourhood, so walking past one boundary cell without the wall opening means the next
+        /// cell along is the same experiment. This is what keeps a room's whole wall from costing
+        /// one probe per cell.
         /// </summary>
         private const int BoundarySpendRadius = 2;
 
@@ -222,6 +232,7 @@ namespace Drelay.Bootstrap
         private long _backtracks;
         private long _explored;
         private long _boundaryProbes;
+        private long _optimisticPlans;
 
         public bool Available => Map.Available;
         public bool Mapped => _mapped;
@@ -235,15 +246,25 @@ namespace Drelay.Bootstrap
         public long Backtracks => _backtracks;
         public long Explored => _explored;
         public long BoundaryProbes => _boundaryProbes;
+        public long OptimisticPlans => _optimisticPlans;
         public long Frames => _frames;
 
         /// <summary>
-        /// True while an exploration probe is committed: a wall to test, or a boundary cell to
-        /// stand on. The adapter must keep asking on these frames even when the local planner has a
-        /// route, or the dwell never completes and the character stands at the same wall. This is
-        /// the integration half of the second Infested Cellar freeze (`20261020-235250-p33652`).
+        /// True while an exploration target is committed: a frontier to walk to, a boundary cell to
+        /// pass, or a wall to wait at. The adapter must keep asking on these frames even when the
+        /// local planner has a route to the last waypoint, or the dungeon stops being consulted
+        /// mid-walk and the character reverts to the boss's own position. This is the integration
+        /// half of the second Infested Cellar freeze (`20261020-235250-p33652`).
         /// </summary>
-        public bool HasActiveProbe => _mode == ModeExplore && _committed >= 0 && _committedBoundary;
+        public bool HasActiveProbe => _mode == ModeExplore && _committed >= 0;
+
+        /// <summary>
+        /// True whenever the dungeon holds a route at all -- an exploration target or a goal route.
+        /// The adapter uses this to keep the dungeon as the goal source once it has taken over,
+        /// which is what makes a dungeon walk continuous rather than a 120-frame burst followed by
+        /// the boss marker again. See `DodgeAdapter`'s call site.
+        /// </summary>
+        public bool HasActiveRoute => _mode != ModeNone && (_committed >= 0 || _target >= 0);
 
         /// <summary>The mode, for a harness assertion: "goal", "explore" or "none".</summary>
         public string ModeName =>
@@ -258,10 +279,14 @@ namespace Drelay.Bootstrap
             }
             return "dungeon map ON (" + Map.Width + "x" + Map.Height
                    + ", " + Map.FloorCells + " floor, " + Map.WallCells + " wall, "
-                   + Map.ProvisionalCells + " provisional, " + Map.FrontierCount() + " frontier, "
+                   + Map.ProvisionalCells + " provisional, " + Map.SettledCells + " settled, "
+                   + Map.FrontierCount() + " frontier, "
                    + Map.EdgeCount() + " edge"
                    + (_mapped ? " (mapped)" : "")
-                   + ", " + _plans + " plan (" + _goalPlans + " goal), " + _waypoints + " waypoint, "
+                   + ", " + _plans + " plan (" + _goalPlans + " goal), "
+                   + _optimisticPlans + " opt, "
+                   + (_boundaryProbes - _optimisticPlans) + " probe, "
+                   + _waypoints + " waypoint, "
                    + _refusals + " refused, " + _deadEnds + " dead end, " + _timeouts + " timeout, "
                    + _backtracks + " backtrack, " + _explored + " explored)";
         }
@@ -357,6 +382,7 @@ namespace Drelay.Bootstrap
             _backtracks = 0;
             _explored = 0;
             _boundaryProbes = 0;
+            _optimisticPlans = 0;
         }
 
         /// <summary>
@@ -404,6 +430,20 @@ namespace Drelay.Bootstrap
                 return false;
             }
 
+            // THE VOID-WALL RULE RUNS BEFORE ANY POLICY. A cell the character has been beside for
+            // longer than the streamer's measured delivery delay, and which is still unpainted or
+            // still a placeholder, is a wall and not an unexplored opening. Settling it here means
+            // the commitment below can resolve on this frame and the plan sees a room whose walls
+            // are walls; the Infested Cellar's spawn room stopped being one walk per wall cell.
+            //
+            // IT IS GATED ON KNOWN FLOOR. If the map has nothing painted -- no tile map yet, or the
+            // first frames of a new world -- "not painted" is the window's state and not the
+            // streamer's answer, and sealing it would close the very room the map is arriving in.
+            if (Map.FloorCells > 0 && Map.KindAt(playerCellX, playerCellY) == DungeonMap.Floor)
+            {
+                Map.SettleNear(playerX, playerY, _frames);
+            }
+
             // THE COMMITTED FRONTIER IS SPENT BEFORE THE ROUTE IS TRUSTED. A frontier that resolved
             // itself, or one the character has stood on while the map did not grow, changes the
             // question this frame is answering.
@@ -439,9 +479,9 @@ namespace Drelay.Bootstrap
 
             if (!usable)
             {
-                // STANDING ON THE FRONTIER: PUBLISH IT. The character waits beside the unknown for
-                // the streamer to paint, which is what `UpdateCommitted` is counting. Publishing the
-                // cell itself is what makes the existing arrival policy stand there.
+                // STANDING AT THE OPTIMISTIC WALL: PUBLISH IT. This is the one probe that waits for
+                // the streamer, so the cell the character must stand on is the waypoint. A hard
+                // frontier is spent on approach instead and never stops here.
                 if (_mode == ModeExplore && _committed >= 0
                     && Map.Distance(_committed, playerX, playerY) <= AdvanceRadius)
                 {
@@ -462,7 +502,9 @@ namespace Drelay.Bootstrap
             {
                 if (_mode == ModeExplore && _committed >= 0)
                 {
-                    // Every node of the route is under the character: this is the dwell.
+                    // An optimistic wall: every node of the route is under the character, so this
+                    // is the dwell at the wall. Hard frontiers never reach here -- they are spent on
+                    // approach and the walk continues.
                     waypointX = Map.CellX(_committed);
                     waypointY = Map.CellY(_committed);
                     _waypoints++;
@@ -549,6 +591,26 @@ namespace Drelay.Bootstrap
                 return;
             }
             float distance = Map.Distance(target, playerX, playerY);
+            if (_pendingWall < 0 && distance <= SpendRadius)
+            {
+                // EXPLORATION DOES NOT STOP THE CHARACTER. The streamer reveals around the
+                // character, not on the character's command: a tile arrives because the character
+                // came near, and it lands whether or not the character is still standing there. The
+                // old probe stood still for 60-75 frames at every frontier to give the tile time,
+                // and the operator measured the cost -- *"it does this at a snails pace"*. The
+                // spawn-room fixture cost one 60-frame stop every two cells, which is the whole of
+                // that pace. So a hard frontier and a boundary probe are spent the moment the
+                // character is beside them, and the walk continues.
+                //
+                // THE OPTIMISTIC WALL IS THE EXCEPTION, because there the character is by definition
+                // waiting for a specific placeholder to convert before it can route through it. That
+                // test still needs its dwell; see below.
+                SpendBoundary(target);
+                _deadEnds++;
+                _spentNode = target;
+                FinishExplore(false);
+                return;
+            }
             if (distance <= AdvanceRadius)
             {
                 if (_dwellStartFrame == 0)
@@ -557,8 +619,7 @@ namespace Drelay.Bootstrap
                     _dwellVersion = Map.Version;
                     _dwellFloorCells = Map.FloorCells;
                 }
-                else if (_frames - _dwellStartFrame
-                         >= (_committedBoundary ? BoundaryDwellFrames : DwellFrames))
+                else if (_frames - _dwellStartFrame >= BoundaryDwellFrames)
                 {
                     if (Map.Version != _dwellVersion || Map.FloorCells > _dwellFloorCells)
                     {
@@ -722,6 +783,7 @@ namespace Drelay.Bootstrap
                         _exploreStartFrame = _frames;
                         _dwellStartFrame = 0;
                         _boundaryProbes++;
+                        _optimisticPlans++;
                         _mode = ModeExplore;
                         _target = approach;
                         _mapped = false;

@@ -428,7 +428,7 @@ internal static class Program
         snapshot.Player.Y = 100.0f;
         DodgeConfig config = DodgeConfig.Default();
         config.FarmMode = true;
-        config.FarmQuest = true;
+        config.FarmQuestWorld = true;
         QuestReader.Fill(snapshot, config);
 
         bool one = snapshot.Quests.Count == 1;
@@ -503,6 +503,44 @@ internal static class Program
               + " (320,240) in `World.Objects` with `EntityData.Quest = true` -- in neither"
               + " `World.Quest` nor `World.EventQuests`, which is the state the 2026-10-19 session"
               + " was in.");
+
+        // --- THE WORLD/DUNGEON SPLIT: the same map, the two switches, two answers ---------------
+        //
+        // `PLAN-AUTOFARM.md` section 12.9 measured `MapInfo.Difficulty`: 0 lobby, 1 realm and
+        // 2 dungeon. The two switches are the operator's, so this asserts the reader honours the
+        // one that applies to the map -- including `InDungeon` on the snapshot, which is the fact
+        // the farmer's own gate reads.
+        world.MapInfo = new DarzaGameNet.Packets.Game.GameServer.GmMapInfo { Difficulty = 2 };
+        config.FarmQuestDungeons = false;
+        var dungeonOff = new DodgeSnapshot();
+        dungeonOff.Clear();
+        dungeonOff.Player.X = 100.0f;
+        dungeonOff.Player.Y = 100.0f;
+        QuestReader.Fill(dungeonOff, config);
+        Check("a dungeon map with QuestDungeons false publishes no marker, and says it is a dungeon",
+              dungeonOff.InDungeon && dungeonOff.Quests.Count == 0,
+              "InDungeon=" + dungeonOff.InDungeon + ", " + dungeonOff.Quests.Count + " marker(s)");
+
+        config.FarmQuestDungeons = true;
+        var dungeonOn = new DodgeSnapshot();
+        dungeonOn.Clear();
+        dungeonOn.Player.X = 100.0f;
+        dungeonOn.Player.Y = 100.0f;
+        QuestReader.Fill(dungeonOn, config);
+        Check("and with QuestDungeons true the same map publishes its markers again",
+              dungeonOn.Quests.Count > 0,
+              dungeonOn.Quests.Count + " marker(s)");
+
+        world.MapInfo = new DarzaGameNet.Packets.Game.GameServer.GmMapInfo { Difficulty = 1 };
+        config.FarmQuestWorld = false;
+        var worldOff = new DodgeSnapshot();
+        worldOff.Clear();
+        worldOff.Player.X = 100.0f;
+        worldOff.Player.Y = 100.0f;
+        QuestReader.Fill(worldOff, config);
+        Check("a realm map with QuestWorld false publishes no marker, and is not a dungeon",
+              !worldOff.InDungeon && worldOff.Quests.Count == 0,
+              "InDungeon=" + worldOff.InDungeon + ", " + worldOff.Quests.Count + " marker(s)");
     }
 
     /// <summary>

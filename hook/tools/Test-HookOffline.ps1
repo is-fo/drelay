@@ -183,6 +183,22 @@ Invoke-Check 'world log writer fixture' {
     & $verify
 }
 
+# THE ATTACK INPUT'S OWN CONTRACT, against a fake game shaped like the client (`--hold-fire`).
+#
+# `FireControl` writes exactly one field, on exactly one condition: the client reports the window as
+# unfocused. The injection suite cannot reach it (its host has no World/GameScene/GameInput), so
+# without this the only evidence would be a reading of the source. It compiles the real module and
+# asserts the focused frame writes nothing, the first post-grace unfocused frame holds Shooting, and
+# the safe/dead/spirit/zero-health gates are honoured.
+Invoke-Check 'fire control fixture' {
+    $verify = Join-Path $hookRoot 'tools\FireControlVerify\bin\Release\net8.0\FireControlVerify.exe'
+    if (-not (Test-Path -LiteralPath $verify)) {
+        Write-Bad "missing $verify -- run build.ps1 first."
+        exit 2
+    }
+    & $verify
+}
+
 # THE ROUTES' ARITHMETIC (`PLAN-AUTOFARM.md` section 7.5's R1-R5), which lives in the solver harness
 # because that is the program that already compiles the pure solver sources. It has no scenario of
 # its own: the five checks are properties of the simplifier, the resampler, the snap, the deviation
@@ -280,7 +296,7 @@ Invoke-Check 'private farm module boundary' {
 # about a value: C5 asserts the single `Console.ReadKey` in `Program.Main` is behind
 # `FirstRun.ShouldPause`, and C8 asserts the pinned record still carries the Steam app id and the
 # OpenGL assembly size that discovery names the wrong-install case with.
-Invoke-Check 'launcher configuration (C1-C10)' {
+Invoke-Check 'launcher configuration (C1-C11)' {
     $harness = Join-Path $hookRoot 'tools\LauncherHarness\bin\Release\LauncherHarness.exe'
     if (-not (Test-Path -LiteralPath $harness)) {
         Write-Bad "missing $harness -- run build.ps1 first."

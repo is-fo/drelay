@@ -219,6 +219,15 @@ namespace Drelay.Bootstrap
         private static readonly int[] DirX = { 1, -1, 0, 0, 1, 1, -1, -1 };
         private static readonly int[] DirY = { 0, 0, 1, -1, 1, -1, 1, -1 };
 
+        /// <summary>
+        /// THE DIAGONAL STEP'S COST, IN ONE PLACE. It is used by the edge cost in `Search` and by
+        /// `Heuristic`, and the two must agree: a heuristic that quoted a different diagonal cost
+        /// from the one the search charges would stop being a lower bound, and an over-estimating
+        /// heuristic makes A* return a path that is not the cheapest one -- which reads as a dodge
+        /// that takes a longer route for no reason, not as a broken search.
+        /// </summary>
+        private const float DiagonalStep = 1.41421356f;
+
         private DodgeConfig _config;
 
         // --- The grid, as this frame sees it, cached per frame ---------------------------------
@@ -1376,7 +1385,7 @@ namespace Drelay.Bootstrap
                         continue;
                     }
 
-                    float stepLength = diagonal ? 1.41421356f : 1.0f;
+                    float stepLength = diagonal ? DiagonalStep : 1.0f;
                     float cellX = _grid.OriginX + nx + 0.5f;
                     float cellY = _grid.OriginY + ny + 0.5f;
                     float arrival = arrivalSeconds + (stepLength / _speedPerSecond);
@@ -1496,7 +1505,43 @@ namespace Drelay.Bootstrap
         }
 
         /// <summary>
-        /// Straight-line distance to the target -- admissible, so A* returns an optimal path.
+        /// OCTILE DISTANCE TO THE TARGET -- the exact cost of an unobstructed 8-connected route, so
+        /// a lower bound on every real one, so A* still returns an optimal path.
+        ///
+        /// IT REPLACED THE STRAIGHT-LINE DISTANCE, AND THE REASON IS A MEASURED FAILURE RATHER THAN
+        /// TIDINESS. The Euclidean distance was admissible and therefore correct, and it was also
+        /// LOOSE: on an 8-connected grid the cheapest route to a diagonal offset is not the straight
+        /// line, it is the staircase, whose cost is `max(dx,dy) + (sqrt(2)-1) * min(dx,dy)` -- up to
+        /// about 8 % above the straight line. A loose heuristic expands the whole band of cells whose
+        /// f-value ties, and this file's `PathNodeCap` (1 200) then refuses the search: no path, so
+        /// the path term contributes nothing and the goal term presses the wall. That is the operator's
+        /// "it does not path around walls", and it is `PLAN-AUTOFARM.md` section 14.12(b)'s
+        /// `nodecap 1050 of 2355 frames` on the River Maze run.
+        ///
+        /// THE MEASUREMENT (`docs/hook/RESEARCH-PATHFINDING.md` section 3, reproduced by
+        /// `hook/work/path-research/experiment.py`): the shipped search, on 120 synthetic 128x128
+        /// organic maps at the shipped cap of 1 200 nodes -- which is `GridRadius 64` doubled, the
+        /// adapter's real window -- found a path on 90 with this file's old Euclidean heuristic and
+        /// on 111 with octile, and the latter expanded 409 nodes on average against 656. Both
+        /// returned the same optimal cost in every case (cost/opt 1.0000); with the cap lifted the
+        /// Euclidean search found all 120, which is the proof that the cap was never the disease.
+        ///
+        /// IT STAYS ADMISSIBLE AND CONSISTENT. The search charges exactly 1 for a cardinal step and
+        /// `DiagonalStep` for a diagonal one, and the danger term only ever ADDS to an edge -- so the
+        /// octile distance is still a lower bound on the remaining true cost, and it still satisfies
+        /// the triangle inequality with those same step costs. `D` in the textbook form is therefore
+        /// 1.0, the minimum possible tile cost, which is the condition an admissible heuristic has to
+        /// meet; nothing in the cost model has to change for this.
+        ///
+        /// WHAT IT REPLACES AND WHAT IT DOES NOT. This is a tighter lower bound built from the search's
+        /// own step costs -- it equals the straight line only for a pure cardinal or pure diagonal
+        /// offset, and is above it everywhere else -- not a second opinion about the shape of the
+        /// answer: no tie-break, no weight, no change to the cost model or the waypoint rule. A
+        /// WEIGHTED heuristic (`epsilon > 1`) would cut the expansion count further -- about 212 nodes
+        /// at 1.2 on the same maps, for 0.7 % longer paths -- and it is deliberately NOT used, because
+        /// this heuristic knows nothing about the danger term that the cost does include: a weight
+        /// would let the search prefer a shorter route that passes nearer a hazard. That trade is a
+        /// safety question, and it is not this change's.
         ///
         /// THERE IS NO TIE-BREAK TOWARD THE GOAL RAY, AND ITS ABSENCE IS A DECISION RATHER THAN AN
         /// OMISSION. `HANDOFF-DIRECTED-DODGE.md` section 4.2 suggests one, to make the path "go around
@@ -1512,9 +1557,11 @@ namespace Drelay.Bootstrap
             int ay = index / _gridW;
             int bx = target % _gridW;
             int by = target / _gridW;
-            float dx = ax - bx;
-            float dy = ay - by;
-            return (float)Math.Sqrt((dx * dx) + (dy * dy));
+            int dx = ax > bx ? ax - bx : bx - ax;
+            int dy = ay > by ? ay - by : by - ay;
+            int lo = dx < dy ? dx : dy;
+            int hi = dx < dy ? dy : dx;
+            return hi + ((DiagonalStep - 1.0f) * lo);
         }
 
         /// <summary>

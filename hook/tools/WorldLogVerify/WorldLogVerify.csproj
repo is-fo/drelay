@@ -64,11 +64,18 @@
     <Compile Include="Program.cs" />
     <Compile Include="..\..\managed\Drelay.Bootstrap\WorldLog.cs" Link="WorldLog.cs" />
     <Compile Include="..\..\managed\Drelay.Bootstrap\EnemyReader.cs" Link="EnemyReader.cs" />
+    <!-- The quest marker reader: the public stub by default, the real one under `hook/private` when
+         it is installed. The swap is below, on the same rule the hook and `SolverHarness` use. -->
     <Compile Include="..\..\managed\Drelay.Bootstrap\QuestReader.cs" Link="QuestReader.cs" />
     <Compile Include="..\..\managed\Drelay.Bootstrap\DodgeSnapshot.cs" Link="DodgeSnapshot.cs" />
     <Compile Include="..\..\managed\Drelay.Bootstrap\FieldAccessor.cs" Link="FieldAccessor.cs" />
     <Compile Include="..\..\managed\Drelay.Bootstrap\FieldLookup.cs" Link="FieldLookup.cs" />
     <Compile Include="..\SolverHarness\MiniJson.cs" Link="MiniJson.cs" />
+  </ItemGroup>
+
+  <ItemGroup Condition="Exists('..\..\private\QuestReader.cs')">
+    <Compile Remove="..\..\managed\Drelay.Bootstrap\QuestReader.cs" />
+    <Compile Include="..\..\private\QuestReader.cs" Link="QuestReader.cs" />
   </ItemGroup>
 
 </Project>
