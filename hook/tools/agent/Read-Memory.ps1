@@ -1,4 +1,4 @@
-# Read-Memory.ps1 -- read a range of the running game's memory from THIS shell.
+﻿# Read-Memory.ps1 -- read a range of the running game's memory from THIS shell.
 #
 # The primitive every N2 read needs, and the reason it is a script and not a helper EXE:
 # a spawned helper is denied OpenProcess under this harness, while the pwsh host is not
@@ -56,8 +56,8 @@ if ($h -eq [IntPtr]::Zero) {
 }
 try {
     $buf = New-Object byte[] $Length
-    $n = [UIntPtr]::Zero
-    $ok = [DrelayMemRead]::ReadProcessMemory($h, [IntPtr][int64]$address, $buf, [UIntPtr]$Length, [ref]$n)
+    $n = [UIntPtr]::new([uint32]0)
+    $ok = [DrelayMemRead]::ReadProcessMemory($h, [IntPtr][int64]$address, $buf, [UIntPtr]::new([uint32]$Length), [ref]$n)
     $err = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
     if (-not $ok) { throw ("ReadProcessMemory(0x{0:X}) failed: error {1}" -f $address, $err) }
 
@@ -84,3 +84,4 @@ try {
 finally {
     [void][DrelayMemRead]::CloseHandle($h)
 }
+

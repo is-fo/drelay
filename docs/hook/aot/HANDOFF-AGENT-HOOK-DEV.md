@@ -701,3 +701,25 @@ the first two discovery runs look like a broken scan.
 | `hook/obj/native/state-20261208-040901` | reference wire capture, 46 s, census-able |
 | `hook/obj/native/state-20261208-033058` | the first live attempt; the unvalidated write that killed the client (kept as the lesson) |
 | `hook/obj/native/state-selftest` | the offline harness's run |
+
+## 16. Fourth session — the client's movement function is now called, not typed at (2026-12-09)
+
+**Read [DIRECT-CALL.md](DIRECT-CALL.md) first; this section is the delta.** The keyboard
+dependency in §15 is gone.
+
+| what changed | measured |
+|---|---|
+| **the movement integrator was found by watchpoint** | hardware data breakpoints (Dr0–Dr3 + VEH) on the behaviourally discovered angle copies and on a player-position float; the reported Rips name the one-per-frame input poll and the one-per-logic-tick movement law |
+| **the law is `0x45b350`** | 3 608 bytes, 693 instructions, `this = World*` in `rcx`, two float args; disassembly gives `World+0x278 → GameScene+0x2D0 → GameInput`, `MoveSpeed +0x170`, `Moving +0x17B`, `MoveAngle +0x184`, `Player +0x3E8`, position `+0x14C/+0x150` |
+| **no key, no focus** | `drive` writes the three input fields at the integrator's entry; with the client logging `input gated` the character moved in 3 of 4 cardinals (the fourth was a wall) |
+| **it can be called directly** | `call` sets the input, invokes the trampoline itself, clears `Moving`: 60 calls → 8.322 units, 81 of 90 → 11.765 units, residual 0.0000 |
+| **the frame anchor moved** | the pinned `0x2c60e5` is not called on this machine's path; the live once-per-frame site is `0x6e91a1` at ~90 Hz |
+| **new tools** | `hook/tools/agent/Drive-Live.ps1` (`-Read`, `-Drive`, `-Call`, `-Cardinals`, `-Stop`); `StateProbe` gained `hook`/`watch`/`objdump` modes and the direct-call shared block |
+
+Two things to keep: a movement test must **try all four cardinal directions** (a wall looks
+exactly like a broken write), and every live address is valid only for the run that derived it —
+a collection moves the objects and `ReadProcessMemory` then fails with `error 299`.
+
+Not done, and the honest next step: the relay did not see this session (its address claims were
+not installed), so "no kick" is still absence of evidence; and the dodge still needs its snapshot
+fed from the wire/objects.

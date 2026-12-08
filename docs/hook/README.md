@@ -59,11 +59,14 @@ no startup hook, and no address that survives a game update.
 | [GATE1-GC-ROUTE.md](aot/GATE1-GC-ROUTE.md) | **Gate 1's prerequisite**: how a collection gets forced, why forcing is dead in this image, and how it gets counted instead |
 | [HANDOFF-AGENT-HOOK-DEV.md](aot/HANDOFF-AGENT-HOOK-DEV.md) | the operations handoff for an autonomous agent — the harness permission model, the client's own log as a state channel, the build order. **§15 is the current state and supersedes earlier sections** |
 | [INPUT-ACTUATION-SPEC.md](aot/INPUT-ACTUATION-SPEC.md) | what the client's movement law consumes, where the fields live, and the conditions under which a write survives |
+| [DIRECT-CALL.md](aot/DIRECT-CALL.md) | **how to find and call a client function without symbols** — the hardware watchpoint method, the measured 5.9.0 movement function (`0x45b350`) and input layout, and the keyboard-free/focus-free actuation that replaced `SendInput` |
 | [WIRE-STATE-SPEC.md](aot/WIRE-STATE-SPEC.md) | what the wire actually carries, and what the client re-simulates from it — the boundary the dodge has to respect |
 
 **Read this when:** you are picking up the current work. Start with
 [HANDOFF-AGENT-HOOK-DEV.md §15](aot/HANDOFF-AGENT-HOOK-DEV.md), then the plan, then the run
-guide for the spike you are on.
+guide for the spike you are on. If the task is "call a client function" — movement, a portal, a
+menu action — read [DIRECT-CALL.md](aot/DIRECT-CALL.md): it is the method and the measured
+addresses for the current build.
 
 ## `general/` — research and design
 

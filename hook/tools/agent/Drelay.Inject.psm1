@@ -1,4 +1,4 @@
-# Drelay.Inject.psm1 -- LoadLibraryW injection from the calling shell's own token,
+﻿# Drelay.Inject.psm1 -- LoadLibraryW injection from the calling shell's own token,
 # as a FUNCTION, so a run script can use it without spawning anything.
 #
 # Why this exists (measured 2026-12-07, docs/hook/HANDOFF-AGENT-HOOK-DEV.md section 3):
@@ -81,14 +81,14 @@ function Invoke-DllInjection {
     $th = [IntPtr]::Zero
     try {
         $bytes = [Text.Encoding]::Unicode.GetBytes($full + [char]0)
-        $remote = $t::VirtualAllocEx($proc, [IntPtr]::Zero, [UIntPtr]$bytes.Length, $MEM_COMMIT_RESERVE, $PAGE_READWRITE)
+        $remote = $t::VirtualAllocEx($proc, [IntPtr]::Zero, [UIntPtr]::new([uint32]$bytes.Length), $MEM_COMMIT_RESERVE, $PAGE_READWRITE)
         if ($remote -eq [IntPtr]::Zero) {
             $err = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
             $lines.Add("result: FAIL VirtualAllocEx failed: error $err")
             return [pscustomobject]@{ Ok = $false; LoadedBase = $null; Error = "VirtualAllocEx failed: error $err"; Lines = $lines.ToArray() }
         }
-        $written = [UIntPtr]::Zero
-        if (-not $t::WriteProcessMemory($proc, $remote, $bytes, [UIntPtr]$bytes.Length, [ref]$written)) {
+        $written = [UIntPtr]::new([uint32]0)
+        if (-not $t::WriteProcessMemory($proc, $remote, $bytes, [UIntPtr]::new([uint32]$bytes.Length), [ref]$written)) {
             $err = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
             $lines.Add("result: FAIL WriteProcessMemory failed: error $err")
             return [pscustomobject]@{ Ok = $false; LoadedBase = $null; Error = "WriteProcessMemory failed: error $err"; Lines = $lines.ToArray() }
@@ -100,7 +100,7 @@ function Invoke-DllInjection {
             return [pscustomobject]@{ Ok = $false; LoadedBase = $null; Error = 'GetProcAddress failed'; Lines = $lines.ToArray() }
         }
         $tid = 0
-        $th = $t::CreateRemoteThread($proc, [IntPtr]::Zero, [UIntPtr]::Zero, $load, $remote, 0, [ref]$tid)
+        $th = $t::CreateRemoteThread($proc, [IntPtr]::Zero, [UIntPtr]::new([uint32]0), $load, $remote, 0, [ref]$tid)
         if ($th -eq [IntPtr]::Zero) {
             $err = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
             $lines.Add("result: FAIL CreateRemoteThread failed: error $err")
@@ -119,10 +119,11 @@ function Invoke-DllInjection {
         return [pscustomobject]@{ Ok = $true; LoadedBase = [uint64]$code; Error = $null; Lines = $lines.ToArray() }
     }
     finally {
-        if ($remote -ne [IntPtr]::Zero) { [void]$t::VirtualFreeEx($proc, $remote, [UIntPtr]0, 0x8000) }
+        if ($remote -ne [IntPtr]::Zero) { [void]$t::VirtualFreeEx($proc, $remote, [UIntPtr]::new([uint32]0), 0x8000) }
         if ($th -ne [IntPtr]::Zero) { [void]$t::CloseHandle($th) }
         [void]$t::CloseHandle($proc)
     }
 }
 
 Export-ModuleMember -Function Invoke-DllInjection, Get-DrelayInjectType
+

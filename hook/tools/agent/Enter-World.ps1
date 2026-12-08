@@ -1,4 +1,4 @@
-# Enter-World.ps1 -- launch the client, click through to a world, and optionally inject a DLL.
+﻿# Enter-World.ps1 -- launch the client, click through to a world, and optionally inject a DLL.
 #
 # This is the agent's shortest path to the state a native probe needs, distilled from
 # the 2026-12-08 sessions: launch directly (cached Steam session), focus, PLAY,
@@ -50,29 +50,39 @@ if (-not $NoLaunch) {
 $pilot = Join-Path $here 'GamePilot.ps1'
 $inject = Join-Path $here 'Inject-Dll.ps1'
 
-# Window-relative click points, measured on 5.9.0 at 1296x759.
-function Click-Rel {
-    param([int] $X, [int] $Y, [int] $DelayMs = 1200)
-    Add-Type -AssemblyName System.Drawing 2>$null
-    $proc = Get-GameProcess -Id $gamePid
-    $h = $proc.MainWindowHandle
+# Click points are CLIENT-area coordinates, measured on 5.9.0 with a 1280x720
+# client area (the window is 1304x784 at 175 % scaling on the 2026-12-08 machine).
+# Getting this wrong is silent: the click goes to the window behind.  GamePilot is
+# DPI-aware, so ClientToScreen is exact and the client rect is asserted first.
+function Get-ClientSize {
     Add-Type @"
 using System; using System.Runtime.InteropServices;
-public class WRect { [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+public class CRect2 { [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out RECT r);
   [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left,Top,Right,Bottom; } }
 "@
-    $r = New-Object WRect+RECT
-    [void][WRect]::GetWindowRect($h, [ref]$r)
-    $sx = $r.Left + $X
-    $sy = $r.Top + $Y
-    & $pilot -Focus -Click -ClickX $sx -ClickY $sy | Out-Null
+    $proc = Get-GameProcess -Id $gamePid
+    $c = New-Object CRect2+RECT
+    [void][CRect2]::GetClientRect($proc.MainWindowHandle, [ref]$c)
+    return [pscustomobject]@{ Width = $c.Right - $c.Left; Height = $c.Bottom - $c.Top }
+}
+
+function Click-Rel {
+    param([int] $X, [int] $Y, [int] $DelayMs = 1200)
+    & $pilot -Focus -Click -ClickClient -ClickX $X -ClickY $Y | Out-Null
     Start-Sleep -Milliseconds $DelayMs
 }
 
+$client = Get-ClientSize
+Write-Host "client area: $($client.Width)x$($client.Height)"
+if ($client.Width -ne 1280 -or $client.Height -ne 720) {
+    Write-Warning "client area is not 1280x720; the click points below were measured at that size"
+}
+
 if (-not $KeepMenu) {
-    Click-Rel -X 118 -Y 491 -DelayMs 2500      # PLAY
-    Click-Rel -X 188 -Y 211 -DelayMs 2000      # first character row (Paladin)
-    Click-Rel -X 1060 -Y 705 -DelayMs 1500     # Play
+    Click-Rel -X 730 -Y 393 -DelayMs 1200      # Voice Chat -> NO (harmless if absent)
+    Click-Rel -X 128 -Y 458 -DelayMs 2500      # PLAY
+    Click-Rel -X 176 -Y 159 -DelayMs 2000      # first character row (Archer)
+    Click-Rel -X 1046 -Y 675 -DelayMs 1500     # Play
 }
 
 # Wait for the world: the client logs the connection when GameScene.Begin completes.
@@ -89,7 +99,7 @@ if (-not $connected) { throw "the client never logged [Client] Connected within 
 Start-Sleep -Seconds $SettleSeconds
 
 # An empty world spot: closes a chat box and leaves the window focused.
-Click-Rel -X 688 -Y 271 -DelayMs 500
+Click-Rel -X 680 -Y 220 -DelayMs 500
 & $pilot -Focus | Out-Null
 
 $result = [pscustomobject]@{ Id = $gamePid; Handle = (Get-GameProcess -Id $gamePid).MainWindowHandle; Injected = $null }
@@ -104,4 +114,5 @@ if ($DllPath) {
 }
 
 $result
+
 

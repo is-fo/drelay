@@ -1,4 +1,4 @@
-# build.ps1 -- builds DrelayState.dll and its offline host.
+﻿# build.ps1 -- builds DrelayState.dll and its offline host.
 #
 # Same toolchain discovery and warning bar as ../Gate1Probe/build.ps1: this code
 # runs inside the game, so /W4 /WX is not negotiable.
@@ -47,8 +47,13 @@ function Invoke-Cl {
         $Command,
         'exit /b %errorlevel%'
     )
+    # cl writes D9002-style warnings to stderr; with $ErrorActionPreference = 'Stop'
+    # PowerShell turns that into a terminating NativeCommandError even when the
+    # build succeeded.  Warn and go on, then judge by the exit code alone.
+    $ErrorActionPreference = 'Continue'
     & cmd.exe /c $bat
     $code = $LASTEXITCODE
+    $ErrorActionPreference = 'Stop'
     if ($code -ne 0) {
         Write-Host "$Label failed (exit $code)" -ForegroundColor Red
         exit 1
@@ -61,9 +66,30 @@ $objSlash = ($obj -replace '\\', '/') + '/'
 $binSlash = ($bin -replace '\\', '/') + '/'
 $hereSlash = ($here -replace '\\', '/') + '/'
 
+# MinHook, from the repository's own thirdparty copy.  The direct-call instrument
+# patches the client's movement function, so the detour has to be built by hand;
+# MinHook is the same trampoline library the old native hook used and it is already
+# in the tree.  Its sources are third-party and not /W4-clean, so they are built at
+# /W3 and linked into the probe.
+$mh = (Resolve-Path (Join-Path $here '..\..\..\thirdparty\MinHook')).Path
+$mhSlash = ($mh -replace '\\', '/')
+$mhObjs = @()
+foreach ($src in @('buffer.c', 'hook.c', 'trampoline.c', 'hde64.c')) {
+    $objName = 'minhook-' + [IO.Path]::GetFileNameWithoutExtension($src) + '.obj'
+    $mhObjs += ($objSlash + $objName)
+    $srcPath = Join-Path (Join-Path $mh 'src') $src
+    if ($src -eq 'hde64.c') { $srcPath = Join-Path (Join-Path $mh 'src\hde') $src }
+    Invoke-Cl ('cl /c /nologo /W3 /MD /O2 /D_CRT_SECURE_NO_WARNINGS ' +
+               '/I"' + $mhSlash + '/include" /I"' + $mhSlash + '/src" ' +
+               '/Fo:"' + $objSlash + $objName + '" ' +
+               '"' + ($srcPath -replace '\\', '/') + '"') ('minhook-' + $src)
+}
+
 Invoke-Cl ('cl ' + $common + ' /LD /Fe:"' + $binSlash + 'DrelayState.dll" ' +
-           '/Fo:"' + $objSlash + 'state.obj" /Fd:"' + $objSlash + 'state.pdb" /MAP:"' + $objSlash + 'DrelayState.map" ' +
-           '"' + $hereSlash + 'StateProbe.cpp" user32.lib') 'probe'
+           '/Fo:"' + $objSlash + 'state.obj" /Fd:"' + $objSlash + 'state.pdb" ' +
+           '/I"' + $mhSlash + '/include" ' +
+           '"' + $hereSlash + 'StateProbe.cpp" ' + ($mhObjs -join ' ') + ' user32.lib ' +
+           '/link /MAP:"' + $objSlash + 'DrelayState.map"') 'probe'
 
 Invoke-Cl ('cl ' + $common + ' /Fe:"' + $binSlash + 'StateHost.exe" ' +
            '/Fo:"' + $objSlash + 'host.obj" /Fd:"' + $objSlash + 'host.pdb" ' +
@@ -73,3 +99,5 @@ $dll = Get-Item -LiteralPath (Join-Path $bin 'DrelayState.dll')
 $exe = Get-Item -LiteralPath (Join-Path $bin 'StateHost.exe')
 Write-Host ("built {0} ({1} bytes)" -f $dll.FullName, $dll.Length) -ForegroundColor Green
 Write-Host ("built {0} ({1} bytes)" -f $exe.FullName, $exe.Length) -ForegroundColor Green
+
+

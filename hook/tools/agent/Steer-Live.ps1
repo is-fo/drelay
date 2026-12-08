@@ -1,4 +1,4 @@
-# Steer-Live.ps1 -- drive the injected DrelayState probe through its shared block.
+﻿# Steer-Live.ps1 -- drive the injected DrelayState probe through its shared block.
 #
 # This is the decision-host seam: the probe publishes the player state and reads
 # `cmdAngle`/`cmdSteer`; this script writes those two cells and reports where the
@@ -25,7 +25,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.IO.MemoryMappedFiles
+# .NET Framework: MemoryMappedFiles lives in System.Core; PS 5.1 cannot Add-Type it by name.
+try { [void][System.Reflection.Assembly]::LoadWithPartialName('System.Core') } catch { }
 
 function Open-State {
     $mmf = [System.IO.MemoryMappedFiles.MemoryMappedFile]::OpenExisting('drelayState')
@@ -35,12 +36,12 @@ function Open-State {
 function Read-F32 {
     param($View, [int] $Offset)
     $bits = $View.ReadInt32($Offset)
-    return [BitConverter]::Int32BitsToSingle($bits)
+    return [BitConverter]::ToSingle([BitConverter]::GetBytes([int]$bits), 0)
 }
 
 function Write-F32 {
     param($View, [int] $Offset, [double] $Value)
-    $bits = [BitConverter]::SingleToInt32Bits([single]$Value)
+    $bits = [BitConverter]::ToInt32([BitConverter]::GetBytes([single]$Value), 0)
     $View.Write($Offset, $bits)
 }
 
@@ -112,3 +113,5 @@ $actual = [math]::Atan2($dy, $dx)
     Residual  = if ($dist -gt 0.05) { [math]::Round(([math]::Atan2([math]::Sin($actual - $Angle), [math]::Cos($actual - $Angle))), 4) } else { $null }
     SteerWrites = $after.SteerWrites
 } | Format-List
+
+

@@ -1,4 +1,4 @@
-# Launch-Game.ps1 -- start the installed Darza's Dominion client directly.
+﻿# Launch-Game.ps1 -- start the installed Darza's Dominion client directly.
 #
 # Why direct: a Steam launch inherits Steam's integrity and (on a machine where Steam runs
 # elevated) blocks a medium-integrity injector. A direct launch is the same user's token, and
@@ -8,7 +8,7 @@
 # This script waits for the process that actually owns a window titled "Darza's Dominion".
 [CmdletBinding()]
 param(
-    [string] $GamePath = "E:\SteamLibrary\steamapps\common\Darza's Dominion",
+    [string] $GamePath = "C:\Program Files (x86)\Steam\steamapps\common\Darza's Dominion",
     [string] $SteamAppId = '1895130',
     [int] $TimeoutSeconds = 45,
     [switch] $KillExisting
@@ -43,3 +43,4 @@ while ((Get-Date) -lt $deadline) {
     Start-Sleep -Milliseconds 400
 }
 throw "no DarzasDominionGame window appeared within $TimeoutSeconds s"
+
