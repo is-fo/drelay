@@ -16,6 +16,7 @@ front door, and `nmap info` reproduces the plan's §1 table in one command.
     python nmap callees ADDR              # what the function at ADDR calls
     python nmap blocks ADDR               # its basic blocks, verbatim
     python nmap disasm ADDR [--stop RVA]  # a linear disassembly, annotated
+    python nmap qpc-wrapper               # the QPC P/Invoke wrapper, derived
     python nmap strings [--section .rdata]
     python nmap find NAME
     python nmap blob
@@ -57,6 +58,7 @@ DELEGATED = {
     "callees": (xscan.main, "callees"),
     "blocks": (xscan.main, "blocks"),
     "disasm": (xscan.main, "disasm"),
+    "qpc-wrapper": (xscan.main, "qpc-wrapper"),
     "strings": (census.main, "strings"),
     "find": (census.main, "find"),
     "blob": (census.main, "blob"),

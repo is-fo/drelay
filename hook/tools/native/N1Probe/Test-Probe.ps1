@@ -73,12 +73,25 @@ Check 'a hooked anchor that is never called reports zero hits' (
 
 # The rate is the point of the instrument: a snapshot that says "called 162 times"
 # cannot distinguish a frame loop from a startup helper, and one that says 32/s can.
-$rates = @()
+# The rate that matters is a *site's*, not an anchor's total -- the host carries a
+# deliberate hot call site (20 000 QPC calls a frame), which is exactly the trap the
+# live game runs exposed: a spin helper must not push the 60 Hz site out of the report.
+$siteRates = @()
+$inQpc = $false
+$interval = 5.0
 foreach ($l in $lines) {
-    if ($l -match '^qpc\s+.*rate=([0-9.]+)/s') { $rates += [double]$Matches[1] }
+    if ($l -match '^== t=[0-9.]+s \(interval ([0-9.]+)s\)') { $interval = [double]$Matches[1]; $inQpc = $false; continue }
+    if ($l -match '^qpc\s') { $inQpc = $true; continue }
+    if ($l -match '^\S') { $inQpc = $false; continue }
+    if ($inQpc -and $l -match '^\s+site 0x[0-9a-f]+\s+hits=(\d+)') {
+        $siteRates += [double]$Matches[1] / $interval
+    }
 }
-$maxRate = if ($rates.Count) { ($rates | Measure-Object -Maximum).Maximum } else { 0 }
-Check 'the QPC rate is a plausible per-frame rate' ($maxRate -ge 10) ("$maxRate/s on a 60 Hz host with Sleep(16)")
+$rateList = ($siteRates | ForEach-Object { '{0:N0}' -f $_ }) -join ', '
+$frameSites = @($siteRates | Where-Object { $_ -ge 20 -and $_ -le 100 })
+$hotSites = @($siteRates | Where-Object { $_ -gt 1000 })
+Check 'a per-frame site is reported at a plausible rate' ($frameSites.Count -gt 0) ("rates: $rateList")
+Check 'a hot site does not hide the frame site' ($hotSites.Count -gt 0) ("$($hotSites.Count) site(s) above 1 000/s")
 
 $site = $null
 foreach ($l in $lines) {

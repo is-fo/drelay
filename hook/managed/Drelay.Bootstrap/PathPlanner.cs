@@ -1518,7 +1518,7 @@ namespace Drelay.Bootstrap
         /// "it does not path around walls", and it is `PLAN-AUTOFARM.md` section 14.12(b)'s
         /// `nodecap 1050 of 2355 frames` on the River Maze run.
         ///
-        /// THE MEASUREMENT (`docs/hook/RESEARCH-PATHFINDING.md` section 3, reproduced by
+        /// THE MEASUREMENT (`docs/hook/general/RESEARCH-PATHFINDING.md` section 3, reproduced by
         /// `hook/work/path-research/experiment.py`): the shipped search, on 120 synthetic 128x128
         /// organic maps at the shipped cap of 1 200 nodes -- which is `GridRadius 64` doubled, the
         /// adapter's real window -- found a path on 90 with this file's old Euclidean heuristic and

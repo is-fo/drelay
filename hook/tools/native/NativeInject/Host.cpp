@@ -4,7 +4,7 @@
 //  identical second instance of itself with the same command line, and the first
 //  instance exits 0 almost immediately.
 //
-//  Measured on DarzasDominionGame.exe (docs/hook/NATIVE-MAP.md, N0.4):
+//  Measured on DarzasDominionGame.exe (docs/hook/aot/NATIVE-MAP.md, N0.4):
 //      stage 1  pid 41072  -> CreateProcessW(self, same argv) -> exit 0 at 1.1 s
 //      stage 2  pid 45360  -> ppid 41072, same image, same command line, runs on
 //  so a naive "find the process by name, inject" picks stage 1 and injects into a

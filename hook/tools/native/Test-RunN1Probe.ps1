@@ -50,9 +50,15 @@ if (-not (Test-Path -LiteralPath $injector)) {
 Get-Process ProbeHost -ErrorAction SilentlyContinue | Stop-Process -Force
 if (Test-Path -LiteralPath $runDir) { Remove-Item -LiteralPath $runDir -Recurse -Force }
 
+# The operator's shell is pwsh on this machine, and the two shells disagree about
+# how a pre-quoted argument reaches a native command (7.6 keeps the quotes, 5.1
+# strips them).  The first version of this test used Windows PowerShell, so it
+# could not see the quoting bug that made two live attempts on 2026-11-10 fail.
+$shell = if (Get-Command pwsh -ErrorAction SilentlyContinue) { 'pwsh' } else { 'powershell' }
+
 Write-Host ''
-Write-Host "running Run-N1Probe.ps1 against $hostExe ($seconds s)"
-$out = & powershell -NoProfile -ExecutionPolicy Bypass -File $runScript `
+Write-Host "running Run-N1Probe.ps1 under $shell against $hostExe ($seconds s)"
+$out = & $shell -NoProfile -ExecutionPolicy Bypass -File $runScript `
     -Name ProbeHost.exe -Launch $hostExe -LaunchArgs "--inject-me 40" `
     -Seconds $seconds -Settle 300 -WaitForProcess 20 -NoElevateCheck -OutDir $runDir 2>&1
 $code = $LASTEXITCODE
@@ -81,6 +87,7 @@ $report = Get-Content -LiteralPath $reportTxt -Raw
 $trans = Get-Content -LiteralPath $transcript -Raw
 
 Check 'it injected (the injector said PASS)'     ($trans -match 'result: PASS')
+Check 'the injector got an unquoted DLL path'     ($trans -notmatch '"')
 Check 'the probe wrote its own log'             ($logText -match 'drelay native probe')
 Check 'the probe ran in the injected process'   ($logText -match 'pid=\d+')
 Check 'the ini decided when it stopped'         ($logText -match "limit $seconds s")

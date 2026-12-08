@@ -1,66 +1,158 @@
 {
-  "_what_this_is": "The calibration record PLAN-NATIVE-HOOK.md section 3.3 replaces the old IL-hash pin with: the exe's hash, the date it was measured, and the facts a derivation produced against it. It is written by a run that DERIVED its answers, not by a human editing numbers into a file. A build whose hash differs is named as new rather than silently mis-read; `Test-NativeTools.ps1` skips the pinned numbers on a different build instead of failing them.",
-  "_status": "opened by N0 (the static workbench), 2026-10-25. No offset has been derived yet: every entry under `derived` is null, which is the honest state of a plan whose spikes have not run.",
-  "image": {
-    "name": "DarzasDominionGame.exe",
-    "size": 94584320,
-    "sha256": "ddc65ad6779760421f1dddcd814f30876a22ff42139e06058e63464ab4372188",
-    "measured": "2026-10-25",
-    "path_measured_on": "E:\\SteamLibrary\\steamapps\\common\\Darza's Dominion\\DarzasDominionGame.exe"
+ "_what_this_is": "The calibration record PLAN-NATIVE-HOOK.md section 3.3 replaces the old IL-hash pin with: the exe's hash, the date it was measured, and the facts a derivation produced against it. It is written by a run that DERIVED its answers, not by a human editing numbers into a file. A build whose hash differs is named as new rather than silently mis-read; `Test-NativeTools.ps1` skips the pinned numbers on a different build instead of failing them.",
+ "_status": "re-pinned for 5.9.0 (2026-12-08) by the static workbench plus the GC fingerprint match: the frame anchor was measured live (58.9 Hz) and the Gate 1 counter was re-derived after the client turned out to run SERVER GC. `derived` stays null because N2 has not run.",
+ "image": {
+  "name": "DarzasDominionGame.exe",
+  "size": 100311040,
+  "sha256": "e2566c0f1f6b6b4dc795ddcd5eba1abc91b9652e5f7690fe7a53cffc1190fd3f",
+  "measured": "2026-12-08",
+  "path_measured_on": "E:\\SteamLibrary\\steamapps\\common\\Darza's Dominion\\DarzasDominionGame.exe"
+ },
+ "steam": {
+  "appid": "1895130",
+  "game_version": "5.9.0",
+  "last_updated": "2026-12-08"
+ },
+ "facts": {
+  "_source": "`python hook/tools/native/nmap.py info` and `size-hist`; each one is a check in `hook/tools/Test-NativeTools.ps1`",
+  "toolchain": "NativeAOT, net10.0-windows7.0, win-x64 (ReadyToRun header v16.0)",
+  "clr_header": "absent (data directory 14 is 0/0)",
+  "preferred_base": 5368709120,
+  "image_size": 100892672,
+  "entry_rva": 26310944,
+  "sections": {
+   ".text": 26483096,
+   ".rdata": 68441210,
+   ".data": 2493176,
+   ".pdata": 1681104,
+   ".rsrc": 372812,
+   ".reloc": 1402164
   },
-  "steam": {
-    "appid": "1895130",
-    "buildid": "26186040",
-    "last_updated": "2026-10-25",
-    "game_version": "5.8.3"
+  "runtime_functions": 140092,
+  "median_function_bytes": 74,
+  "exports": 39,
+  "imports": {
+   "ADVAPI32.dll": 37,
+   "CRYPT32.dll": 21,
+   "IPHLPAPI.DLL": 10,
+   "KERNEL32.dll": 208,
+   "OLEAUT32.dll": 3,
+   "Secur32.dll": 1,
+   "USER32.dll": 1,
+   "WS2_32.dll": 29,
+   "api-ms-win-crt-convert-l1-1-0.dll": 2,
+   "api-ms-win-crt-heap-l1-1-0.dll": 8,
+   "api-ms-win-crt-locale-l1-1-0.dll": 1,
+   "api-ms-win-crt-math-l1-1-0.dll": 33,
+   "api-ms-win-crt-runtime-l1-1-0.dll": 19,
+   "api-ms-win-crt-stdio-l1-1-0.dll": 7,
+   "api-ms-win-crt-string-l1-1-0.dll": 6,
+   "bcrypt.dll": 19,
+   "ncrypt.dll": 12,
+   "ole32.dll": 9
   },
-  "facts": {
-    "_source": "`python hook/tools/native/nmap.py info` and `size-hist`; each one is a check in `hook/tools/Test-NativeTools.ps1`",
-    "toolchain": "NativeAOT, net10.0-windows7.0, win-x64",
-    "clr_header": "absent (data directory 14 is 0/0)",
-    "preferred_base": 5368709120,
-    "image_size": 95137792,
-    "sections": {
-      ".text": 23986808,
-      ".rdata": 65451196,
-      ".data": 2381800,
-      ".pdata": 1581180,
-      ".rsrc": 372812,
-      ".reloc": 1342464
-    },
-    "runtime_functions": 131765,
-    "median_function_bytes": 73,
-    "exports": 39,
-    "imports": {
-      "ADVAPI32.dll": 37,
-      "KERNEL32.dll": 206,
-      "WS2_32.dll": 29,
-      "USER32.dll": 1
-    },
-    "guard_flags": 256,
-    "guard_cf_function_table": 0,
-    "guard_cf_function_count": 0
-  },
-  "anchors": {
-    "_what_this_is": "Import-table slots of the native APIs the plan proposes to detour, as RVAs. These are static facts of the image and are safe to pin; what they LEAD to is a derivation and is not pinned here.",
-    "KERNEL32!QueryPerformanceCounter": 23995912,
-    "WS2_32!WSASend": 23996848,
-    "WS2_32!WSARecv": 23996840
-  },
-  "derived": {
-    "_what_this_is": "The answers a spike derives, filled in by the spike that derives them. A self-check that has not been written is null, not true.",
-    "frame_tick": null,
-    "derived_update": null,
-    "player_object": null,
-    "player_offsets": null,
-    "world_container": null,
-    "input_struct": null,
-    "collision_grid": null
-  },
-  "self_checks": {
-    "_what_this_is": "The named checks a derivation must pass before anything is written to the game (PLAN-NATIVE-HOOK.md section 3.3, N6). Named here so a spike cannot quietly add an unvalidated fact. None is implemented yet.",
-    "position_agrees_with_gmmove_0.01": "not implemented",
-    "health_agrees_with_gmhealthupdate": "not implemented",
-    "grid_dimensions_match_gmmapinfo": "not implemented"
+  "guard_flags": 256,
+  "guard_cf_function_table": 0,
+  "guard_cf_function_count": 0,
+  "gc_flavor": "server (embedded runtime config: System.GC.Server=true, gcServer=1); the WKS functions are linked but inactive"
+ },
+ "metadata": {
+  "_source": "`python hook/tools/native/metablob.py info` and `rtrsections.py`; this is the AOT type graph the N0 workbench reads",
+  "types": 7656,
+  "scopes": 77,
+  "darzasdominion_types": 1273,
+  "typemap_bytes": 131341,
+  "embedded_metadata_rva": 26492800,
+  "embedded_metadata_bytes": 3902132,
+  "runtimeconfig_gc_server_rva": "0x4ca1848 is the property name; value \"true\" follows"
+ },
+ "anchors": {
+  "_what_this_is": "Import-table slots of the native APIs the plan proposes to detour, as RVAs. These are static facts of the image and are safe to pin; what they LEAD to is a derivation and is not pinned here.",
+  "KERNEL32!QueryPerformanceCounter": 26490392,
+  "WS2_32!WSASend": 26491312,
+  "WS2_32!WSARecv": 26491320
+ },
+ "gate1": {
+  "_what_this_is": "The Gate 1 anchors on this build. The GC addresses are re-derived, not copied: `hook/work/gc-route/reference-build/match.py func` matched each COFF function fingerprint (masked for relocations) uniquely inside this image's .text. The client runs SERVER GC (see docs/hook/aot/GATE1-GC-ROUTE.md F16), so the counter is the server one, reached through a pointer: g_heaps slot -> heap 0 -> +gen*0xA8+0x628. The frame RVA is a LIVE measurement (N1 probe).",
+  "derived_on": "2026-12-08",
+  "reference_image": "hook/work/gc-route/reference-build/out/gcapp/gcapp.exe (net10.0 NativeAOT, ILCompiler 10.0.13)",
+  "rhpcollect_rva": 25396128,
+  "rhp_gc_alloc_rva": 25396304,
+  "gc_heap_garbage_collect_rva": 25505984,
+  "gc_heap_garbage_collect_inner_rva": 25587120,
+  "qpc_wrapper_rva": 25470688,
+  "frame_site_rva": 2908389,
+  "svr_collectioncount_rva": 25684384,
+  "svr_update_collection_counts_rva": 25903568,
+  "svr_garbage_collect_rva": 25686112,
+  "wks_collectioncount_rva": 25503344,
+  "wks_update_collection_counts_rva": 25670672,
+  "g_heaps_slot_rva": 97415296,
+  "server_count_derefs": 1,
+  "server_count_offset": 1576,
+  "frame_rate_hz": 58.9,
+  "frame_site_note": "measured live 2026-12-08 on 5.9.0: 13 once-per-frame QPC sites at 58.9 Hz; 0x2c60e5 chosen (function 0x2c6030, single caller 0xad55f0). Every other FRAME site in that report is an equivalent anchor.",
+  "_superseded": "countrva 0x5ce2fc8 (WKS dynamic_data_table) reads 0 on this build; F16.",
+  "wks_inactive": {
+   "gc_heap_collection_count_rva": 25503344,
+   "gen0_collection_count_rva": 97398728,
+   "dynamic_data_table_rva": 97398640,
+   "_why": "workstation GC is linked but inactive on this build; these cells read 0 in the live process (GATE1 F16)"
   }
+ },
+ "derived": {
+  "_what_this_is": "The answers a spike derives, filled in by the spike that derives them. A self-check that has not been written is null, not true.",
+  "frame_tick": "0x2c60e5, 58.9 Hz, measured live (N1 probe); the state probe counts the same site",
+  "derived_update": null,
+  "player_object": null,
+  "player_offsets": null,
+  "world_container": null,
+  "input_struct": {
+   "_status": "derived live 2026-12-08; addresses are heap addresses and are re-derived every process, so none is pinned",
+   "method": "behavioural differential scan: hold W, A, S in turn and keep the 4-byte floats that change by exactly +/-pi/2 each time (Angle.Normalize wraps to [0,2pi)). No offset is assumed",
+   "candidates": "3-7 copies survive ~1150-1500 first-phase candidates",
+   "write": "every discovered copy is written at the QPC frame anchor 0x2c60e5 every frame; a movement key is held so DesktopInput keeps Moving=1 and MoveSpeed=1.0",
+   "validated": {
+    "commanded_pi_over_2": "moved +Y 10.6 units, actual 1.5708, residual -0.0000 rad",
+    "commanded_3pi_over_2": "moved -Y 13.3 units, actual -1.5608, residual 0.0100 rad",
+    "evidence": "hook/obj/native/state-20261208-040705"
+   },
+   "trap": "the 5.8.2 decomp's relative layout (Moving at MoveAngle-10, MoveSpeed at MoveAngle+4) did NOT verify on 5.9.0: a one-pass layout scan produced hundreds of animation floats and no input object. Derive Moving/MoveSpeed by write-verify beside the behavioural hits instead of assuming them.",
+   "unfocused": "not yet: steering holds a key, and the client gates input on window focus"
+  },
+  "collision_grid": null,
+  "wire_state": {
+   "_status": "frames are captured and decoded in the probe (ids/counts), the world model is the next component",
+   "transport": "plaintext Telepathy: [u32 BE length][u16 LE id][LE fields]; send/recv imported by ordinal 19/16",
+   "local_player": "Move 0x4a [f32 X][f32 Y][varint Time][u8 history]; GmHealthUpdate 0x46 [varint max][varint cur]",
+   "world_packets": "Update 0x01, Projectiles 0x56, AllySweeps 0x117; layouts in docs/hook/aot/WIRE-STATE-SPEC.md",
+   "gap": "projectile trajectories after spawn need the client's ProjDesc/simulation (not on the wire); see HANDOFF section 15.3",
+   "evidence": "hook/obj/native/state-20261208-040901"
+  }
+ },
+ "state_probe": {
+  "_what_this_is": "The live instrument the autododge work resumes on (2026-12-08): wire capture, player state, MoveAngle discovery and validated steering, with a shared-memory control seam for a decision host.",
+  "path": "hook/tools/native/StateProbe/",
+  "dll": "DrelayState.dll",
+  "offline_test": "Test-StateProbe.ps1 (17 checks, 0 failed)",
+  "control_block": "drelayState; host writes cmdAngle/cmdSteer, probe publishes playerX/playerY/health/moveSeq/steerWrites",
+  "runner": "hook/tools/agent/Enter-World.ps1 + Steer-Live.ps1",
+  "wire_census": "hook/tools/native/wire_census.py"
+ },
+ "self_checks": {
+  "_what_this_is": "The named checks a derivation must pass before anything is written to the game (PLAN-NATIVE-HOOK.md section 3.3, N6). Named here so a spike cannot quietly add an unvalidated fact. None is implemented yet.",
+  "position_agrees_with_gmmove_0.01": "not implemented",
+  "health_agrees_with_gmhealthupdate": "not implemented",
+  "grid_dimensions_match_gmmapinfo": "not implemented"
+ },
+ "wire": {
+  "_what_this_is": "The client-side send/receive call sites, measured live on 5.9.0 (hook/obj/native/n1-20261208-030429).  The client imports WS2_32 recv/send BY ORDINAL (16 and 19), so a name-only IAT walk hooks nothing and reports PAYLOADS none; the probe now resolves ordinals.",
+  "send_site_rva": 14912876,
+  "send_function_rva": 14912736,
+  "send_rate_per_s": 10.3,
+  "recv_site_rva": 14912588,
+  "recv_function_rva": 14912448,
+  "recv_rate_per_s": 19.3,
+  "frame": "Telepathy length-prefixed: 00 00 00 0f 4a 00 ... = 15-byte Move (id 0x4a)"
+ }
 }

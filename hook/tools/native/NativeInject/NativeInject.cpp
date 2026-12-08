@@ -2,7 +2,7 @@
 //  NativeInject.exe -- create a remote thread in an existing process that calls
 //  LoadLibraryW on a DLL of our choosing, and report what actually happened.
 //
-//  WHY THIS EXISTS (docs/hook/PLAN-NATIVE-HOOK.md, spike N0.4)
+//  WHY THIS EXISTS (docs/hook/aot/PLAN-NATIVE-HOOK.md, spike N0.4)
 //  -----------------------------------------------------------
 //  The 5.8.3 image is a NativeAOT executable, so the old managed entry point --
 //  DOTNET_STARTUP_HOOKS, i.e. "our code runs before Main" -- is gone with the
@@ -231,7 +231,7 @@ static long long ProcessAgeMs(DWORD pid)
 //
 // settleMs is the whole point of this function's shape.  The 5.8.3 image starts,
 // spawns an identical copy of itself, and the first copy exits in about a second
-// (measured; see docs/hook/NATIVE-MAP.md N0.4).  Two processes therefore share the
+// (measured; see docs/hook/aot/NATIVE-MAP.md N0.4).  Two processes therefore share the
 // image name, and the one that appears *first* is the one that is about to leave.
 // With settleMs > 0 a candidate is only accepted once it has already been alive
 // that long, which selects the surviving stage.

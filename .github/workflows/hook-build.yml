@@ -16,7 +16,7 @@ name: hook build
 # il_index.py --check/--mutation-test, il_index.py --self-test, Test-FingerprintGate.ps1,
 # Test-PeReader.ps1 or Test-Injection.ps1, all of which need the game -- the self-test among them
 # because it checks the reader against *this build's* own PE, which is how the first hook run in CI
-# failed. Those stay a local, documented, pre-install step: docs/hook/HOOK-BUILD-MATRIX.md.
+# failed. Those stay a local, documented, pre-install step: docs/hook/jit/HOOK-BUILD-MATRIX.md.
 #
 # That gap is a property of the component rather than of this pipeline, and Test-HookOffline.ps1
 # prints the list of what it did not run on every invocation, so a green build here is never mistaken

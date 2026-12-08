@@ -54,8 +54,15 @@
 #ifndef DRELAY_PROBE_MAX_ANCHORS
 #define DRELAY_PROBE_MAX_ANCHORS 24
 #endif
-#define MAX_SITES 64
+#define MAX_SITES 512
+#define SITE_BUCKETS 1021
 #define SITE_NAME 48
+
+// How many sites a snapshot prints, and the rate band in which a site is "one
+// call a frame, or two or three" -- 15-300/s at a 60 Hz tick.
+#define SITE_PRINT_MAX 16
+#define FRAME_BAND_MIN 15.0
+#define FRAME_BAND_MAX 300.0
 
 // ---------------------------------------------------------------------------
 //  The watched set.  Order is ABI: `id` is the row in the log and the index into
@@ -88,6 +95,11 @@ typedef struct
     void**      slot;        // the IAT entry we rewrote (null when not found)
     void*       saved;       // the value that was there
     char        name[64];    // "KERNEL32!QueryPerformanceCounter"
+    //  Imported BY ORDINAL, not by name: 5.9.0 imports WS2_32's recv/send/select
+    //  that way, so a name-only walk leaves the client's whole network path
+    //  unhooked (and the report says `PAYLOADS none` while the relay decodes
+    //  traffic).  Zero means "look up by name only".
+    unsigned short ordinal;
 } Anchor;
 
 typedef struct
@@ -107,9 +119,9 @@ static Anchor g_anchors[A_COUNT] =
     { "KERNEL32.dll", "GetSystemTimeAsFileTime",   "ftime",  0, 0, 0, 0, "" },
     { "WS2_32.dll",   "WSASend",                    "wsasend",0, 0, 0, 0, "" },
     { "WS2_32.dll",   "WSARecv",                    "wsarecv",0, 0, 0, 0, "" },
-    { "WS2_32.dll",   "send",                       "send",   0, 0, 0, 0, "" },
-    { "WS2_32.dll",   "recv",                       "recv",   0, 0, 0, 0, "" },
-    { "WS2_32.dll",   "select",                     "select", 0, 0, 0, 0, "" },
+    { "WS2_32.dll",   "send",                       "send",   0, 0, 0, 0, "", 19 },
+    { "WS2_32.dll",   "recv",                       "recv",   0, 0, 0, 0, "", 16 },
+    { "WS2_32.dll",   "select",                     "select", 0, 0, 0, 0, "", 18 },
 };
 
 // ---------------------------------------------------------------------------
@@ -126,7 +138,13 @@ static unsigned long long g_qpc_start = 0;
 static double         g_qpf = 1.0;
 static volatile LONG64 g_hits[A_COUNT];
 static Site           g_sites[A_COUNT][MAX_SITES];
-static LONG           g_nsites[A_COUNT];
+static volatile LONG  g_used[A_COUNT];     // slots claimed (may exceed MAX_SITES under a race)
+// Open-addressed index: bucket holds site index + 1, so 0 means "empty" and the
+// image's zeroed BSS is already a valid table.  A linear scan over 512 sites on a
+// 400 000/s anchor is not affordable, and dropping the hot sites is what the
+// first version of this probe did by capping the table at 64.
+static volatile LONG  g_bucket[A_COUNT][SITE_BUCKETS];
+static volatile LONG64 g_unrecorded[A_COUNT];  // calls whose return address got no slot
 static volatile LONG  g_dumped[A_COUNT];      // how many payload hexdumps written
 static LONG           g_payload_limit = 8;    // per anchor
 
@@ -134,39 +152,66 @@ static LONG           g_payload_limit = 8;    // per anchor
 //  The anchor record: one entry per observed return address per function.
 //  Deliberately lock-free-ish: a racy increment of a 64-bit counter is fine for a
 //  probe whose answer is "about 60 per second", and a lock on the frame path is
-//  not.
+//  not.  A slot's `rva` is written before the slot is published into the bucket
+//  table, so a reader that finds it through the table always sees a whole address.
 // ---------------------------------------------------------------------------
+static unsigned int SiteHash(unsigned long long rva)
+{
+    unsigned int h = (unsigned int)(rva ^ (rva >> 32));
+    h ^= h >> 15;
+    h *= 0x2c1b3c6dU;
+    h ^= h >> 12;
+    h *= 0x297a2d39U;
+    h ^= h >> 15;
+    return h % SITE_BUCKETS;
+}
+
 static void Note(unsigned int id, void* ret)
 {
     unsigned long long rva = 0;
-    LONG n, i;
+    unsigned int b;
+    unsigned int probe;
 
     if (g_base && (unsigned long long)ret > g_base)
         rva = (unsigned long long)ret - g_base;
 
     InterlockedIncrement64(&g_hits[id]);
 
-    n = g_nsites[id];
-    for (i = 0; i < n; i++)
+    b = SiteHash(rva);
+    for (probe = 0; probe < SITE_BUCKETS; probe++)
     {
-        if (g_sites[id][i].rva == rva)
+        unsigned int slotAt = b + probe;
+        LONG         v;
+        LONG         idx;
+
+        if (slotAt >= SITE_BUCKETS) slotAt -= SITE_BUCKETS;   // b + probe < 2*SITE_BUCKETS
+        v = g_bucket[id][slotAt];
+        if (v == 0)
         {
-            InterlockedIncrement64(&g_sites[id][i].hits);
+            // Not present, and this is the bucket the insert path stops at.  Claim
+            // a slot, fill it, then publish it; if the CAS loses, the observation
+            // is counted as unrecorded rather than attributed to the wrong site.
+            LONG slot = InterlockedIncrement(&g_used[id]) - 1;
+            if (slot < 0 || slot >= MAX_SITES)
+            {
+                InterlockedIncrement64(&g_unrecorded[id]);
+                return;
+            }
+            g_sites[id][slot].rva  = rva;
+            g_sites[id][slot].hits = 1;
+            if (InterlockedCompareExchange(&g_bucket[id][slotAt], slot + 1, 0) != 0)
+                InterlockedIncrement64(&g_unrecorded[id]);
+            return;
+        }
+        idx = v - 1;
+        if (idx >= 0 && idx < MAX_SITES && g_sites[id][idx].rva == rva)
+        {
+            InterlockedIncrement64(&g_sites[id][idx].hits);
             return;
         }
     }
-    if (n < MAX_SITES)
-    {
-        // A slot is claimed by the first thread to reach this index; a second
-        // thread racing for the same index overwrites an empty slot, which loses
-        // one observation rather than corrupting anything.
-        LONG claimed = InterlockedCompareExchange(&g_nsites[id], n + 1, n);
-        if (claimed == n)
-        {
-            g_sites[id][n].rva = rva;
-            g_sites[id][n].hits = 1;
-        }
-    }
+    // Every bucket was full: the table has no room for another distinct site.
+    InterlockedIncrement64(&g_unrecorded[id]);
 }
 
 // ---------------------------------------------------------------------------
@@ -335,15 +380,25 @@ static void HookModuleIat(HMODULE module)
 
         for (; thunk->u1.AddressOfData; thunk++, iat++)
         {
-            const char* symbol;
-            if (thunk->u1.Ordinal & IMAGE_ORDINAL_FLAG) continue;
-            symbol = (const char*)(base + thunk->u1.AddressOfData) + 2;  // skip hint
+            const char* symbol = NULL;
+            unsigned    ordinal = 0;
+            if (thunk->u1.Ordinal & IMAGE_ORDINAL_FLAG)
+                ordinal = (unsigned)(thunk->u1.Ordinal & 0xFFFF);
+            else
+                symbol = (const char*)(base + thunk->u1.AddressOfData) + 2;  // skip hint
 
             for (i = 0; i < A_COUNT; i++)
             {
                 if (g_anchors[i].slot) continue;
                 if (_stricmp(dll, g_anchors[i].module) != 0) continue;
-                if (strcmp(symbol, g_anchors[i].symbol) != 0) continue;
+                if (symbol)
+                {
+                    if (strcmp(symbol, g_anchors[i].symbol) != 0) continue;
+                }
+                else
+                {
+                    if (!g_anchors[i].ordinal || g_anchors[i].ordinal != ordinal) continue;
+                }
 
                 g_anchors[i].original = (void*)iat->u1.Function;
                 if (!g_anchors[i].original) continue;
@@ -385,10 +440,104 @@ static void WriteLiteral(const char* s)
     WriteFile(g_log, s, (DWORD)strlen(s), &written, NULL);
 }
 
+static void WriteSite(unsigned int id, LONG slot)
+{
+    char line[256];
+    _snprintf_s(line, sizeof line, _TRUNCATE,
+                "    site 0x%llx  hits=%lld\n",
+                g_sites[id][slot].rva, g_sites[id][slot].hits);
+    WriteLiteral(line);
+}
+
+static int IsFrameBand(double rate)
+{
+    return rate >= FRAME_BAND_MIN && rate <= FRAME_BAND_MAX;
+}
+
+// Two threads can race to claim a slot for the same return address: one of them
+// publishes, the other keeps a slot the table never points at.  Printing both
+// would show the same site twice with different hit counts, so the later one is
+// skipped.  512 squared comparisons, once every five seconds, on the writer thread.
+static int IsDuplicateSite(unsigned int id, LONG j)
+{
+    LONG i;
+    if (g_sites[id][j].rva == 0) return 1;
+    for (i = 0; i < j; i++)
+    {
+        if (g_sites[id][i].rva == g_sites[id][j].rva) return 1;
+    }
+    return 0;
+}
+
+// Print the sites worth reading, in order of *role* rather than of discovery:
+//
+//   1. every site whose rate is in the frame band (15-300/s -- one call a frame,
+//      or two or three), because that is N1's question;
+//   2. then the hottest of the rest, so a spin helper is named rather than
+//      inferred from the absence of a line.
+//
+// The first version printed slots 0..7 in registration order, which is how four
+// live runs reported `FRAME none` while the game was ticking: in a busy process
+// the first eight distinct return addresses are initialisation code, and the
+// frame sites -- registered later, or dropped outright once the 64-slot table
+// filled -- were never printed at all.  Ordering by rate is cheap here because
+// this runs on the writer thread, once every five seconds.
+static void WriteSites(unsigned int id, double interval)
+{
+    LONG  n = g_used[id];
+    LONG  chosen[SITE_PRINT_MAX];
+    LONG  printed = 0;
+    LONG  j, k;
+
+    if (n > MAX_SITES) n = MAX_SITES;
+
+    for (j = 0; j < n && printed < SITE_PRINT_MAX; j++)
+    {
+        double rate;
+        if (IsDuplicateSite(id, j)) continue;
+        rate = interval > 0 ? (double)g_sites[id][j].hits / interval : 0.0;
+        if (!IsFrameBand(rate)) continue;
+        WriteSite(id, j);
+        chosen[printed++] = j;
+    }
+
+    for (k = printed; k < SITE_PRINT_MAX; k++)
+    {
+        LONG      best = -1;
+        LONGLONG  bestHits = -1;
+        LONG      c;
+
+        for (j = 0; j < n; j++)
+        {
+            LONGLONG hits;
+            double   rate;
+            int      taken = 0;
+
+            if (g_sites[id][j].rva == 0) continue;      // reserved but unpublished
+            if (IsDuplicateSite(id, j)) continue;
+            for (c = 0; c < printed; c++)
+                if (chosen[c] == j) { taken = 1; break; }
+            if (taken) continue;
+            rate = interval > 0 ? (double)g_sites[id][j].hits / interval : 0.0;
+            if (IsFrameBand(rate)) continue;          // already printed above
+            hits = g_sites[id][j].hits;
+            if (hits > bestHits || (hits == bestHits && best >= 0 && j < best))
+            {
+                bestHits = hits;
+                best = j;
+            }
+        }
+        if (best < 0) break;
+        WriteSite(id, best);
+        chosen[printed++] = best;
+    }
+}
+
+
 static void Snapshot(double elapsed, double interval)
 {
     char line[512];
-    int  i, j;
+    int  i;
 
     _snprintf_s(line, sizeof line, _TRUNCATE,
                 "== t=%.1fs (interval %.1fs) ==\n", elapsed, interval);
@@ -397,21 +546,17 @@ static void Snapshot(double elapsed, double interval)
     for (i = 0; i < A_COUNT; i++)
     {
         LONGLONG hits = g_hits[i];
-        LONG n = g_nsites[i];
+        LONG n = g_used[i];
+        if (n > MAX_SITES) n = MAX_SITES;
         if (!g_anchors[i].slot && hits == 0) continue;
         _snprintf_s(line, sizeof line, _TRUNCATE,
-                    "%-8s %-34s %s hits=%lld rate=%.1f/s sites=%ld\n",
+                    "%-8s %-34s %s hits=%lld rate=%.1f/s sites=%ld unrecorded=%lld\n",
                     g_anchors[i].label, g_anchors[i].name,
                     g_anchors[i].slot ? "hooked" : "seen  ",
-                    hits, interval > 0 ? (double)hits / interval : 0.0, n);
+                    hits, interval > 0 ? (double)hits / interval : 0.0, n,
+                    g_unrecorded[i]);
         WriteLiteral(line);
-        for (j = 0; j < n && j < 8; j++)
-        {
-            _snprintf_s(line, sizeof line, _TRUNCATE,
-                        "    site 0x%llx  hits=%lld\n",
-                        g_sites[i][j].rva, g_sites[i][j].hits);
-            WriteLiteral(line);
-        }
+        WriteSites((unsigned int)i, interval);
     }
     WriteLiteral("\n");
 }
@@ -482,11 +627,13 @@ static DWORD WINAPI WriterThread(LPVOID param)
         if (!g_running) break;
         // A snapshot's rate is per interval; the counters are cumulative, so the
         // next line's rate is computed over the same interval -- see Snapshot.
+        // The site table itself is never reset: a slot is claimed once, so the
+        // second window still knows about a site that was quiet in the first.
         for (i = 0; i < A_COUNT; i++) g_hits[i] = 0;
         for (i = 0; i < A_COUNT; i++)
         {
-            LONG n = g_nsites[i], j;
-            for (j = 0; j < n; j++) g_sites[i][j].hits = 0;
+            LONG n = g_used[i], j;
+            for (j = 0; j < n && j < MAX_SITES; j++) g_sites[i][j].hits = 0;
         }
     }
 

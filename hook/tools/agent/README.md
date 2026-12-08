@@ -1,0 +1,52 @@
+# agent — the primitives an agent needs to drive the client
+
+Three prototype scripts, promoted from the 2026-12-07/08 session because they were measured
+working against the live 5.8.4 client. They are the seed of the autonomous hook-development
+loop, not a finished harness. Read
+[`docs/hook/aot/HANDOFF-AGENT-HOOK-DEV.md`](../../../docs/hook/aot/HANDOFF-AGENT-HOOK-DEV.md) first:
+it says what is proven, what is missing, and what to build next.
+
+| file | what it does | verified |
+|---|---|---|
+| `Launch-Game.ps1` | starts `DarzasDominionGame.exe` directly with `SteamAppId`, waits for the real window, returns pid/hwnd | yes, 5.9.0, 2026-12-08 |
+| `GamePilot.ps1` | focus, capture the window to PNG, `SendInput` keys and clicks | yes: menu → character → Nexus, WASD |
+| `Enter-World.ps1` | launch → PLAY → character → Play → wait for `[Client] Connected` → click an empty world spot → focus → inject a DLL; window-relative coordinates | yes, 5.9.0, 2026-12-08 |
+| `Steer-Live.ps1` | the decision-host seam: read the probe's `drelayState` block, write `cmdAngle`/`cmdSteer`, report where the character actually went | yes: π/2 → +Y residual −0.0000, 3π/2 → −Y residual 0.01 |
+| `Inject-Dll.ps1` | `LoadLibraryW` injection from **this shell's own token** (a thin wrapper over the module) | yes, N1 and Gate 1 harness loaded |
+| `Drelay.Inject.psm1` | the injection as a function (`Invoke-DllInjection`) so the run scripts can use it as `-Injector ps` without spawning anything | yes, both run scripts' self-tests |
+| `Read-Memory.ps1` | `ReadProcessMemory` primitive: dwords/qwords by RVA or VA, non-zero cells by default, loud on an unreadable address | yes, used to read the GC counters (GATE1 §F16) |
+
+`Read-Memory.ps1` is also the seed of the N2 reader: it is the same `OpenProcess` +
+`ReadProcessMemory` pair the player search needs, and it makes "readable but wrong" visible
+(a zero cell is distinguishable from an unreadable one).
+
+## Why these are PowerShell and not EXEs
+
+DSH refuses `OpenProcess` to a **spawned helper EXE** (`NativeInject.exe` gets
+`error 5 Access denied`) while the same call from the `pwsh` host succeeds. `Inject-Dll.ps1`
+therefore does the whole injection in-process with `Add-Type` P/Invoke. Do not replace it with
+a helper executable and do not call `NativeInject.exe` from this harness — see the handoff §3.
+
+## Usage
+
+```powershell
+# launch, or attach to an already running client
+$game = .\Launch-Game.ps1 -KillExisting
+.\GamePilot.ps1 -Focus -Shot G:\coding\javamapp\drelay\hook\obj\shot.png
+.\GamePilot.ps1 -Key ([char]0x1B)          # Escape -> main menu
+.\GamePilot.ps1 -Click -ClickX 422 -ClickY 654   # screen coords; use -Virtual for absolute
+
+# inject a probe built for this window
+.\Inject-Dll.ps1 -TargetPid $game.Id -DllPath ..\..\obj\native\...\DrelayNativeProbe.dll
+```
+
+## Rules these encode
+
+- Re-read `GetWindowRect` before every action: the window may be on either monitor and may
+  move between launches.
+- Click with `SetCursorPos` then a relative down/up, **not** normalised `MOUSEEVENTF_ABSOLUTE`
+  without `VIRTUALDESK`: this desktop has a monitor at negative X.
+- `AttachThreadInput` + `SetForegroundWindow` is required; plain `SetForegroundWindow` can be
+  refused while the DSH GUI owns the foreground.
+- The client gates input when a visible window takes the foreground (`[Focus] ... input gated`
+  in `darza.log`). Re-focus immediately before sending input.

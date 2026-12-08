@@ -85,7 +85,7 @@ The two document sets are genuinely different in kind, which is why they are sep
 | Directory | What is in it | Start here |
 |---|---|---|
 | [`docs/proxy/`](docs/proxy/) | The wire: framing, the verified packet layouts, injection, the auto-nexus rule and its operator's manual, the interception design and the dead ends. | [`PROTOCOL.md`](docs/proxy/PROTOCOL.md) |
-| [`docs/hook/`](docs/hook/) | The game binary: the pinned build and how to re-verify it after a patch, the client's structure, the hook's architecture and threat model, and the phase-by-phase record of what was built and measured. | [`HOOK-BUILD-MATRIX.md`](docs/hook/HOOK-BUILD-MATRIX.md) |
+| [`docs/hook/`](docs/hook/) | The game binary, split by build: [`jit/`](docs/hook/jit/) is the legacy managed hook (the pinned build, the IL-hash gate, the phase-by-phase record), [`aot/`](docs/hook/aot/) is the NativeAOT build the client ships now, and [`general/`](docs/hook/general/) is the build-independent client research and the dodge/pathing design. | [`docs/hook/README.md`](docs/hook/README.md) then [`HOOK-BUILD-MATRIX.md`](docs/hook/jit/HOOK-BUILD-MATRIX.md) |
 | [`docs/bridge/`](docs/bridge/) | The Java ⇄ hook bridge: transport, binding, the latency argument that decides where the decision has to live, and the options that were rejected. | [`JAVA-BRIDGE.md`](docs/bridge/JAVA-BRIDGE.md) |
 
 ---
@@ -123,7 +123,7 @@ Two details are load-bearing and easy to break:
 The hook's most important checks are **pinned to one installed build of one game** — the fingerprint
 gate, the re-derivation of the target table from the real assembly, and the end-to-end injection
 test — and a CI runner has no copy of that game. They are not silently skipped: they run locally,
-[`docs/hook/HOOK-BUILD-MATRIX.md`](docs/hook/HOOK-BUILD-MATRIX.md) is the procedure and the order, and
+[`docs/hook/jit/HOOK-BUILD-MATRIX.md`](docs/hook/jit/HOOK-BUILD-MATRIX.md) is the procedure and the order, and
 [`hook/tools/Test-HookOffline.ps1`](hook/tools/Test-HookOffline.ps1) names every one it did not run
 on each invocation. A green hook build is never a claim that the hook was verified against the game.
 

@@ -28,7 +28,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 SNAP = re.compile(r'^== t=([0-9.]+)s \(interval ([0-9.]+)s\) ==')
-ANCHOR = re.compile(r'^(\S+)\s+(\S+)\s+(hooked|seen)\s+hits=(-?\d+) rate=([0-9.]+)/s sites=(\d+)')
+ANCHOR = re.compile(r'^(\S+)\s+(\S+)\s+(hooked|seen)\s+hits=(-?\d+) rate=([0-9.]+)/s '
+                    r'sites=(\d+)(?:\s+unrecorded=(-?\d+))?')
 SITE = re.compile(r'^\s+site 0x([0-9a-f]+)\s+hits=(-?\d+)')
 PAYLOAD = re.compile(r'^\s+payload (\w+) len=(\d+) hex=([0-9a-f ]+)')
 
@@ -61,6 +62,7 @@ def parse(path):
                 'hits': int(m.group(4)),
                 'rate': float(m.group(5)),
                 'declared_sites': int(m.group(6)),
+                'unrecorded': int(m.group(7) or 0),
                 'sites': [],
             }
             continue
@@ -107,7 +109,18 @@ def resolve(image, rva):
 
 
 def analyse(snaps, image=None):
-    """Merge every snapshot into one per-site table over the whole log."""
+    """Merge every snapshot into one per-site table over the whole log.
+
+    Two numbers qualify the per-site table, and both matter when reading a FRAME
+    verdict:
+
+      * ``seen_sites`` -- how many distinct return addresses the probe had a slot
+        for.  The log prints only the *selection* described in ProbeSnapshot
+        (frame-band sites, then the hottest), so a site that is absent from the
+        log may still have been seen and simply ranked below the cut;
+      * ``unrecorded`` -- calls whose return address never got a slot because the
+        table was full.  Non-zero means "no site for this caller", not "no caller".
+    """
     totals = {}
     windows = 0
     for s in snaps:
@@ -116,10 +129,14 @@ def analyse(snaps, image=None):
         for name, a in s['anchors'].items():
             t = totals.setdefault(name, {'symbol': a['symbol'], 'hooked': a['hooked'],
                                          'wins': 0, 'rate_sum': 0.0, 'rate_max': 0.0,
-                                         'sites': {}})
+                                         'seen_sites': 0, 'printed_sites': 0,
+                                         'unrecorded': 0, 'sites': {}})
             t['wins'] += 1
             t['rate_sum'] += a['rate']
             t['rate_max'] = max(t['rate_max'], a['rate'])
+            t['seen_sites'] = max(t['seen_sites'], a['declared_sites'])
+            t['unrecorded'] = max(t['unrecorded'], a.get('unrecorded', 0))
+            t['printed_sites'] = max(t['printed_sites'], len(a['sites']))
             for site in a['sites']:
                 # A rate must divide by the window it was measured in: the last
                 # snapshot of a short run covers less than 5 s, and dividing every
@@ -147,7 +164,11 @@ def analyse(snaps, image=None):
         sites.sort(key=lambda e: -e['rate'])
         out['anchors'][name] = {'symbol': t['symbol'], 'hooked': t['hooked'],
                                 'windows': t['wins'], 'rate_mean': round(per_win, 1),
-                                'rate_max': round(t['rate_max'], 1), 'sites': sites}
+                                'rate_max': round(t['rate_max'], 1),
+                                'seen_sites': t['seen_sites'],
+                                'printed_sites': t['printed_sites'],
+                                'unrecorded': t['unrecorded'],
+                                'sites': sites}
     return out
 
 
@@ -167,10 +188,19 @@ def report(path, image=None, quiet=False):
                 print('            %s' % line.strip())
         print('snapshots   %d over %.0f s' % (len(snaps), data['seconds']))
         print('')
-        print('%-10s %-38s %12s %6s' % ('anchor', 'symbol', 'rate/s', 'sites'))
+        print('%-10s %-38s %12s %6s %7s %11s'
+              % ('anchor', 'symbol', 'rate/s', 'seen', 'listed', 'unrecorded'))
         for name, a in sorted(data['anchors'].items()):
-            print('%-10s %-38s %12.1f %6d'
-                  % (name, a['symbol'], a['rate_mean'], len(a['sites'])))
+            print('%-10s %-38s %12.1f %6d %7d %11d'
+                  % (name, a['symbol'], a['rate_mean'], a['seen_sites'],
+                     a['printed_sites'], a['unrecorded']))
+        if any(a['unrecorded'] for a in data['anchors'].values()):
+            print('')
+            print('UNRECORDED  some calls had no slot for their return address: the site '
+                  'table')
+            print('            overflowed, so those callers are missing from the site '
+                  'table,')
+            print('            not absent from the process.')
 
     frames = []
     multiples = []
@@ -205,7 +235,14 @@ def report(path, image=None, quiet=False):
     else:
         data['frame_hz'] = None
         if not quiet:
-            print('FRAME       none -- no site ran at 40-80/s in this log')
+            print('FRAME       none -- no listed site ran at 40-80/s in this log')
+            listed = sum(a['printed_sites'] for a in data['anchors'].values())
+            seen = sum(a['seen_sites'] for a in data['anchors'].values())
+            if seen > listed:
+                print('            (%d distinct sites were seen and %d listed: the probe '
+                      'prints' % (seen, listed))
+                print('            the frame band and the hottest, so a quiet site can be '
+                      'unlisted)')
 
     if multiples:
         multiples.sort(key=lambda x: -x[1]['rate'])

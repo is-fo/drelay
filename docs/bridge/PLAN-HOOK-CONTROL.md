@@ -5,8 +5,8 @@ nothing here is built.
 
 Read with: [`JAVA-BRIDGE.md`](JAVA-BRIDGE.md) (the transport research and the one architectural rule),
 [`BRIDGE-RESEARCH.md`](BRIDGE-RESEARCH.md) (the measured numbers behind it),
-[`HANDOFF-LAUNCH-CONFIG.md`](../hook/HANDOFF-LAUNCH-CONFIG.md) §8, §9.2, §10.2 (what
-was deferred, and the elevation ordering problem), [`PLAN-AUTOFARM.md`](../hook/PLAN-AUTOFARM.md)
+[`HANDOFF-LAUNCH-CONFIG.md`](../hook/jit/HANDOFF-LAUNCH-CONFIG.md) §8, §9.2, §10.2 (what
+was deferred, and the elevation ordering problem), [`PLAN-AUTOFARM.md`](../hook/general/PLAN-AUTOFARM.md)
 (the consumer), and for the proxy's side of the house style,
 [`AUTONEXUS.md`](../proxy/AUTONEXUS.md) §4.2 and [`INJECTION.md`](../proxy/INJECTION.md).
 

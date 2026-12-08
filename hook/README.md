@@ -7,7 +7,7 @@ lands, and falls back to the client's own nexus only when no move can avoid it.
 It is research plus a plan, **and Phases 0, 1 and 2 are built and closed**: the fingerprint gate and
 the target table that pin the hook's four detour points by IL hash; the injection and hook skeleton
 that matches all four against the live game; and the read-only sensor that predicts collisions and
-compares them against the game's own decision ([`PHASE2-SCOPE.md`](../docs/hook/PHASE2-SCOPE.md), closed by
+compares them against the game's own decision ([`PHASE2-SCOPE.md`](../docs/hook/jit/PHASE2-SCOPE.md), closed by
 operator decision on 2026-10-13). No game file has been modified; the hook attaches at runtime.
 
 Branch: `autododge-research`. The proxy stays Java; the hook is C++.
@@ -17,10 +17,19 @@ Branch: `autododge-research`. The proxy stays Java; the hook is C++.
 > control flow obfuscated). There is no assembly, no IL, no `clrjit` and no startup hook to attach
 > to, so Phases 1–3 cannot run — `Drelay.Launcher.exe` stops at `not found: …\DarzasDominion.exe`.
 > The work to recover the hook is
-> [`docs/hook/PLAN-NATIVE-HOOK.md`](../docs/hook/PLAN-NATIVE-HOOK.md); **its N0 is measured** — the
+> [`docs/hook/aot/PLAN-NATIVE-HOOK.md`](../docs/hook/aot/PLAN-NATIVE-HOOK.md); **its N0 is measured** — the
 > workbench is [`tools/native/`](tools/native/README.md) (image map, cross-references, disassembly,
-> basic blocks, the AOT metadata: 7 388 types), the launch question is answered, and the N1 probe is
-> built and self-tested but has not flown yet. Everything below this note describes the 5.8.2 build.
+> basic blocks, the AOT metadata: 7 388 types), the launch question is answered, and the N1 probe has
+> flown — the frame is 58.9 Hz, and `tools/native/StateProbe/` now reads the player from the wire and
+> steers a validated heading. Gate 1's collection-count target is the open decision
+> ([`docs/hook/aot/GATE1-GC-ROUTE.md`](../docs/hook/aot/GATE1-GC-ROUTE.md) §F16). Everything below this
+> note describes the 5.8.2 build.
+
+**The docs are organised by build, not by phase:** [`../docs/hook/jit/`](../docs/hook/jit/) is
+this managed hook, [`../docs/hook/aot/`](../docs/hook/aot/) is the NativeAOT build, and
+[`../docs/hook/general/`](../docs/hook/general/) is the client research and the dodge/pathing
+design that both builds share. [`../docs/hook/README.md`](../docs/hook/README.md) is the map,
+including where the uncommitted 5.8.2 decompile lives and what to do when it is missing.
 
 ---
 
@@ -28,10 +37,10 @@ Branch: `autododge-research`. The proxy stays Java; the hook is C++.
 
 | phase | state |
 |---|---|
-| **0** — ground truth, and a build gate | **built.** The gate passes 15 checks against the installed build and refuses a mutated one at the *method* level; **six** targets are pinned by IL hash, cross-checked against the disassembly, and recorded in [`known-build.json`](known-build.json) (four Phase 0/2 targets, Phase 3's movement integrator, and the auto-aim target `AimbotSystem.FindTarget`, added by the auto-aim module below). The procedure is [`docs/hook/HOOK-BUILD-MATRIX.md`](../docs/hook/HOOK-BUILD-MATRIX.md). One item is open: the controlled `GmHit`-drop trial, which needs a live session and does not gate the hook |
-| **1** — get in, and stay in | **built, confirmed live, and closed on 2026-10-12.** Three artefacts build clean — `Drelay.Hook.dll` (native), `Drelay.Bootstrap.dll` (the startup hook) and `Drelay.Launcher.exe` — and every offline check passes: ABI, the PE/MVID reader (including a deliberately tampered image) and a **127-check end-to-end injection test that passes 127/127** (90 when Phase 1 closed; Phase 2 added the managed replacement under forced full compacting collections, the sensor's read of the live set, the collision comparison and the predicate-semantics checks those last two need). Against the real game the whole chain works: injection before `Main`, the handshake, runtime validation, the JIT/EE GUID, the loaded-vs-file MVID check, the collection delay and its window, and the `compileMethod` detour seeing the compilation stream. **All four targets are matched by IL hash against the live game** — `frameTick` (IL 1286, token `0x06001FC5`, agreeing with Phase 0), `spawn` (2014), `collision` (989) and `escape` (335) — and `frameTick` is patched, with the hook reading live state from the real game: `arm state: ARMED`, the pointer chain and reflection agreeing on `Player.Position`, a plausible coordinate in `frames.csv`, and in the **hour-long acceptance run of 2026-10-12** 198 586 successful reads out of 209 897 frame calls at 53.8 Hz with no fault recorded and the read correctly paused at the window's close. Exit 2a (a denied log target costs evidence, never the game) passed all four of its assertions in the same round. Two verdict lines read FAIL and both are **instrument faults**, not run failures: the two runners read a `$null` exit code under Windows PowerShell 5.1 (fixed in both scripts), and the endurance run's single 323 µs sample sits above the 300 µs ceiling with no way to place it in time — the ring had already overflowed, which is why a cost histogram is Phase 2's first instrumentation change. The full accounting is [`PHASE1-VERIFICATION.md`](../docs/hook/PHASE1-VERIFICATION.md) §11; [`PHASE1-HANDOFF.md`](../docs/hook/PHASE1-HANDOFF.md) is the long record of how it got there — its earlier sections describe fixed faults and are historical, and the long-form record is [`PHASE1-SCOPE.md`](../docs/hook/PHASE1-SCOPE.md) §6 |
-| **2** — observe, and find out whether the model is true | **closed by operator decision on 2026-10-13**, with two recorded waivers rather than every number clean: the sampler's p99 cost is deferred to the solver that has to share the frame (now Phase 3), and the false-negative count is an over-count from asking the collision predicate on every entry instead of every `true` ([`PHASE2-SCOPE.md`](../docs/hook/PHASE2-SCOPE.md) §4.15, §7). Its mechanism question was answered by measurement. Read-only. The goal is one question — does our prediction of a collision agree with the game's? — and four numbers: the warning distribution, the false-negative and false-positive rates, the per-frame cost p50/p99, and the fraction of real bullets that are straight. **How the sensor runs on the game's thread was resolved by measurement, and it cost the first two candidates.** A native detour that calls into managed code is flaky — about one run in four died inside the GC's mark phase even with every method pre-compiled and nothing allocating — because the runtime cannot unwind a managed stack that a native frame interrupts without a transition marker. What works is a **managed replacement**: MinHook's `jmp` lands directly in a managed method with the target's signature, so the game's own `call` is a managed-to-managed call, and it continues into the original through a **managed** function pointer to MinHook's trampoline. Seven runs survived 650 forced full blocking compacting collections, including with allocation, and run 8 of the injection suite re-runs that configuration on every invocation. Scope, the run tables and both verdicts: [`PHASE2-SCOPE.md`](../docs/hook/PHASE2-SCOPE.md) §4.3–§4.4. **And the first session that reached a zone found the sensor reading the wrong container:** fifteen minutes of real play, 54 600 frames with a world on all but one of them, a zone full of bullets in the game's own log — and `live=0` throughout, because the client keeps its projectiles in `World.GameObjectLayer.Children` and not in `World.Objects`, which is what CLIENT-MAP.md §5.2 had claimed and what the hook read. The synthetic host had modelled the same wrong shape, which is why every offline check passed. Both are corrected and §10.6 is closed by the measurement. **The next session read the real client's bullets** — 19 349 frames with a world, 12–28 live projectiles per frame on a layer of 210–265 nodes, a straight fraction of **0.695** over 585 000 sampled trajectories, and a read cost of `p50 <= 50 µs, p99 <= 100 µs` — and it also showed that the collision counter had been counting the game's per-frame *predicate questions* rather than its decisions: 418 328 entries against 48 resolved hits, which inflated the false-negative rate by however long each bullet spent near the player. The counter now gates on the game's own `true`, the fixture models the predicate and would catch a regression, and **one more live session produces the four numbers as the plan defines them**. The operator has waived the cost criteria for this close. [`PHASE2-SCOPE.md`](../docs/hook/PHASE2-SCOPE.md) §4.14–§4.15 |
-| **3** — dodge, with the escape as its floor | **entered 2026-10-14; Spike 3.1 ANSWERED YES on 2026-10-14.** The movement question has a mechanism: a **fifth pinned target**, `World`'s movement integrator, with a **managed replacement** on its entry — the same route Phase 2 proved — so the hook writes `GameScene.GameInput.MoveAngle` / `.Moving` / `.MoveSpeed` and the *client* produces the position, the speed law, the collision and the history the outbound `GmMove` is built from. It is opt-in (`Drelay.Launcher.exe --move-steer sweep` or `hold:90:600`), bounded by frame counts, guarded by the game's own dead/safe/spirit gates, and it releases the input when the plan ends. **The live sweep of `20261014-040859-p22748` moved the player in eight commanded directions: the value read back from `MoveAngle` equalled the value written on every logged frame (worst `0.0000000 rad`), the heading followed the command to within 2°, and the per-frame displacement agrees with the resolved speed law and with the offline budget.** The one witness still outstanding is the wire's — run the sweep with `-RelayLog` to see `GmKicked` absent rather than assume it. The run reports through [`tools/steering_report.py`](tools/steering_report.py), which reads the pilot's own frame log, the install log and the **relay's wire log** — because the client's position cannot witness whether the server accepted the movement. Entry plan and the corrected spike order: [`PHASE3-SCOPE.md`](../docs/hook/PHASE3-SCOPE.md); **the measurement, the defects behind it and the next step — the solver, offline — are in [`PHASE3-HANDOFF.md`](../docs/hook/PHASE3-HANDOFF.md)**. **Spike 3.2 then answered the offline half of the phase on the same day:** the solver is a pure function of a plain-data snapshot (`DodgeSnapshot.cs` + `DodgeSolver.cs`, no game types, no allocation on the decision path), a trace recorder writes one JSON line per frame with the player, the collision grid and every culled threat's sampled path (`DRELAY_TRACE=1`), and an offline harness (`hook\tools\SolverHarness`) **compiles those same two source files** rather than a copy — so what is tuned offline is what will steer. Four invariants (T5, T6, T10, T7) plus a "must move" assertion, over five synthetic scenarios with known correct answers: green, and they found **seven defects on the day the solver was written** — including a `stand` candidate whose lookup field was never written, so the specification's preferred answer ("the best dodge is usually no dodge") was dead code, and a "nothing is safe" fallback that emitted moves admission had already refused. **T7 — predicted versus actual collision, the only test that can tell us whether the trajectory model is right — is wired and has never been run**: it needs a recorded session. What exists, what it cost, and the one command outstanding: [`SPIKE3.2-OFFLINE-SOLVER.md`](../docs/hook/SPIKE3.2-OFFLINE-SOLVER.md). **T7 has since been run against six recorded sessions** -- 0 % false negatives on the first, and a residual of 4-15 misses per session on the rest (that document, sections 4.3-4.7). **And the operator's own reading of the dodge -- *"it considers a projectile's entire path dangerous"* -- produced the plan model on 2026-10-15:** a candidate is no longer a point scored against a bullet's whole polyline, it is a direction the character walks in, tested against where the bullet's body will be at the same instant, plus an imaginary goal point projected along the measured course. `NoAdmissible` on the third recording falls from 1148 frames to 6 and the decision gets *cheaper*, with T5/T6/T10 holding and T7 unchanged to the collision. The trade the change leaves open -- `keeps its course` against `overrides intent` -- is the operator's to settle live: [`SPIKE3.2-OFFLINE-SOLVER.md`](../docs/hook/SPIKE3.2-OFFLINE-SOLVER.md) section 11. **The first live session after it then found something older and larger: 51.8 % of that session's threat records were the player's own projectiles**, because the sensor filtered by type and never asked the client's `HitsPlayer` question -- the same flag `DODGE-ALGORITHM.md` section 3.1 had named as "the threat filter" since the beginning. They were 959 of its 971 "already touching" verdicts and 255 of its 1140 moves, and they made the dodge take the wheel around the operator's own muzzle every time they fired. The sampler now declines them before sampling, and both the trace and the report carry the count: [`SPIKE3.2-OFFLINE-SOLVER.md`](../docs/hook/SPIKE3.2-OFFLINE-SOLVER.md) section 12 |
+| **0** — ground truth, and a build gate | **built.** The gate passes 15 checks against the installed build and refuses a mutated one at the *method* level; **six** targets are pinned by IL hash, cross-checked against the disassembly, and recorded in [`known-build.json`](known-build.json) (four Phase 0/2 targets, Phase 3's movement integrator, and the auto-aim target `AimbotSystem.FindTarget`, added by the auto-aim module below). The procedure is [`docs/hook/jit/HOOK-BUILD-MATRIX.md`](../docs/hook/jit/HOOK-BUILD-MATRIX.md). One item is open: the controlled `GmHit`-drop trial, which needs a live session and does not gate the hook |
+| **1** — get in, and stay in | **built, confirmed live, and closed on 2026-10-12.** Three artefacts build clean — `Drelay.Hook.dll` (native), `Drelay.Bootstrap.dll` (the startup hook) and `Drelay.Launcher.exe` — and every offline check passes: ABI, the PE/MVID reader (including a deliberately tampered image) and a **127-check end-to-end injection test that passes 127/127** (90 when Phase 1 closed; Phase 2 added the managed replacement under forced full compacting collections, the sensor's read of the live set, the collision comparison and the predicate-semantics checks those last two need). Against the real game the whole chain works: injection before `Main`, the handshake, runtime validation, the JIT/EE GUID, the loaded-vs-file MVID check, the collection delay and its window, and the `compileMethod` detour seeing the compilation stream. **All four targets are matched by IL hash against the live game** — `frameTick` (IL 1286, token `0x06001FC5`, agreeing with Phase 0), `spawn` (2014), `collision` (989) and `escape` (335) — and `frameTick` is patched, with the hook reading live state from the real game: `arm state: ARMED`, the pointer chain and reflection agreeing on `Player.Position`, a plausible coordinate in `frames.csv`, and in the **hour-long acceptance run of 2026-10-12** 198 586 successful reads out of 209 897 frame calls at 53.8 Hz with no fault recorded and the read correctly paused at the window's close. Exit 2a (a denied log target costs evidence, never the game) passed all four of its assertions in the same round. Two verdict lines read FAIL and both are **instrument faults**, not run failures: the two runners read a `$null` exit code under Windows PowerShell 5.1 (fixed in both scripts), and the endurance run's single 323 µs sample sits above the 300 µs ceiling with no way to place it in time — the ring had already overflowed, which is why a cost histogram is Phase 2's first instrumentation change. The full accounting is [`PHASE1-VERIFICATION.md`](../docs/hook/jit/PHASE1-VERIFICATION.md) §11; [`PHASE1-HANDOFF.md`](../docs/hook/jit/PHASE1-HANDOFF.md) is the long record of how it got there — its earlier sections describe fixed faults and are historical, and the long-form record is [`PHASE1-SCOPE.md`](../docs/hook/jit/PHASE1-SCOPE.md) §6 |
+| **2** — observe, and find out whether the model is true | **closed by operator decision on 2026-10-13**, with two recorded waivers rather than every number clean: the sampler's p99 cost is deferred to the solver that has to share the frame (now Phase 3), and the false-negative count is an over-count from asking the collision predicate on every entry instead of every `true` ([`PHASE2-SCOPE.md`](../docs/hook/jit/PHASE2-SCOPE.md) §4.15, §7). Its mechanism question was answered by measurement. Read-only. The goal is one question — does our prediction of a collision agree with the game's? — and four numbers: the warning distribution, the false-negative and false-positive rates, the per-frame cost p50/p99, and the fraction of real bullets that are straight. **How the sensor runs on the game's thread was resolved by measurement, and it cost the first two candidates.** A native detour that calls into managed code is flaky — about one run in four died inside the GC's mark phase even with every method pre-compiled and nothing allocating — because the runtime cannot unwind a managed stack that a native frame interrupts without a transition marker. What works is a **managed replacement**: MinHook's `jmp` lands directly in a managed method with the target's signature, so the game's own `call` is a managed-to-managed call, and it continues into the original through a **managed** function pointer to MinHook's trampoline. Seven runs survived 650 forced full blocking compacting collections, including with allocation, and run 8 of the injection suite re-runs that configuration on every invocation. Scope, the run tables and both verdicts: [`PHASE2-SCOPE.md`](../docs/hook/jit/PHASE2-SCOPE.md) §4.3–§4.4. **And the first session that reached a zone found the sensor reading the wrong container:** fifteen minutes of real play, 54 600 frames with a world on all but one of them, a zone full of bullets in the game's own log — and `live=0` throughout, because the client keeps its projectiles in `World.GameObjectLayer.Children` and not in `World.Objects`, which is what CLIENT-MAP.md §5.2 had claimed and what the hook read. The synthetic host had modelled the same wrong shape, which is why every offline check passed. Both are corrected and §10.6 is closed by the measurement. **The next session read the real client's bullets** — 19 349 frames with a world, 12–28 live projectiles per frame on a layer of 210–265 nodes, a straight fraction of **0.695** over 585 000 sampled trajectories, and a read cost of `p50 <= 50 µs, p99 <= 100 µs` — and it also showed that the collision counter had been counting the game's per-frame *predicate questions* rather than its decisions: 418 328 entries against 48 resolved hits, which inflated the false-negative rate by however long each bullet spent near the player. The counter now gates on the game's own `true`, the fixture models the predicate and would catch a regression, and **one more live session produces the four numbers as the plan defines them**. The operator has waived the cost criteria for this close. [`PHASE2-SCOPE.md`](../docs/hook/jit/PHASE2-SCOPE.md) §4.14–§4.15 |
+| **3** — dodge, with the escape as its floor | **entered 2026-10-14; Spike 3.1 ANSWERED YES on 2026-10-14.** The movement question has a mechanism: a **fifth pinned target**, `World`'s movement integrator, with a **managed replacement** on its entry — the same route Phase 2 proved — so the hook writes `GameScene.GameInput.MoveAngle` / `.Moving` / `.MoveSpeed` and the *client* produces the position, the speed law, the collision and the history the outbound `GmMove` is built from. It is opt-in (`Drelay.Launcher.exe --move-steer sweep` or `hold:90:600`), bounded by frame counts, guarded by the game's own dead/safe/spirit gates, and it releases the input when the plan ends. **The live sweep of `20261014-040859-p22748` moved the player in eight commanded directions: the value read back from `MoveAngle` equalled the value written on every logged frame (worst `0.0000000 rad`), the heading followed the command to within 2°, and the per-frame displacement agrees with the resolved speed law and with the offline budget.** The one witness still outstanding is the wire's — run the sweep with `-RelayLog` to see `GmKicked` absent rather than assume it. The run reports through [`tools/steering_report.py`](tools/steering_report.py), which reads the pilot's own frame log, the install log and the **relay's wire log** — because the client's position cannot witness whether the server accepted the movement. Entry plan and the corrected spike order: [`PHASE3-SCOPE.md`](../docs/hook/jit/PHASE3-SCOPE.md); **the measurement, the defects behind it and the next step — the solver, offline — are in [`PHASE3-HANDOFF.md`](../docs/hook/jit/PHASE3-HANDOFF.md)**. **Spike 3.2 then answered the offline half of the phase on the same day:** the solver is a pure function of a plain-data snapshot (`DodgeSnapshot.cs` + `DodgeSolver.cs`, no game types, no allocation on the decision path), a trace recorder writes one JSON line per frame with the player, the collision grid and every culled threat's sampled path (`DRELAY_TRACE=1`), and an offline harness (`hook\tools\SolverHarness`) **compiles those same two source files** rather than a copy — so what is tuned offline is what will steer. Four invariants (T5, T6, T10, T7) plus a "must move" assertion, over five synthetic scenarios with known correct answers: green, and they found **seven defects on the day the solver was written** — including a `stand` candidate whose lookup field was never written, so the specification's preferred answer ("the best dodge is usually no dodge") was dead code, and a "nothing is safe" fallback that emitted moves admission had already refused. **T7 — predicted versus actual collision, the only test that can tell us whether the trajectory model is right — is wired and has never been run**: it needs a recorded session. What exists, what it cost, and the one command outstanding: [`SPIKE3.2-OFFLINE-SOLVER.md`](../docs/hook/general/SPIKE3.2-OFFLINE-SOLVER.md). **T7 has since been run against six recorded sessions** -- 0 % false negatives on the first, and a residual of 4-15 misses per session on the rest (that document, sections 4.3-4.7). **And the operator's own reading of the dodge -- *"it considers a projectile's entire path dangerous"* -- produced the plan model on 2026-10-15:** a candidate is no longer a point scored against a bullet's whole polyline, it is a direction the character walks in, tested against where the bullet's body will be at the same instant, plus an imaginary goal point projected along the measured course. `NoAdmissible` on the third recording falls from 1148 frames to 6 and the decision gets *cheaper*, with T5/T6/T10 holding and T7 unchanged to the collision. The trade the change leaves open -- `keeps its course` against `overrides intent` -- is the operator's to settle live: [`SPIKE3.2-OFFLINE-SOLVER.md`](../docs/hook/general/SPIKE3.2-OFFLINE-SOLVER.md) section 11. **The first live session after it then found something older and larger: 51.8 % of that session's threat records were the player's own projectiles**, because the sensor filtered by type and never asked the client's `HitsPlayer` question -- the same flag `DODGE-ALGORITHM.md` section 3.1 had named as "the threat filter" since the beginning. They were 959 of its 971 "already touching" verdicts and 255 of its 1140 moves, and they made the dodge take the wheel around the operator's own muzzle every time they fired. The sampler now declines them before sampling, and both the trace and the report carry the count: [`SPIKE3.2-OFFLINE-SOLVER.md`](../docs/hook/general/SPIKE3.2-OFFLINE-SOLVER.md) section 12 |
 | **4** — the bridge | not started. Phase 3 does not depend on it |
 
 ### Building and checking Phase 1
@@ -58,7 +67,7 @@ documented retry-once quirk.
 ### Running auto-aim
 
 The hook's target selection: full 360 degrees, two modes, invulnerable enemies never
-chosen. [`AUTOAIM.md`](../docs/hook/AUTOAIM.md) is the manual; the short version is one switch.
+chosen. [`AUTOAIM.md`](../docs/hook/general/AUTOAIM.md) is the manual; the short version is one switch.
 
 ```powershell
 .\\hook\out\Drelay.Launcher.exe --game "E:\SteamLibrary\steamapps\common\Darza's Dominion" --autoaim closest
@@ -74,8 +83,8 @@ choice — the projectile leading, the shot geometry, the highlight on the targe
 client's own code, unchanged.
 
 It sets the game's own aimbot setting on (`Prefs.enable_aimbot`), and the game persists
-it; that is named in the log when it happens and in [`AUTOAIM.md`](../docs/hook/AUTOAIM.md) §4. It also
-implies `--frame-replacement`, for the ordering reason in [`AUTOAIM.md`](../docs/hook/AUTOAIM.md) §1 —
+it; that is named in the log when it happens and in [`AUTOAIM.md`](../docs/hook/general/AUTOAIM.md) §4. It also
+implies `--frame-replacement`, for the ordering reason in [`AUTOAIM.md`](../docs/hook/general/AUTOAIM.md) §1 —
 the flag has to be armed from the game's own thread before the target is ever called.
 The target is compiled only once a world exists, so the run's own log is in
 `<run dir>\bootstrap.log` — look for `auto-aim: the replacement answered its first call`.
@@ -87,7 +96,7 @@ can be combined with it.
 
 ### Recording the world (`--world-log`, the farmer's collection instrument)
 
-This is [`PLAN-AUTOFARM.md`](../docs/hook/PLAN-AUTOFARM.md) §6: the operator walks around and the hook
+This is [`PLAN-AUTOFARM.md`](../docs/hook/general/PLAN-AUTOFARM.md) §6: the operator walks around and the hook
 writes everything the farmer cannot be written without — the map names, the lobby's portals and their
 titles, and which world-change signal actually fires. One switch:
 
@@ -115,7 +124,7 @@ of a few hundred bytes means the header and nothing else. The flag sets the mana
 the frame sensor and `DRELAY_WORLDLOG=1` together for exactly that reason: the writer is called from
 the sensor's frame path, so the variable on its own produces a header and no frames. The switch is
 command-line-only and not a configuration key, because a double-click should not start recording
-evidence. [`PLAN-AUTOFARM.md`](../docs/hook/PLAN-AUTOFARM.md) §6.2 is the checklist of what to walk
+evidence. [`PLAN-AUTOFARM.md`](../docs/hook/general/PLAN-AUTOFARM.md) §6.2 is the checklist of what to walk
 and note while it records.
 
 **The farmer itself is not in this repository.** The auto-farmer's decision code is a private module
@@ -152,7 +161,7 @@ to leave the farmer's quest walking to the other kind of map — for example
 
 Two things the launcher cannot check, and each is a one-line diagnosis when wrong:
 
-- **the build must contain the private farm module** ([`PLAN-AUTOFARM.md`](../docs/hook/PLAN-AUTOFARM.md) §13).
+- **the build must contain the private farm module** ([`PLAN-AUTOFARM.md`](../docs/hook/general/PLAN-AUTOFARM.md) §13).
   A public build accepts the flag, turns the dodge on, and cannot walk: `out\VERSION.txt` says
   `farm module: public stub`, and arm time logs *"public farmer stub: no target will be chosen"*.
 - **the game's own Auto-Fire input option should still be ON for focused play.** `--hold-fire`
@@ -183,14 +192,14 @@ written config template ships `"HoldFire": true`.
 Read `<run dir>\bootstrap.log` for the module's evidence: the arm line, then
 `fire control: the window is unfocused ... held it true on N frame(s) and the client's own
 Player.Attacking was true after the call on M`. The design, the rejected focus-spoof alternative
-and what is not proven are in [`PLAN-AUTOFARM.md`](../docs/hook/PLAN-AUTOFARM.md) §3 and §12.10.
+and what is not proven are in [`PLAN-AUTOFARM.md`](../docs/hook/general/PLAN-AUTOFARM.md) §3 and §12.10.
 
 `--autofarm` cannot be combined with `--move-steer`: both claim the one actuator that moves the
 player, and two typed together is refused by name. The decision window is still the dodge's
 (`--dodge-disc`, `--dodge-window`), and `--autoaim highesthp` overrides the aim score the farmer
 picks for you.
 
-**Where it walks, and what it ignores** ([`PLAN-AUTOFARM.md`](../docs/hook/PLAN-AUTOFARM.md) §14):
+**Where it walks, and what it ignores** ([`PLAN-AUTOFARM.md`](../docs/hook/general/PLAN-AUTOFARM.md) §14):
 
 ```powershell
 # the four knobs, all environment variables (defaults in brackets)
@@ -230,7 +239,7 @@ portal standing on a solid cell is not a path the planner refuses — stands on 
 death does not end the session in the lobby. `travel=` is the roam fallback: frames spent walking a
 waypoint with no enemy in range, and how many waypoints were chosen — that is what gets the character
 out of a realm's spawn haven and keeps it moving between packs. A recorded route replaces it once the
-proxy↔hook bridge exists; see [`HANDOFF-ROUTE-BRIDGE.md`](../docs/hook/HANDOFF-ROUTE-BRIDGE.md).
+proxy↔hook bridge exists; see [`HANDOFF-ROUTE-BRIDGE.md`](../docs/hook/general/HANDOFF-ROUTE-BRIDGE.md).
 
 ### Starting it with no arguments (the configuration file)
 
@@ -306,7 +315,7 @@ If discovery fails, a no-argument run prints the reason, points at the file to f
 a keypress — **only** from a double-click. A run whose standard input is redirected never blocks, and
 a refusal the user cannot fix by editing a file (a missing DLL, an OpenGL install) is printed and
 exits without pausing. The design, the decisions behind it and the ones it rejected are in
-[`HANDOFF-LAUNCH-CONFIG.md`](../docs/hook/HANDOFF-LAUNCH-CONFIG.md).
+[`HANDOFF-LAUNCH-CONFIG.md`](../docs/hook/jit/HANDOFF-LAUNCH-CONFIG.md).
 
 ### Running a Phase 3 session
 
@@ -331,7 +340,7 @@ It writes the checks and the raw report to `hook\obj\cases\phase3-session\verdic
 non-zero if any check failed. **Let the run last as long as the phases need** — `sweep:240` is about
 35 s of gameplay for its eight phases and `hold` 600 frames is about 10 s; a run closed early reports
 "no phase summary" and proves nothing. The protocol, the escape test and what each outcome means are
-in [`PHASE3-SCOPE.md`](../docs/hook/PHASE3-SCOPE.md) §5.
+in [`PHASE3-SCOPE.md`](../docs/hook/jit/PHASE3-SCOPE.md) §5.
 
 ### Recording a trace, and running the offline solver (Spike 3.2)
 
@@ -364,7 +373,7 @@ indistinguishable from "no bullet came near". The harness now fails on an empty 
 
 **The recording is expensive** — about 265 KB per 900 frames with two bullets alive — so it is off by
 default. `-Trace` is the switch.
-[`SPIKE3.2-OFFLINE-SOLVER.md`](../docs/hook/SPIKE3.2-OFFLINE-SOLVER.md) is the handoff: what exists, the eight
+[`SPIKE3.2-OFFLINE-SOLVER.md`](../docs/hook/general/SPIKE3.2-OFFLINE-SOLVER.md) is the handoff: what exists, the eight
 defects it took to make the solver move, and the one run still outstanding.
 
 ### Running the Phase 2 session
@@ -381,7 +390,7 @@ It launches the game with the sensor attached (`--frame-replacement`, `DRELAY_FR
 closes the game, and writes the four decision numbers and the criteria they are checked against into
 `hook\obj\cases\phase2-session\verdict.txt`. `-AnalyseOnly <runDir>` re-reads a session that has
 already been played. What the verdict means, and a menu-state run analysed as a worked example, are in
-[`PHASE2-SCOPE.md`](../docs/hook/PHASE2-SCOPE.md) §4.13.
+[`PHASE2-SCOPE.md`](../docs/hook/jit/PHASE2-SCOPE.md) §4.13.
 
 Running it against the game is one command; the launcher streams the hook's log live and
 prints the evidence when the game exits. From an unpacked release zip in the game's folder, that
@@ -431,7 +440,7 @@ ran that code" from "it ran and its IL differs from `known-build.json`". Those t
 different owners and the middle ground between them cost three rounds.
 
 **Two findings from Phase 1 are worth reading before anything else**, because both correct something
-this research previously asserted, and both are in [`PHASE1-SCOPE.md`](../docs/hook/PHASE1-SCOPE.md) §5:
+this research previously asserted, and both are in [`PHASE1-SCOPE.md`](../docs/hook/jit/PHASE1-SCOPE.md) §5:
 
 - **the shared block's layout is not hand-computable.** The first attempt at `[FieldOffset]` values was
   wrong in three places at once — and the answer is not a better guess. The layout is now *generated*
@@ -447,7 +456,7 @@ this research previously asserted, and both are in [`PHASE1-SCOPE.md`](../docs/h
 
 The gate is the thing that makes the rest safe rather than brave: it is what turns "the hook
 crashed the game after an update" into "the hook printed one line and did nothing"
-([HOOK-ARCHITECTURE.md](../docs/hook/HOOK-ARCHITECTURE.md) §6).
+([HOOK-ARCHITECTURE.md](../docs/hook/jit/HOOK-ARCHITECTURE.md) §6).
 
 ---
 
@@ -468,7 +477,7 @@ taken *before* the damage, which is what makes them proactive; neither makes dam
 And the scope of the improvement is bounded by measurement, not by hope: **74 % of measured HP falls
 have no client-side hit claim at all**, so for most damage there is no earlier decision point to move
 to. The hook is proactive wherever the client is the first to know, and helpless wherever the server
-is. [RISKS.md](../docs/hook/RISKS.md) §2b and §5 list those cases individually.
+is. [RISKS.md](../docs/hook/general/RISKS.md) §2b and §5 list those cases individually.
 
 ---
 
@@ -570,31 +579,32 @@ And the two things that would normally be the hard part are avoidable:
 Read in this order for the argument; the entries whose *what it is* column starts with **plan** are
 the forward-looking ones — two of them (the auto-farmer and the hook control channel) are written but
 not built, and the third (enemy threats) is built and has been corrected once: read
-[`PLAN-ENEMY-THREATS.md`](../docs/hook/PLAN-ENEMY-THREATS.md) §8.8 before §8.1–§8.7, because the
+[`PLAN-ENEMY-THREATS.md`](../docs/hook/general/PLAN-ENEMY-THREATS.md) §8.8 before §8.1–§8.7, because the
 first delivery passed every test it had and changed no decision.
 
 | document | what it is | read it when |
 |---|---|---|
-| **[CLIENT-FINDINGS.md](../docs/hook/CLIENT-FINDINGS.md)** | the verified client, with `file:line` for every claim — the frame loop, the projectile model, the collision predicate, the damage arithmetic, the movement law, and the four best hook points | you want to know what is actually true and how we know |
-| **[TIMING.md](../docs/hook/TIMING.md)** | the measured window: health cadence, RTT, server tick, the largest invisible burst, and a scenario-by-scenario deadline table | you want the numbers that justify the whole approach |
-| **[CLIENT-MAP.md](../docs/hook/CLIENT-MAP.md)** | the exhaustive reverse-engineering map (3,389 lines): every field, every accessor, the candidate hook list, and ten ranked unknowns each paired with the experiment that settles it | you are implementing and need a specific answer |
-| **[HOOK-ARCHITECTURE.md](../docs/hook/HOOK-ARCHITECTURE.md)** | how the hook gets in and stays in: JIT detour vs profiler, injection, identity by IL hash, GC and pooling safety, version tagging, the frame budget, and the startup self-checks | you are building the hook |
-| **[DODGE-ALGORITHM.md](../docs/hook/DODGE-ALGORITHM.md)** | what it computes: the threat set, trajectory sampling, the solver, the temporal test, the intent ladder, damage estimation, and the preventive-escape decision. §12 is the borrow/don't-borrow ledger against the reference engine | you are building the dodge |
+| **[CLIENT-FINDINGS.md](../docs/hook/general/CLIENT-FINDINGS.md)** | the verified client, with `file:line` for every claim — the frame loop, the projectile model, the collision predicate, the damage arithmetic, the movement law, and the four best hook points | you want to know what is actually true and how we know |
+| **[TIMING.md](../docs/hook/general/TIMING.md)** | the measured window: health cadence, RTT, server tick, the largest invisible burst, and a scenario-by-scenario deadline table | you want the numbers that justify the whole approach |
+| **[CLIENT-MAP.md](../docs/hook/general/CLIENT-MAP.md)** | the exhaustive reverse-engineering map (3,389 lines): every field, every accessor, the candidate hook list, and ten ranked unknowns each paired with the experiment that settles it | you are implementing and need a specific answer |
+| **[HOOK-ARCHITECTURE.md](../docs/hook/jit/HOOK-ARCHITECTURE.md)** | how the hook gets in and stays in: JIT detour vs profiler, injection, identity by IL hash, GC and pooling safety, version tagging, the frame budget, and the startup self-checks | you are building the hook |
+| **[DODGE-ALGORITHM.md](../docs/hook/general/DODGE-ALGORITHM.md)** | what it computes: the threat set, trajectory sampling, the solver, the temporal test, the intent ladder, damage estimation, and the preventive-escape decision. §12 is the borrow/don't-borrow ledger against the reference engine | you are building the dodge |
 | **[JAVA-BRIDGE.md](../docs/bridge/JAVA-BRIDGE.md)** | keeping the proxy in Java: why the decision cannot cross the bridge, whether JNA is needed (it is, minimally), sequence-stamped shared memory, and failure detection | you are wiring the hook to the relay |
 | **[BRIDGE-RESEARCH.md](../docs/bridge/BRIDGE-RESEARCH.md)** | the source-cited evidence behind the bridge design: JNA / JNI / FFM benchmarks, Windows named-pipe and shared-memory limitations verified against the OpenJDK and Microsoft sources, and the measured loopback/pipe numbers | you want to check a bridge claim or revisit the transport choice |
-| **[IMPLEMENTATION-PLAN.md](../docs/hook/IMPLEMENTATION-PLAN.md)** | **the deliverable**: five phases with spikes, deliverables, exit criteria, a test list, milestones and the decision point | you want to know what to do on Monday |
-| **[PHASE3-SCOPE.md](../docs/hook/PHASE3-SCOPE.md)** | Phase 3's entry plan: what Phase 2 left, the run that reshaped the spike order (88 client-resolved collisions, 100 % tracked, 74 % with no warning at all), why the relay cannot answer the movement question, what was built for Spike 3.1, the escape floor's own test, the live protocol, and — §5.1 — **how to read a run's `crash.txt`, which is not a crash report about the run** | you are starting Phase 3, running the steering or escape experiments, or looking at a `crash.txt` |
-| **[PHASE3-HANDOFF.md](../docs/hook/PHASE3-HANDOFF.md)** | **The movement question, answered, and the next step.** The live sweep's numbers (write landed on every frame, 1428/1951 frames moved, ≤ 2° heading residual), the four defects between "the actuator is built" and "the actuator works" — three of them misdiagnosed first — what the run does *not* establish (the wire's `GmKicked`, the unmeasured rotation term, terrain wedging, the sensor and actuator never sharing a frame), the pipeline mapped to the code that exists, and **the build order for the solver, offline** | you are about to write the dodge, or you are reading any earlier document's account of why the game would not start |
-| **[AUTOAIM.md](../docs/hook/AUTOAIM.md)** | **the auto-aim module**: the two modes, the target it replaces and why that one, what it borrows from the client instead of reimplementing, the invulnerability and range rules, the one settings side effect it has, how to read its log lines, and what it does *not* prove | you are running, reading or changing the target selection |
-| **[`docs/hook/HOOK-BUILD-MATRIX.md`](../docs/hook/HOOK-BUILD-MATRIX.md)** | the verified build, the exact procedure to re-verify the hook after a game patch, what the gate cannot check, and the build-specific findings a maintainer must not "simplify" away | you are installing, updating or re-verifying the hook |
-| **[HANDOFF-DIRECTED-DODGE.md](../docs/hook/HANDOFF-DIRECTED-DODGE.md)** | **the open task, written for a session with no context**: the dodge takes over movement when it dodges, and the operator wants it to pathfind toward the direction they are walking instead. The defect measured (on 85.5 % of the frames it steered the player was holding a direction, and on 97.8 % of those the goal was the body's own course — mean deflection 47.4°, three-quarters of the moves held at a third of a step), the one field whose meaning has to be verified first, the design in the order to try it, ten traps, the baseline table for all five recordings and the exact commands | you are implementing the next change to the dodge, or you are wondering why the dodge feels like it takes the wheel |
-| **[HANDOFF-TS-HIJACK-CRASH.md](../docs/hook/HANDOFF-TS-HIJACK-CRASH.md)** | **the open task, and the one that blocks the release on the operator's second machine.** On that machine the game is killed 4–15 s after launch on about four launches in ten by a CLR internal assertion — `pThread->HasThreadState(Thread::TS_Hijacked)`, `excep.cpp`, then `0xC0000602` out of `coreclr.dll` — while the game alone is stable 7/7 and `--off` is stable 3/3. The twelve configurations measured and what each rules out, why a single clean launch is not a result at this rate, the one experiment that splits the startup-hook *phase* from the startup hook's *presence*, the harness to repeat it, and the acceptance criteria | you are picking up why the hook will not run, or you are about to trust a `crash.txt` |
-| **[VERIFICATION.md](../docs/hook/VERIFICATION.md)** | the playbook: five layers from the static gate to the on-the-wire checks, what each can and cannot establish, and the falsification test that must pass before the model may be trusted | you are about to run something live |
-| **[RISKS.md](../docs/hook/RISKS.md)** | the risk register, the verified dodge-vs-escape interaction bug, and an explicit list of what this cannot do | you are deciding whether to start |
-| **[PLAN-ENEMY-THREATS.md](../docs/hook/PLAN-ENEMY-THREATS.md)** | **built, then corrected** — read §8.8 before §8.1–§8.7. Enemies enter the dodge's danger field as stationary threats, so the path stops routing across a mob. `EnemyReader` fills `DodgeSnapshot.Bodies` from `World.GetEnemies()` (rule 7 stopped being vacuous), the body radius is the only radius that may refuse a candidate, and the emitter pad is a cost. **The first delivery passed every test it had and decided `NoThreat` on every frame whose only hazard was a body** — the no-threat gate tested the body against admission's reach and not the planner's, the emitter term read a point one frame away instead of a direction, and the intent early-out obeyed a heading that walked into a muzzle. §8.8 has the four defects, the `E10` invariant that now fails when a decision ignores a body on the route, and the re-run numbers | you are doing the smallest useful dodge change, or you are starting the farmer (the enemy-body rule is what gives the farmer its arrival behaviour) |
-| **[PLAN-AUTOFARM.md](../docs/hook/PLAN-AUTOFARM.md)** | **plan, not built**: the auto-farmer — walking to the closest enemy (a point goal for the existing path planner), the lobby state machine and portal entry (`GmActivateObject`, not the dead `EnterPortal`), the recorded route with bounded smooth deviation, and the dungeon whitelist with clear-and-advance. §3 records why firing is **not** hook work at all (auto-fire is a client input option and auto-aim is already built); §6 is the operator's data-collection checklist; §10 is the build order and §10.1 what may run in parallel | you are building the farmer, or you want to know exactly which of it is blocked on live data |
+| **[IMPLEMENTATION-PLAN.md](../docs/hook/jit/IMPLEMENTATION-PLAN.md)** | **the deliverable**: five phases with spikes, deliverables, exit criteria, a test list, milestones and the decision point | you want to know what to do on Monday |
+| **[PHASE3-SCOPE.md](../docs/hook/jit/PHASE3-SCOPE.md)** | Phase 3's entry plan: what Phase 2 left, the run that reshaped the spike order (88 client-resolved collisions, 100 % tracked, 74 % with no warning at all), why the relay cannot answer the movement question, what was built for Spike 3.1, the escape floor's own test, the live protocol, and — §5.1 — **how to read a run's `crash.txt`, which is not a crash report about the run** | you are starting Phase 3, running the steering or escape experiments, or looking at a `crash.txt` |
+| **[PHASE3-HANDOFF.md](../docs/hook/jit/PHASE3-HANDOFF.md)** | **The movement question, answered, and the next step.** The live sweep's numbers (write landed on every frame, 1428/1951 frames moved, ≤ 2° heading residual), the four defects between "the actuator is built" and "the actuator works" — three of them misdiagnosed first — what the run does *not* establish (the wire's `GmKicked`, the unmeasured rotation term, terrain wedging, the sensor and actuator never sharing a frame), the pipeline mapped to the code that exists, and **the build order for the solver, offline** | you are about to write the dodge, or you are reading any earlier document's account of why the game would not start |
+| **[AUTOAIM.md](../docs/hook/general/AUTOAIM.md)** | **the auto-aim module**: the two modes, the target it replaces and why that one, what it borrows from the client instead of reimplementing, the invulnerability and range rules, the one settings side effect it has, how to read its log lines, and what it does *not* prove | you are running, reading or changing the target selection |
+| **[`docs/hook/jit/HOOK-BUILD-MATRIX.md`](../docs/hook/jit/HOOK-BUILD-MATRIX.md)** | the verified build, the exact procedure to re-verify the hook after a game patch, what the gate cannot check, and the build-specific findings a maintainer must not "simplify" away | you are installing, updating or re-verifying the hook |
+| **[HANDOFF-DIRECTED-DODGE.md](../docs/hook/general/HANDOFF-DIRECTED-DODGE.md)** | **the open task, written for a session with no context**: the dodge takes over movement when it dodges, and the operator wants it to pathfind toward the direction they are walking instead. The defect measured (on 85.5 % of the frames it steered the player was holding a direction, and on 97.8 % of those the goal was the body's own course — mean deflection 47.4°, three-quarters of the moves held at a third of a step), the one field whose meaning has to be verified first, the design in the order to try it, ten traps, the baseline table for all five recordings and the exact commands | you are implementing the next change to the dodge, or you are wondering why the dodge feels like it takes the wheel |
+| **[HANDOFF-TS-HIJACK-CRASH.md](../docs/hook/jit/HANDOFF-TS-HIJACK-CRASH.md)** | **the open task, and the one that blocks the release on the operator's second machine.** On that machine the game is killed 4–15 s after launch on about four launches in ten by a CLR internal assertion — `pThread->HasThreadState(Thread::TS_Hijacked)`, `excep.cpp`, then `0xC0000602` out of `coreclr.dll` — while the game alone is stable 7/7 and `--off` is stable 3/3. The twelve configurations measured and what each rules out, why a single clean launch is not a result at this rate, the one experiment that splits the startup-hook *phase* from the startup hook's *presence*, the harness to repeat it, and the acceptance criteria | you are picking up why the hook will not run, or you are about to trust a `crash.txt` |
+| **[VERIFICATION.md](../docs/hook/jit/VERIFICATION.md)** | the playbook: five layers from the static gate to the on-the-wire checks, what each can and cannot establish, and the falsification test that must pass before the model may be trusted | you are about to run something live |
+| **[RISKS.md](../docs/hook/general/RISKS.md)** | the risk register, the verified dodge-vs-escape interaction bug, and an explicit list of what this cannot do | you are deciding whether to start |
+| **[PLAN-ENEMY-THREATS.md](../docs/hook/general/PLAN-ENEMY-THREATS.md)** | **built, then corrected** — read §8.8 before §8.1–§8.7. Enemies enter the dodge's danger field as stationary threats, so the path stops routing across a mob. `EnemyReader` fills `DodgeSnapshot.Bodies` from `World.GetEnemies()` (rule 7 stopped being vacuous), the body radius is the only radius that may refuse a candidate, and the emitter pad is a cost. **The first delivery passed every test it had and decided `NoThreat` on every frame whose only hazard was a body** — the no-threat gate tested the body against admission's reach and not the planner's, the emitter term read a point one frame away instead of a direction, and the intent early-out obeyed a heading that walked into a muzzle. §8.8 has the four defects, the `E10` invariant that now fails when a decision ignores a body on the route, and the re-run numbers | you are doing the smallest useful dodge change, or you are starting the farmer (the enemy-body rule is what gives the farmer its arrival behaviour) |
+| **[PLAN-AUTOFARM.md](../docs/hook/general/PLAN-AUTOFARM.md)** | **plan, not built**: the auto-farmer — walking to the closest enemy (a point goal for the existing path planner), the lobby state machine and portal entry (`GmActivateObject`, not the dead `EnterPortal`), the recorded route with bounded smooth deviation, and the dungeon whitelist with clear-and-advance. §3 records why firing is **not** hook work at all (auto-fire is a client input option and auto-aim is already built); §6 is the operator's data-collection checklist; §10 is the build order and §10.1 what may run in parallel | you are building the farmer, or you want to know exactly which of it is blocked on live data |
 | **[PLAN-HOOK-CONTROL.md](../docs/bridge/PLAN-HOOK-CONTROL.md)** | **plan, not built**: live toggles from the dashboard and starting the hook from the relay. The transport is the **existing `shared.block` file** (already mapped by three processes and already read on the native frame path) with a new control region, not the pagefile section `JAVA-BRIDGE.md` proposed — that one was tried and replaced by a file. Plus `--config <path>`, the launch button, and the elevation ordering problem | you are building items 3a/3b, or you are about to add any new setting and want to know whether it can be live |
-| **[PLAN-NATIVE-HOOK.md](../docs/hook/PLAN-NATIVE-HOOK.md)** | **plan, not started**: what the 5.8.3 NativeAOT build is (measured: 131 765 functions, no symbols, no IL, trimmed metadata, CFG unenforced), what of the old hook survives (the solver, the planner and the relay as ground truth — not the JIT detour, the IL-hash gate or reflection), and an eight-spike feasibility program with three go/no-go gates. **N2 — locating the player from the relay's own `GmMove` — decides whether the program exists at all.** | the hook no longer launches, or you are deciding whether an AOT image can be hooked |
+| **[PLAN-NATIVE-HOOK.md](../docs/hook/aot/PLAN-NATIVE-HOOK.md)** | **plan, not started**: what the 5.8.3 NativeAOT build is (measured: 131 765 functions, no symbols, no IL, trimmed metadata, CFG unenforced), what of the old hook survives (the solver, the planner and the relay as ground truth — not the JIT detour, the IL-hash gate or reflection), and an eight-spike feasibility program with three go/no-go gates. **N2 — locating the player from the relay's own `GmMove` — decides whether the program exists at all.** | the hook no longer launches, or you are deciding whether an AOT image can be hooked |
+| **[HANDOFF-AGENT-HOOK-DEV.md](../docs/hook/aot/HANDOFF-AGENT-HOOK-DEV.md)** | **the operations handoff for an autonomous agent**: what it can already do to the 5.8.4 client (direct launch, capture, `SendInput`, in-process injection, 58.9 Hz frame), the harness's helper-EXE `OpenProcess` denial and the in-process workaround, the client's own log as the state channel, the offline-mode limit, the missing crash tooling, and the build order that turns the loop into one command. Read with the 5.8.2 decomp map in §7 | you are an agent about to develop or debug the AOT hook, or you are wiring the next operator run |
 
 Supporting evidence lives in [`il/`](il) (the IL dump of the exact build), and the tools that produced
 every number are in [`tools/`](tools) — see below.
@@ -621,7 +631,7 @@ the run. The relay bridge, formerly phase 5, is now phase 4 and is additive to b
 hook-steered movement, which is the one question in this design with no precedent in the reference
 engine and no measurement in the captures. That question is answered by a spike that uses **no dodge
 logic at all**, and it can be probed **from the existing proxy, with no hook at all** — see
-[RISKS.md](../docs/hook/RISKS.md) §2a.
+[RISKS.md](../docs/hook/general/RISKS.md) §2a.
 
 **Phase 2 was the decision point, and it has been taken: the project proceeds to Phase 3.** Its four
 numbers — how much warning prediction gives, the false-negative and false-positive rates, and the
@@ -652,7 +662,7 @@ A dodge that steers **cancels an in-progress nexus cast in the same frame**. Pre
 designed before the dodge is enabled live, not patched after. **Scope it correctly, though:** that
 branch is reached only with the `Impermanence` totem — ordinary escape is instant and is never
 cancelled by movement. An earlier draft of this research stated that as a general hazard; it is not,
-and the correction is recorded in [CLIENT-FINDINGS.md](../docs/hook/CLIENT-FINDINGS.md) §5.3. The practical
+and the correction is recorded in [CLIENT-FINDINGS.md](../docs/hook/general/CLIENT-FINDINGS.md) §5.3. The practical
 consequence is that a test suite which never equips the totem will pass while the real bug sits
 untouched.
 
@@ -665,7 +675,7 @@ The AoE decision is the one that costs something, because it makes **intent pres
 requirement rather than a preference**: if the dodge fights the direction the player is steering, it
 has taken away the tool they need for the channel it does not cover. The mechanism that keeps the
 trade safe is a single rule — **an AoE volume may affect a candidate's score, but it must never remove
-a candidate** ([DODGE-ALGORITHM.md](../docs/hook/DODGE-ALGORITHM.md) §5.7, [VERIFICATION.md](../docs/hook/VERIFICATION.md) §3
+a candidate** ([DODGE-ALGORITHM.md](../docs/hook/general/DODGE-ALGORITHM.md) §5.7, [VERIFICATION.md](../docs/hook/jit/VERIFICATION.md) §3
 invariant I11).
 
 **4. The reference repo was worth reading, but almost none of it should be copied.**
@@ -679,7 +689,7 @@ as a score over the safe set, and degrade-the-candidate-set-never-the-tests unde
 What must **not** be copied: its time constants (calibrated to a 5 Hz server), its hit geometry (a
 per-axis square, where our client's test is verified to be `DistanceSquared < r²` on circles), its
 player half-extent (its player is a point; ours has a real radius the game adds for us), and its entire
-IL2CPP offset layer. [DODGE-ALGORITHM.md](../docs/hook/DODGE-ALGORITHM.md) §12 has the full list, both directions.
+IL2CPP offset layer. [DODGE-ALGORITHM.md](../docs/hook/general/DODGE-ALGORITHM.md) §12 has the full list, both directions.
 
 ---
 
@@ -693,7 +703,7 @@ Everything is reproducible. Nothing here is hand-waved from a blog post.
 |---|---|
 | **[`tools/Fingerprint.ps1`](tools/Fingerprint.ps1)** | **the Phase 0 gate, and the first thing to run before any session.** Fifteen static checks — tiered compilation, IL-only status, the assembly's size *and SHA-256*, the `clrjit` vtable's code-slot count, both runtime DLL versions, and **every pinned target's IL hash** — with a non-zero exit on any mismatch. It resolves `getJit` from the export directory itself and re-hashes each target's instruction stream straight out of the assembly, then requires `il_index.py` to regenerate the same table, so it needs no other tooling. Mutation-tested at both levels: a same-size byte flip anywhere in the assembly fails loudly, and a single flipped byte *inside a target's IL* is named as that target. Its expected values live in [`known-build.json`](known-build.json) |
 | **[`tools/il_index.py`](tools/il_index.py)** | **builds the target table, and is the authority on it.** A self-contained PE/CLI metadata reader — no `ilspycmd`, no `dotnet`, no network — that resolves the hook's **six** detour targets to `(declaring type, name, arity, metadata token, RVA, IL size, SHA-256 of the exact IL bytes)` and writes them into `known-build.json`. Cross-checks every target against the IL dump on RVA, code size and parameter count; `--check` also compares the record against the table and exits non-zero on a mismatch (a hardcoded key list used to drop a target silently); `--mutation-test` proves a one-byte IL edit moves exactly that target's hash |
-| **[`tools/check_opcode_table.py`](tools/check_opcode_table.py)** | **the opcode table's own witness.** Walks every method body the IL dump describes with the `OPCODES_1` that `il_index.py` actually ships and compares the visited offsets against the dump's. It exists because the table was one entry short (`br`, `0x38`) for its whole life — which is what refused the auto-aim target as `TARGET TABLE NOT TRUSTWORTHY` — and because the `MoreSects` offset choice inside `method_body()` reads that table, so a wrong width can move which bytes get hashed. Exits non-zero below either threshold; the numbers are in [`docs/hook/HOOK-BUILD-MATRIX.md`](../docs/hook/HOOK-BUILD-MATRIX.md) |
+| **[`tools/check_opcode_table.py`](tools/check_opcode_table.py)** | **the opcode table's own witness.** Walks every method body the IL dump describes with the `OPCODES_1` that `il_index.py` actually ships and compares the visited offsets against the dump's. It exists because the table was one entry short (`br`, `0x38`) for its whole life — which is what refused the auto-aim target as `TARGET TABLE NOT TRUSTWORTHY` — and because the `MoreSects` offset choice inside `method_body()` reads that table, so a wrong width can move which bytes get hashed. Exits non-zero below either threshold; the numbers are in [`docs/hook/jit/HOOK-BUILD-MATRIX.md`](../docs/hook/jit/HOOK-BUILD-MATRIX.md) |
 | **[`tools/il_targets.py`](tools/il_targets.py)** | lists candidate methods on a type so a new target can be pinned **without depending on its name** — declaring type, arity, and the return and parameter types decoded from the signature blob, plus IL size and the IL dump's RVA line. It exists because the client's obfuscator gives the movement integrator a metadata name of private-use code points that **cannot be found by searching for the name the decompiler prints** (zero hits in the 89 MB dump). It never writes the record, so `il_index.py` stays the one authority. `--self-test` checks the reader against the four signatures the documents state independently |
 | **[`tools/steering_report.py`](tools/steering_report.py)** | reads a Spike 3.1 steering run and says whether the hook moved the player: the pilot's read-back (did the write land), the realised displacement (did the integrator act), the per-phase commanded-vs-observed headings (was the direction obeyed), the relay log's `GmKicked` (did the server object) and the `GmMove` cadence. It also reads an `--escape-test` run — whether `World.RequestEscape()` was reached, returned or threw, and whether a `GmEscape`/`EscapeAck` left the machine — and it keeps the two experiments apart, so a run that asked for only one is not failed for the other. It fails loudly on a run whose target was never patched, because that otherwise reads exactly like a pilot that chose to do nothing, and its own fixture (`tools/tests/test_steering_report.py`) asserts the good, unpatched, kicked, escape, escape-too-soon and empty cases |
 | **[`tools/Test-FingerprintGate.ps1`](tools/Test-FingerprintGate.ps1)** | the gate's own falsification test, at the level that matters: it copies the install to a sandbox, flips one byte **inside a target's IL** with the file length unchanged, and asserts the gate exits non-zero naming *that* target while the other three still pass. A gate that cannot be shown to fail is not a gate |
@@ -720,11 +730,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\\tools\Test-FingerprintGat
 ```
 
 The procedure these fit into — what to run after a game patch, what each result licenses, and
-what the gate cannot check — is [`docs/hook/HOOK-BUILD-MATRIX.md`](../docs/hook/HOOK-BUILD-MATRIX.md).
+what the gate cannot check — is [`docs/hook/jit/HOOK-BUILD-MATRIX.md`](../docs/hook/jit/HOOK-BUILD-MATRIX.md).
 
 
-**Produced during this research** (the measurement scripts behind [TIMING.md](../docs/hook/TIMING.md) and
-[CLIENT-MAP.md](../docs/hook/CLIENT-MAP.md)): `health_cadence.py`, `rtt_and_tick.py`, `report_numbers.py`,
+**Produced during this research** (the measurement scripts behind [TIMING.md](../docs/hook/general/TIMING.md) and
+[CLIENT-MAP.md](../docs/hook/general/CLIENT-MAP.md)): `health_cadence.py`, `rtt_and_tick.py`, `report_numbers.py`,
 `projhit_damage_report.py`, `damage_causality.py`, `hitreport_and_deaths.py`,
 `field_order_solver.py`, `validate_varint.py`, `client_tick.py`, `report_numbers.py`, and others,
 plus their raw outputs as `_*_raw.txt` / `_numbers.txt`.
@@ -735,7 +745,7 @@ plus their raw outputs as `_*_raw.txt` / `_numbers.txt`.
 |---|---|
 | [`il/client-5.8.2.il`](il) | the full IL dump of `DarzasDominion.dll` for build 5.8.2 (85 MB, 2,218,925 lines) — the input to `poolresolve.py`, and the independent cross-check `il_index.py` verifies every target against (RVA, code size and parameter count) |
 | [`known-build.json`](known-build.json) | the verified build record: the pinned values `Fingerprint.ps1` compares against, and the `targetMethods` table `il_index.py` generates |
-| `_numbers.txt`, `_cadence_raw.txt`, `_rtt_raw.txt`, `_projhit_raw.txt`, `_deaths_raw.txt` | the raw measurements [TIMING.md](../docs/hook/TIMING.md) is built from |
+| `_numbers.txt`, `_cadence_raw.txt`, `_rtt_raw.txt`, `_projhit_raw.txt`, `_deaths_raw.txt` | the raw measurements [TIMING.md](../docs/hook/general/TIMING.md) is built from |
 
 ---
 
@@ -745,15 +755,15 @@ plus their raw outputs as `_*_raw.txt` / `_numbers.txt`.
   thing to write was the fingerprint gate, not the hook — and that gate is here. Phase 1's
   `Drelay.Hook.dll`, `Drelay.Bootstrap.dll` and `Drelay.Launcher.exe` (in [`out/`](out)) are built,
   have been run against the live game, and are closed; Phase 2 built the sensor on top of them and
-  closed on 2026-10-13 ([`PHASE2-SCOPE.md`](../docs/hook/PHASE2-SCOPE.md)).
+  closed on 2026-10-13 ([`PHASE2-SCOPE.md`](../docs/hook/jit/PHASE2-SCOPE.md)).
 - **No changes to the Java relay.** The bridge design in [JAVA-BRIDGE.md](../docs/bridge/JAVA-BRIDGE.md) is
   additive by construction: the relay runs identically with and without the hook.
 - **No game files were modified**, and none need to be on the recommended injection path. The gate
   and the indexer are read-only; the one test that writes anything writes to a temporary sandbox copy.
 - **No pinned constants file.** The movement law, the damage law and the trajectory model were all
-  recovered, but they are **called** rather than frozen — see [IMPLEMENTATION-PLAN.md](../docs/hook/IMPLEMENTATION-PLAN.md)
+  recovered, but they are **called** rather than frozen — see [IMPLEMENTATION-PLAN.md](../docs/hook/jit/IMPLEMENTATION-PLAN.md)
   Phase 0 item 3 for why a constants file would be a hazard rather than a convenience.
 - **No claims without a `file:line` or a measurement.** Where something is genuinely unknown it is
-  marked as such and paired with the experiment that would settle it — [CLIENT-MAP.md](../docs/hook/CLIENT-MAP.md)
+  marked as such and paired with the experiment that would settle it — [CLIENT-MAP.md](../docs/hook/general/CLIENT-MAP.md)
   §10 lists them all, and two of the three that were "blocking" have since been resolved by the
   constant-pool decode.

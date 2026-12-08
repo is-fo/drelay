@@ -93,6 +93,31 @@ if ($sameBuild) { Write-Host "build   the pinned one" -ForegroundColor Green }
 else { Write-Host "build   NOT the pinned one -- pinned numbers are skipped, not failed" -ForegroundColor DarkYellow }
 Write-Host ""
 
+# The pinned numbers live in the record, not in this script: a re-pin of a new build
+# then updates exactly one file, and a check cannot drift away from what was measured.
+function Pinned-Value {
+    param([string] $Section, [string] $Name)
+    if (-not $pinned) { return $null }
+    $s = $pinned.PSObject.Properties[$Section]
+    if (-not $s -or -not $s.Value) { return $null }
+    $v = $s.Value.PSObject.Properties[$Name]
+    if (-not $v -or $null -eq $v.Value) { return $null }
+    return $v.Value
+}
+$pinFunctions = Pinned-Value 'facts' 'runtime_functions'
+$pinMedian = Pinned-Value 'facts' 'median_function_bytes'
+$pinExports = Pinned-Value 'facts' 'exports'
+$pinTypes = Pinned-Value 'metadata' 'types'
+$pinScopes = Pinned-Value 'metadata' 'scopes'
+$pinTypeMap = Pinned-Value 'metadata' 'typemap_bytes'
+$pinGameTypes = Pinned-Value 'metadata' 'darzasdominion_types'
+
+function Check-Pinned {
+    param([string] $Name, [bool] $Ok, $Pinned, [string] $Detail = '')
+    if (-not $Pinned) { Skip $Name 'the record has no pinned value'; return }
+    Check ("$Name is the pinned $Pinned") $Ok $Detail
+}
+
 # --------------------------------------------------------------- 1. pemap / §1
 $info = Run-Tool 'nmap.py' @('info', '--json', (Join-Path $env:TEMP 'nmap-info.json'))
 if ($info.Code -ne 0) {
@@ -108,9 +133,9 @@ Check 'a .pdata function inventory exists' ($facts.functions -gt 100000) ("$($fa
 
 $functions = [int]$facts.functions
 if ($sameBuild) {
-    Check 'function count is the pinned 131 765' ($functions -eq 131765) ("$functions")
+    Check-Pinned 'function count' ($functions -eq [int]$pinFunctions) $pinFunctions "$functions"
 } else {
-    Skip 'function count is the pinned 131 765' "different build"
+    Skip 'function count' 'different build'
 }
 
 $hist = Run-Tool 'nmap.py' @('size-hist')
@@ -120,9 +145,9 @@ foreach ($l in $hist.Lines) {
 }
 Check 'the size histogram reports a median' ($median -gt 0) ("median $median bytes")
 if ($sameBuild) {
-    Check 'median function size is the pinned 73 bytes' ($median -eq 73) ("$median")
+    Check-Pinned 'median function size' ($median -eq [int]$pinMedian) $pinMedian "$median"
 } else {
-    Skip 'median function size is the pinned 73 bytes' "different build"
+    Skip 'median function size' "different build"
 }
 
 $exports = Run-Tool 'nmap.py' @('exports')
@@ -130,9 +155,9 @@ Check 'the export table has Brotli* and DotNetRuntimeDebugHeader' (
     ($exports.Text -match 'BrotliDecoderDecompress') -and
     ($exports.Text -match 'DotNetRuntimeDebugHeader'))
 if ($sameBuild) {
-    Check 'export count is the pinned 39' (@($exports.Lines).Count -eq 39) ("$(@($exports.Lines).Count)")
+    Check-Pinned 'export count' (@($exports.Lines).Count -eq [int]$pinExports) $pinExports "$(@($exports.Lines).Count)"
 } else {
-    Skip 'export count is the pinned 39' "different build"
+    Skip 'export count' "different build"
 }
 
 $imports = Run-Tool 'nmap.py' @('imports')
@@ -145,13 +170,34 @@ Check 'WS2_32!WSASend and WSARecv are imported' ((& $has 'WS2_32' 'WSASend') -an
 Check 'GetCursorPos is NOT imported by the exe (it is mgruntime''s)' (-not (& $has 'USER32' 'GetCursorPos'))
 
 # ------------------------------------------------------------- 2. the call graph
-$at = Run-Tool 'xscan.py' @('at', '0x16e2608', '--limit', '20')
-Check 'the QPC import slot has at least one RIP-relative reference' ($at.Text -match '\d+ reference')
-Check 'one of them is the P/Invoke wrapper at 0x15eaaa0' ($at.Text -match '0x15eaaa0')
-
-$dis = Run-Tool 'xscan.py' @('disasm', '0x15eaaa0')
-Check 'disassembling that wrapper names the import it calls' ($dis.Text -match 'import KERNEL32!QueryPerformanceCounter')
-Check 'the call is followed by a return-address instruction' ($dis.Text -match '(?m)^0?15eaaaf\s+mov')
+# The QPC import slot and its P/Invoke wrapper MOVE on every game update, so they
+# are DERIVED from the image instead of pinned: `qpc-wrapper` finds the slot in the
+# import table, the functions that reference it, and the call-only short one that
+# loads the returned value.  This is the same derivation Gate 1's `callbackrva` and
+# the N1 probe's `frame` anchor describe, so a broken derivation fails here, offline,
+# instead of inside a live run.
+$qpc = Run-Tool 'nmap.py' @('qpc-wrapper')
+Check 'the QPC import slot is found and referenced' (
+    ($qpc.Text -match 'qpc slot 0x[0-9a-f]+') -and ($qpc.Text -match '[1-9]\d* reference'))
+$wrapper = $null
+if ($qpc.Text -match '(?m)^\s+wrapper\s+0x([0-9a-f]+)') { $wrapper = $Matches[1] }
+Check 'a call-only P/Invoke wrapper for it is found' ($null -ne $wrapper) $(if ($wrapper) { "0x$wrapper" } else { 'none' })
+$retAddr = $null
+if ($qpc.Text -match '(?m)^\s+return\s+0x([0-9a-f]+)') { $retAddr = $Matches[1] }
+Check 'the wrapper names the instruction after its import call' ($null -ne $retAddr) $(if ($retAddr) { "0x$retAddr" } else { 'none' })
+$dis = $null
+if ($wrapper) { $dis = Run-Tool 'xscan.py' @('disasm', "0x$wrapper") }
+if ($dis) {
+    Check 'disassembling that wrapper names the import it calls' ($dis.Text -match 'import KERNEL32!QueryPerformanceCounter')
+    if ($retAddr) {
+        Check 'the return address lands on a mov (the value load)' ($dis.Text -match ('(?m)^0?' + $retAddr + '\s+mov'))
+    } else {
+        Check 'the return address lands on a mov (the value load)' $false 'no return address derived'
+    }
+} else {
+    Check 'disassembling that wrapper names the import it calls' $false 'no wrapper derived'
+    Check 'the return address lands on a mov (the value load)' $false 'no wrapper derived'
+}
 
 $entry = [int]$facts.entry_rva
 $callees = Run-Tool 'xscan.py' @('callees', ('0x{0:x}' -f $entry))
@@ -187,7 +233,9 @@ foreach ($l in $metaScan.Lines) {
     if ($l -match '(\d+) name chain\(s\)') { $chains = [int]$Matches[1] }
 }
 Check 'the metadata name chains are found' ($chains -ge 8) ("$chains chains")
-Check 'the settings heap is one of them' ($metaScan.Text -match '0x188e85e')
+# The settings heap is identified by CONTENT -- setting names, which the obfuscator
+# leaves readable -- not by one build's address, which moves on every update.
+Check 'a chain carries the setting names (the settings heap)' ($metaScan.Text -match 'DrawShadows')
 
 $lookup = Run-Tool 'meta.py' @('lookup', 'Prefs', 'Player')
 Check 'the name-heap walker finds no Prefs/Player chain member' (
@@ -216,16 +264,35 @@ if (Test-Path -LiteralPath $jsonPath) {
 $ntypes = if ($typeRows) { @($typeRows).Count } else { 0 }
 Check 'the type graph parses' ($ntypes -gt 1000) ("$ntypes types")
 if ($sameBuild) {
-    Check 'the type count is the pinned 7 388' ($ntypes -eq 7388) ("$ntypes")
-    Check 'the scope count is the pinned 76' ($nscopes -eq 76) ("$nscopes")
+    Check-Pinned 'type count' ($ntypes -eq [int]$pinTypes) $pinTypes "$ntypes"
+    Check-Pinned 'scope count' ($nscopes -eq [int]$pinScopes) $pinScopes "$nscopes"
 } else {
-    Skip 'the type count is the pinned 7 388' 'different build'
-    Skip 'the scope count is the pinned 76' 'different build'
+    Skip 'type count' 'different build'
+    Skip 'scope count' 'different build'
 }
 
 $world = Run-Tool 'metablob.py' @('find', 'World', 'Prefs')
 Check 'World and Prefs are ABSENT from the metadata (the names were obfuscated)' (
     ($world.Text -match 'World\s+ABSENT') -and ($world.Text -match 'Prefs\s+ABSENT'))
+
+# --------------------------------------------- 4c. the other ReadyToRun sections
+# `metablob.py` reads section 313.  The rest of the header is where a question like
+# "is there a method map in this image?" has to be answered from the artifact: 301
+# is the TypeMap, 309 the FieldAccessMap, 306 the InvokeMap, and 327 the only
+# RVA -> method-token table (never a token -> RVA one).
+$rtr = Run-Tool 'rtrsections.py' @()
+Check 'the ReadyToRun header lists all its sections' ($rtr.Code -eq 0 -and $rtr.Text -match 'entries of \d+ bytes')
+Check 'section 313 EmbeddedMetadata is named and sized' ($rtr.Text -match '(?m)^313\s+13\s+EmbeddedMetadata\s+\d+')
+$typeMapSize = 0
+if ($rtr.Text -match '(?m)^301\s+1\s+TypeMap\s+(\d+)') { $typeMapSize = [int]$Matches[1] }
+Check 'section 301 is the TypeMap, not a method map' ($typeMapSize -gt 0) ("$typeMapSize bytes")
+Check 'the FieldAccessMap is present' ($rtr.Text -match '(?m)^309\s+9\s+FieldAccessMap\s+(\d+)')
+Check 'the RVA->method-token map is present' ($rtr.Text -match '(?m)^327\s+27\s+BlobIdStackTraceMethodRvaToTokenMapping\s+(\d+)')
+if ($sameBuild -and $typeMapSize) {
+    Check-Pinned 'the TypeMap size' ($typeMapSize -eq [int]$pinTypeMap) $pinTypeMap "$typeMapSize"
+} else {
+    Skip 'the TypeMap size' 'different build'
+}
 
 # ------------------------------------------------------- 5b. the game's own types
 $pc = @{}
@@ -235,9 +302,9 @@ foreach ($row in $typeRows) {
 $game = if ($pc.ContainsKey('DarzasDominion')) { $pc['DarzasDominion'] } else { 0 }
 Check 'the game assemblies carry their types, not just the framework' ($game -gt 500) ("DarzasDominion=$game")
 if ($sameBuild) {
-    Check 'DarzasDominion has the pinned 1 173 types' ($game -eq 1173) ("$game")
+    Check-Pinned 'DarzasDominion types' ($game -eq [int]$pinGameTypes) $pinGameTypes "$game"
 } else {
-    Skip 'DarzasDominion has the pinned 1 173 types' 'different build'
+    Skip 'DarzasDominion types' 'different build'
 }
 
 # ------------------------------------------------------------------ 5. refusals

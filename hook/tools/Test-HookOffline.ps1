@@ -327,5 +327,5 @@ Write-Note '  tools\Test-FingerprintGate.ps1 the gate against a mutant copy'
 Write-Note '  tools\Test-PeReader.ps1        compares the native reader against the game assembly'
 Write-Note '  tools\Test-Injection.ps1       stages the game runtime beside the synthetic host'
 Write-Note '  tools\check_opcode_table.py    walks the IL dump, which is not in the repository'
-Write-Note 'Run them there; docs/hook/HOOK-BUILD-MATRIX.md is the procedure and the order.'
+Write-Note 'Run them there; docs/hook/jit/HOOK-BUILD-MATRIX.md is the procedure and the order.'
 exit 0

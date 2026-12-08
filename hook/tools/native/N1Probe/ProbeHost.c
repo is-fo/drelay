@@ -44,6 +44,24 @@ typedef struct
     SOCKET server;
 } Net;
 
+// A second, deliberately hot QueryPerformanceCounter call site.  It exists to
+// reproduce the one thing the live game runs got wrong: a spin helper at ~400 000
+// calls a second must not push the 60 Hz site out of the probe's report.  Without
+// it the self-test cannot tell an ordered site list from a registration-ordered
+// one, because the host's only QPC caller is the frame itself.
+static unsigned long long NoiseCalls;
+
+static void SpinNoise(void)
+{
+    LARGE_INTEGER now;
+    int i;
+    for (i = 0; i < 20000; i++)
+    {
+        QueryPerformanceCounter(&now);       // hot, once per frame -- the trap
+        NoiseCalls += now.QuadPart & 1;
+    }
+}
+
 // The frame loop.  Deliberately the same shape in both modes: a run that is
 // injected must present the same calls as a run that loaded the probe itself, or
 // the two would not be comparable.
@@ -63,13 +81,19 @@ static void RunFrames(int seconds, Net* net, int* framesOut)
 
         QueryPerformanceCounter(&now);       // one per frame: the frame anchor
         (void)GetTickCount64();              // one per frame: the second anchor
+        SpinNoise();                         // ~20 000 per frame: the noise site
         sprintf_s(payload, sizeof payload, "frame %d at %lld", frames, now.QuadPart);
         buf.buf = payload;
         buf.len = (ULONG)strlen(payload);
         if (net->server != INVALID_SOCKET)
             WSASend(net->client, &buf, 1, &sent, 0, NULL, NULL);
         frames++;
-        Sleep(16);                           // ~60 Hz, and the sleep anchor
+        // 8 ms, not 16: the default Windows timer granularity is ~15.6 ms, so
+        // Sleep(16) paces at ~31 ms (32/s) and the host would not sit in the frame
+        // band probe_report.py looks for.  Sleep(8) rounds to the same 15.6 ms tick
+        // and gives ~64/s -- a 60 Hz client's shape, which the self-test can then
+        // classify as FRAME rather than merely print.
+        Sleep(8);                            // ~60 Hz, and the sleep anchor
     }
     *framesOut = frames;
 }

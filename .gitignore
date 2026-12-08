@@ -12,6 +12,8 @@ out/
 !**/src/test/**/out/
 .kotlin
 .idea/
+# A single-module IntelliJ file, written when the project is opened at the repository root.
+*.iml
 
 ### Eclipse ###
 .apt_generated
@@ -52,6 +54,7 @@ vc142.pdb
 *.ilk
 *.exp
 *.lib
+*.obj
 
 ### Python bytecode from the tooling in both components ###
 __pycache__/

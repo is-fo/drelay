@@ -50,13 +50,19 @@ param(
     [switch] $Elevated,
     # For the harness's own test against the synthetic host: the host is already at
     # the same integrity, so the elevation ladder does not apply to it.
-    [switch] $NoElevateCheck
+    [switch] $NoElevateCheck,
+    # ps  = LoadLibraryW from THIS shell (works under DSH; the game is medium integrity
+    #       when launched directly).  exe = NativeInject.exe (the original path; needs a
+    #       shell at or above the target's integrity, and a spawned helper EXE is denied
+    #       OpenProcess under DSH -- see docs/hook/aot/HANDOFF-AGENT-HOOK-DEV.md section 3).
+    [ValidateSet('ps', 'exe')]
+    [string] $Injector = 'ps'
 )
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)))
 $probeSrc = Join-Path $root 'hook\tools\native\N1Probe\bin\DrelayNativeProbe.dll'
-$injector = Join-Path $root 'hook\obj\native\bin\NativeInject.exe'
+$injectorExe = Join-Path $root 'hook\obj\native\bin\NativeInject.exe'
 $reporter = Join-Path $root 'hook\tools\native\probe_report.py'
 $image = Join-Path $GamePath 'DarzasDominionGame.exe'
 
@@ -73,9 +79,12 @@ function Test-Elevated {
 
 # ------------------------------------------------------------------ prerequisites
 if (-not (Test-Path -LiteralPath $probeSrc)) { Fail "the probe DLL is not built: $probeSrc  (run hook\tools\native\N1Probe\build.ps1)" }
-if (-not (Test-Path -LiteralPath $injector)) { Fail "the injector is not built: $injector  (run hook\tools\native\NativeInject\build.ps1)" }
+if ($Injector -eq 'exe' -and -not (Test-Path -LiteralPath $injectorExe)) { Fail "the injector is not built: $injectorExe  (run hook\tools\native\NativeInject\build.ps1, or pass -Injector ps)" }
 
-$isElevated = (Test-Elevated) -or [bool]$NoElevateCheck
+# The elevation ladder is for the EXE injector only.  `-Injector ps` runs in this
+# shell's token, and the direct launch is medium integrity, so there is nothing to
+# elevate and no UAC prompt to answer (which under DSH would be a dead end anyway).
+$isElevated = (Test-Elevated) -or [bool]$NoElevateCheck -or ($Injector -eq 'ps')
 if (-not $isElevated) {
     if ($NoElevate) {
         Fail "this shell is not elevated and -NoElevate was given. The game runs elevated on this machine, so injection needs an elevated shell."
@@ -87,7 +96,8 @@ if (-not $isElevated) {
     $argList = @(
         '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $PSCommandPath + '"'),
         '-Seconds', $Seconds, '-Name', $Name, '-Settle', $Settle,
-        '-WaitForProcess', $WaitForProcess, '-GamePath', ('"' + $GamePath + '"'), '-Elevated'
+        '-WaitForProcess', $WaitForProcess, '-GamePath', ('"' + $GamePath + '"'), '-Elevated',
+        '-Injector', $Injector
     )
     if ($TargetPid) { $argList += @('-Pid', $TargetPid) }
     if ($NoLaunch) { $argList += '-NoLaunch' }
@@ -133,12 +143,19 @@ if ($TargetPid) {
     if (-not $target) { Fail "no process with pid $TargetPid" 1 }
 }
 elseif (-not $NoLaunch) {
+    # -NoNewWindow for an exe: a console app started from a console-less shell (an
+    # agent session, a scheduled task) otherwise blocks Start-Process while the child
+    # tries to own a new console.  A Steam URI goes to the shell instead, where the
+    # parameter does not apply.
+    $isUri = $Launch -match '^[a-z]+://'
     if ($LaunchArgs) {
         Write-Host "launching     : $Launch $LaunchArgs"
-        Start-Process -FilePath $Launch -ArgumentList $LaunchArgs | Out-Null
+        if ($isUri) { Start-Process -FilePath $Launch -ArgumentList $LaunchArgs | Out-Null }
+        else { Start-Process -FilePath $Launch -ArgumentList $LaunchArgs -NoNewWindow | Out-Null }
     } else {
         Write-Host "launching     : $Launch"
-        Start-Process $Launch | Out-Null
+        if ($isUri) { Start-Process $Launch | Out-Null }
+        else { Start-Process -FilePath $Launch -NoNewWindow | Out-Null }
     }
 }
 else {
@@ -180,10 +197,25 @@ $age = [int](((Get-Date) - $target.StartTime).TotalMilliseconds)
 Write-Host ("target        : pid {0}, alive {1} ms" -f $target.Id, $age)
 
 # ---------------------------------------------------------------------- injection
-$injectArgs = @('--pid', $target.Id, '--dll', ('"' + $probeDll + '"'), '--keep')
-$injectOut = & $injector @injectArgs 2>&1
-$injectCode = $LASTEXITCODE
-$injectOut | Tee-Object -FilePath $transcript -Append | ForEach-Object { Write-Host "  $_" }
+# Two injectors, one contract: both must print a `result: PASS` line into the
+# transcript, and a failure must name the Win32 error rather than "injection failed".
+if ($Injector -eq 'ps') {
+    Import-Module (Join-Path $root 'hook\tools\agent\Drelay.Inject.psm1') -Force
+    $injectResult = Invoke-DllInjection -TargetPid $target.Id -DllPath $probeDll
+    $injectOut = @($injectResult.Lines)
+    $injectOut | Tee-Object -FilePath $transcript -Append | ForEach-Object { Write-Host "  $_" }
+    $injectCode = if ($injectResult.Ok) { 0 } else { 1 }
+} else {
+    # Bare path, no embedded quotes: PowerShell 7.3+ passes an argument's quote
+    # characters through to the native command line literally, so a pre-quoted path
+    # reaches NativeInject with the quotes still on it and it reports "DLL not found".
+    # (Windows PowerShell 5.1 strips them, which is why the first self-test missed this;
+    # Test-RunN1Probe now launches the script with pwsh when it is installed.)
+    $injectArgs = @('--pid', $target.Id, '--dll', $probeDll, '--keep')
+    $injectOut = & $injectorExe @injectArgs 2>&1
+    $injectCode = $LASTEXITCODE
+    $injectOut | Tee-Object -FilePath $transcript -Append | ForEach-Object { Write-Host "  $_" }
+}
 if ($injectCode -ne 0 -or ($injectOut -join "`n") -notmatch 'result: PASS') {
     Fail "injection failed (exit $injectCode); transcript: $transcript" 1
 }

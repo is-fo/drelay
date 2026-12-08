@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One-shot consolidated numbers for docs/hook/TIMING.md.
+"""One-shot consolidated numbers for docs/hook/general/TIMING.md.
 
 Prints every figure the report quotes, each labelled with the file it came from,
 so the report's numbers can be re-derived by re-running this file.

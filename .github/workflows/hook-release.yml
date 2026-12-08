@@ -24,7 +24,7 @@ name: hook release
 # checks (see hook-build.yml). The build-stamping in build.ps1 records which pinned game build it was
 # compiled against, read from known-build.json -- but the fingerprint gate and the live injection
 # tests are a local step and are not run here. THE RELEASE NOTES SAY NONE OF THIS, deliberately: they
-# are three lines (see the notes step), and this paragraph and docs/hook/HOOK-BUILD-MATRIX.md are
+# are three lines (see the notes step), and this paragraph and docs/hook/jit/HOOK-BUILD-MATRIX.md are
 # where the gap is recorded instead. A release note is not a place to correct a claim.
 on:
   push:

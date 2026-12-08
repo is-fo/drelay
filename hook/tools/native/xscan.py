@@ -431,6 +431,89 @@ def cmd_disasm(args):
     print("; %d instructions" % n)
 
 
+def cmd_qpc_wrapper(args):
+    """Find the P/Invoke wrapper of an import slot, and its return address.
+
+    This is the derivation the N1 probe and Gate 1's `callbackrva` both describe:
+    a tiny function that loads the import slot, calls it, moves the out-parameter
+    into `rax` and returns.  It is *derived* rather than pinned because it moves on
+    every game update, and a stale copy in a run script is a hook on a wrong address.
+
+    A candidate is a function that references the slot with a RIP-relative `call`,
+    calls nothing inside the image itself, and is short.  The wrapper is the
+    shortest candidate; the *return address* printed beside it is the instruction
+    after the import call -- exactly the value a detour on that slot observes.
+    """
+    from iced_x86 import Decoder, Formatter, FormatterSyntax
+    img = pemap.Image(args.image or default_image())
+    slot_name = args.import_name
+    slot = None
+    for dll, tab in img.imports().items():
+        if slot_name in tab:
+            slot = tab[slot_name]
+            slot_dll = dll
+            break
+    if slot is None:
+        raise SystemExit('%s is not imported by this image' % slot_name)
+    xr = ensure(img, args.rebuild)
+    fn_starts = []
+    for rva, _k in referrers(img, xr, slot, {0}):
+        fn = img.function_at(rva)
+        if fn and fn[0] not in fn_starts:
+            fn_starts.append(fn[0])
+    print('qpc slot 0x%x (%s!%s)' % (slot, slot_dll.split('.')[0], slot_name))
+    print('  %d reference(s) in %d function(s)' % (
+        len(referrers(img, xr, slot, {0})), len(fn_starts)))
+    fmt = Formatter(FormatterSyntax.MASM)
+    fmt.digit_separator = ''
+    src, dst, kind, _ = xr
+    found = []
+    for begin in fn_starts:
+        fn = img.function_at(begin)
+        end = fn[1]
+        raw = img.read(begin, end - begin)
+        dec = Decoder(64, raw, ip=img.base + begin)
+        calls_slot = False
+        calls_other = int(((src >= begin) & (src < end) & (kind == 2)).sum())
+        n = 0
+        return_rva = None
+        while dec.can_decode and dec.ip - img.base < end:
+            insn = dec.decode()
+            rva = insn.ip - img.base
+            n += 1
+            if insn.is_ip_rel_memory_operand:
+                t = img.rva_of_va(insn.ip_rel_memory_address)
+                if t == slot:
+                    calls_slot = True
+                    return_rva = rva + insn.len
+        found.append((n, begin, calls_slot, calls_other, return_rva))
+    wrappers = sorted([f for f in found if f[2] and f[3] == 0])
+    winner = wrappers[0][1] if wrappers else None
+    for n, begin, calls_slot, calls_other, return_rva in sorted(found):
+        if begin == winner:
+            print('  wrapper   0x%-9x %2d instructions' % (begin, n))
+        else:
+            why = ('calls QPC but also %d in-image function(s)' % calls_other
+                   if calls_other else 'does not reach the slot')
+            print('  candidate 0x%-9x %2d instructions  (%s)' % (begin, n, why))
+    if winner is not None:
+        win = [f for f in found if f[1] == winner][0]
+        print('  return    0x%x  (the instruction after the import call)' % win[4])
+        print('')
+        print('  disassembly')
+        fn = img.function_at(winner)
+        stop = min(fn[1], winner + 64)
+        raw2 = img.read(winner, stop - winner)
+        dec2 = Decoder(64, raw2, ip=img.base + winner)
+        while dec2.can_decode and dec2.ip - img.base < stop:
+            i2 = dec2.decode()
+            print('    %08x  %s' % (i2.ip - img.base, fmt.format(i2)))
+    if not wrappers:
+        raise SystemExit('no %s P/Invoke wrapper found (a slot reference exists in '
+                         '%d function(s), none is call-only)' % (slot_name, len(fn_starts)))
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog='xscan', description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -458,6 +541,10 @@ def main(argv=None):
     p.add_argument('addr', nargs='?', default=None)
     p.add_argument('--stop', default=None)
     p.set_defaults(func=cmd_disasm)
+    p = sub.add_parser('qpc-wrapper')
+    p.add_argument('--import-name', default='QueryPerformanceCounter')
+    p.add_argument('--rebuild', action='store_true')
+    p.set_defaults(func=cmd_qpc_wrapper)
 
     args = ap.parse_args(argv)
     if not getattr(args, 'func', None):

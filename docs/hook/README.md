@@ -1,0 +1,145 @@
+# The hook docs — what is here, and which build it describes
+
+This directory is the written half of the hook work: the measurements, the plans, the
+handoffs and the design. It is organised by **which build the document is about**, because
+the client changed toolchain on 2026-10-25 and everything written before that describes a
+program that no longer exists in the same form.
+
+| directory | what it is | when it applies |
+|---|---|---|
+| [`jit/`](jit/) | the **legacy JIT build** — the managed .NET hook: `DOTNET_STARTUP_HOOKS`, the `clrjit` `compileMethod` detour, identity by IL hash | the 5.8.2 client; the client in `hook/` for reference |
+| [`aot/`](aot/) | the **NativeAOT build** — the current hook: a native shim on IAT anchors, discovery instead of pinning | the 5.8.3+ clients (`DarzasDominionGame.exe`) |
+| [`general/`](general/) | everything that is **not about a build**: client research, the dodge and pathfinding design, the feature plans, the solver | both, and neither — these are the claims the hook implements |
+
+**The dating rule.** A document created **before 2026-11-25** is `jit/` unless it is a
+general design document. Everything created after that date is `aot/`. Two documents break
+the rule on purpose: [`aot/PLAN-NATIVE-HOOK.md`](aot/PLAN-NATIVE-HOOK.md) and
+[`aot/NATIVE-MAP.md`](aot/NATIVE-MAP.md) were opened on 2026-10-25, *about* the new image,
+before the cutover — they are the AOT plan, not a JIT record, so they sit with the build
+they describe. The rule is a default, not a taxonomy: **the build a document is about wins
+over the date it was written.**
+
+Outside this directory: [`../bridge/`](../bridge/) is the relay↔hook bridge, and
+[`../proxy/`](../proxy/) is the relay itself. The code index — what builds, what runs, and
+what evidence exists — is [`hook/README.md`](../../hook/README.md), which is also the entry
+point for the operator.
+
+---
+
+## `jit/` — the legacy build (5.8.2)
+
+Read in this order. The build identity comes first, then how bytes get in, then the phases.
+
+| document | what it is |
+|---|---|
+| [HOOK-BUILD-MATRIX.md](jit/HOOK-BUILD-MATRIX.md) | the verified build: `hook/known-build.json`, `hook/tools/Fingerprint.ps1`, six targets pinned by IL hash, the mutation test that proves the gate can still fail, and why a game update produces one line rather than a crash |
+| [HOOK-ARCHITECTURE.md](jit/HOOK-ARCHITECTURE.md) | how the hook gets in and stays in: the JIT detour versus a profiler, injection, identity, GC and pooling safety, the frame budget, the startup self-checks |
+| [IMPLEMENTATION-PLAN.md](jit/IMPLEMENTATION-PLAN.md) | the five-phase plan with spikes, deliverables and exit criteria — the map every phase document hangs from |
+| [PHASE1-SCOPE.md](jit/PHASE1-SCOPE.md), [PHASE1-HANDOFF.md](jit/PHASE1-HANDOFF.md), [PHASE1-VERIFICATION.md](jit/PHASE1-VERIFICATION.md) | get in: injection before `Main`, the JIT/EE GUID, the target match, the frame-tick patch |
+| [PHASE2-SCOPE.md](jit/PHASE2-SCOPE.md), [MANAGED-ENTRY-HANDOFF.md](jit/MANAGED-ENTRY-HANDOFF.md) | observe: the sensor, the managed replacement on the game's thread, the forced-GC torture |
+| [PHASE3-SCOPE.md](jit/PHASE3-SCOPE.md), [PHASE3-HANDOFF.md](jit/PHASE3-HANDOFF.md) | act: the movement integrator as a pinned target, the steering protocol and its witnesses |
+| [VERIFICATION.md](jit/VERIFICATION.md) | the playbook: five layers from the static gate to the on-the-wire check, and what each can and cannot establish |
+| [HANDOFF-LAUNCH-CONFIG.md](jit/HANDOFF-LAUNCH-CONFIG.md) | the launcher: one command, a config file, precedence, game-path discovery |
+| [HANDOFF-TS-HIJACK-CRASH.md](jit/HANDOFF-TS-HIJACK-CRASH.md) | the release-blocking `TS_Hijacked` crash on the operator's second machine — twelve configurations and what each ruled out |
+
+**Read this when:** you are working on the managed hook, or you are reading the AOT docs and
+want to know which mechanism they replaced. The JIT gate vocabulary (`fails closed`, six
+targets, the mutation test) does **not** carry over — see the warning below.
+
+## `aot/` — the NativeAOT build (5.8.3 and later)
+
+The client is one stripped, obfuscated, ~95 MB native image. There is no IL, no `clrjit`,
+no startup hook, and no address that survives a game update.
+
+| document | what it is |
+|---|---|
+| [PLAN-NATIVE-HOOK.md](aot/PLAN-NATIVE-HOOK.md) | **the program**: what the update killed, the one trick (hook a native transition, not an AOT function), the three tiers, and eight spikes with three go/no-go gates. N2 decides whether the programme exists |
+| [NATIVE-MAP.md](aot/NATIVE-MAP.md) | the image **as measured**: `.pdata`, the AOT metadata blob and its type graph, the RTR sections, launch and injection, the frame probe |
+| [NATIVE-OPERATOR-RUNS.md](aot/NATIVE-OPERATOR-RUNS.md) | one section per live run: the command, what to do while it runs, how to read what comes back |
+| [GATE1-GC-ROUTE.md](aot/GATE1-GC-ROUTE.md) | **Gate 1's prerequisite**: how a collection gets forced, why forcing is dead in this image, and how it gets counted instead |
+| [HANDOFF-AGENT-HOOK-DEV.md](aot/HANDOFF-AGENT-HOOK-DEV.md) | the operations handoff for an autonomous agent — the harness permission model, the client's own log as a state channel, the build order. **§15 is the current state and supersedes earlier sections** |
+| [INPUT-ACTUATION-SPEC.md](aot/INPUT-ACTUATION-SPEC.md) | what the client's movement law consumes, where the fields live, and the conditions under which a write survives |
+| [WIRE-STATE-SPEC.md](aot/WIRE-STATE-SPEC.md) | what the wire actually carries, and what the client re-simulates from it — the boundary the dodge has to respect |
+
+**Read this when:** you are picking up the current work. Start with
+[HANDOFF-AGENT-HOOK-DEV.md §15](aot/HANDOFF-AGENT-HOOK-DEV.md), then the plan, then the run
+guide for the spike you are on.
+
+## `general/` — research and design
+
+No build in the title, because these documents outlive one.
+
+| document | what it is |
+|---|---|
+| [CLIENT-FINDINGS.md](general/CLIENT-FINDINGS.md) | the **evidence base**: the frame loop, the projectile model, the collision predicate, the damage arithmetic, the movement law, with `file:line` for every claim |
+| [CLIENT-MAP.md](general/CLIENT-MAP.md) | the exhaustive reverse-engineering map of the 5.8.2 client — every field, every accessor, the candidate hook points, and ten ranked unknowns |
+| [DODGE-ALGORITHM.md](general/DODGE-ALGORITHM.md) | what the dodge computes: the threat set, trajectory sampling, the solver, the temporal test, the intent ladder, the preventive escape |
+| [SPIKE3.2-OFFLINE-SOLVER.md](general/SPIKE3.2-OFFLINE-SOLVER.md) | the offline solver spike: the design, the seven defects it found on the day it was written, the live sessions, and what is still open |
+| [HANDOFF-DIRECTED-DODGE.md](general/HANDOFF-DIRECTED-DODGE.md) | the open dodge task: pathfind toward the direction the operator is walking instead of taking the wheel |
+| [PLAN-AUTOFARM.md](general/PLAN-AUTOFARM.md) | the farmer: walk to the nearest enemy, the lobby state machine, the recorded route, the dungeon whitelist |
+| [DUNGEON-SOLVER.md](general/DUNGEON-SOLVER.md), [PLAN-ENEMY-THREATS.md](general/PLAN-ENEMY-THREATS.md), [RESEARCH-PATHFINDING.md](general/RESEARCH-PATHFINDING.md) | the dungeon solver, enemies as stationary threats, and the path-planning research note |
+| [AUTOAIM.md](general/AUTOAIM.md) | the auto-aim module: two modes, the client's own target selection, and what it does not prove |
+| [TIMING.md](general/TIMING.md) | the measured client→server window: health cadence, RTT, the server tick, the largest invisible burst, the deadline table |
+| [RISKS.md](general/RISKS.md) | the risk register: server validation, the damage the client never claims, GC and pooling hazards, and the non-goals |
+| [HANDOFF-ROUTE-BRIDGE.md](general/HANDOFF-ROUTE-BRIDGE.md) | recording and replaying a farm route over the relay↔hook bridge |
+
+---
+
+## The two offline assets the docs lean on
+
+### The 5.8.2 decompile — `hook/work/decomp`
+
+The managed client decompiled to ~1,900 files (~72 MB): field layouts, the input and
+movement code, the portal activation path, the scene graph and the packet DTOs. It is the
+largest offline asset in the repository, and it is what every `file:line` citation in
+`general/` and `jit/` points into.
+
+> **It may not be on this machine.** `hook/work/` is **not committed** — it is scratch. No
+> document should assume the decompile is present, and no build or test may depend on it.
+> Either copy `hook/work/decomp` in with the session, or regenerate it from the 5.8.2
+> install. When it is missing, the citations still name what to read and why; they just
+> cannot be followed locally.
+
+It is the **5.8.2** client, not the installed one. Treat offsets and RVAs from it as
+hypotheses to be calibrated, and *semantics* — what a method does, which fields it reads,
+the order it declares them — as a strong prior. The AOT metadata blob keeps the type graph,
+so a shape can be checked against it before a single read is made
+([NATIVE-MAP.md §N0.3](aot/NATIVE-MAP.md)).
+
+### The legacy hook source — `hook/managed`
+
+The managed hook and its pure-data decision code. Two of its parts are not historical even
+though the build is: **`Drelay.Bootstrap/DodgeSolver.cs`, `DodgeSnapshot.cs` and
+`TrajectorySampler.cs`** (≈420 KB of tuned, game-type-free decision code) and the
+**`PathPlanner`/dungeon-solver/route-follower** family. They take plain data in and give a
+decision out, so they survive the toolchain change unchanged and are the intended core of
+the AOT build's decision host ([PLAN-NATIVE-HOOK.md §N5](aot/PLAN-NATIVE-HOOK.md)).
+
+Use `hook/managed` as the **reference implementation** when writing the autododge and the
+pathing for the native build — it is where the tuned behaviour lives, including the defects
+that were found by measurement. Reuse the algorithms and the tests; do not reuse the
+game-facing access layer (`FieldAccessor`, the IL-hash target table), which is dead.
+
+---
+
+## Conventions
+
+- **A new document goes where its subject is, not where the last one went.** A claim about
+  the client or a design belongs in `general/` even if it was found while working on a
+  build.
+- **State the build and the date in the header**, and re-date when a section is superseded.
+  These documents are logs as much as specifications: the style is to keep the wrong reading
+  and add the correction, so a reader learns the discriminator rather than the answer.
+- **"Gate" is overloaded, and that caused real confusion.** Three different things wear the
+  word:
+  - **the JIT fingerprint gate** — `known-build.json` + `Fingerprint.ps1`: six methods by IL
+    hash, fail-closed, mutation-tested. **Dead**, not to be revived.
+  - **the AOT gates (Gate 1/2/3)** — go/no-go decisions in `aot/PLAN-NATIVE-HOOK.md` §5:
+    mechanism, program, scope. "Gate 1" never means the fingerprint gate.
+  - **the calibration gate (N6)** — the intended replacement: per-fact self-checks in
+    `known-build-aot.json`, and `Test-NativeCalibration.ps1`. **Specified, not implemented**
+    (the record says so itself, and the test does not exist).
+  A document that says something "fails closed" should say *which* of the three it means.
+- **Links are relative and checked.** If you move a document, fix every inbound link —
+  including the ones in [`hook/README.md`](../../hook/README.md), `docs/bridge/`, and the
+  code comments that cite `docs/hook/`.

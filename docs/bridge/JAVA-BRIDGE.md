@@ -209,7 +209,7 @@ thread's cost bounded; a per-frame per-bullet feed would be the tail wagging the
 
 `collision` is the single most valuable event and should be emitted **always**, not sampled: it is
 what makes the offline test of "did the model predict the hits that happened" possible
-([DODGE-ALGORITHM.md](../hook/DODGE-ALGORITHM.md) §10, invariant 4).
+([DODGE-ALGORITHM.md](../hook/general/DODGE-ALGORITHM.md) §10, invariant 4).
 
 ### 4.2 Java → hook (commands)
 
@@ -230,10 +230,10 @@ is not running leaves it in a defined state.
 the Java side and is probably the cleaner owner of it — the relay is already the only writer of the
 socket — which would leave the hook publishing a request word into the shared block instead of
 running managed code on the game's thread. That removes the dependency on the open yes/no in
-[MANAGED-ENTRY-HANDOFF.md](../hook/MANAGED-ENTRY-HANDOFF.md) and adds one relay poll quantum to the act. It
+[MANAGED-ENTRY-HANDOFF.md](../hook/jit/MANAGED-ENTRY-HANDOFF.md) and adds one relay poll quantum to the act. It
 needs a hook→Java command this table does not yet have, plus an acknowledgement, or "the hook
 decided to escape" and "the game escaped" become indistinguishable in the evidence. See
-[PHASE1-VERIFICATION.md](../hook/PHASE1-VERIFICATION.md) §9. Not decided here.
+[PHASE1-VERIFICATION.md](../hook/jit/PHASE1-VERIFICATION.md) §9. Not decided here.
 
 ---
 

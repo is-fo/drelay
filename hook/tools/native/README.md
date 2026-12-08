@@ -1,7 +1,7 @@
 # `hook/tools/native/` — the workbench for the AOT image
 
 The 5.8.3 client is one 94 MB **NativeAOT** image with no symbols, no IL and no CLR
-header ([PLAN-NATIVE-HOOK.md §1](../../../docs/hook/PLAN-NATIVE-HOOK.md)). This is
+header ([PLAN-NATIVE-HOOK.md §1](../../../docs/hook/aot/PLAN-NATIVE-HOOK.md)). This is
 the tool set that makes it answerable: what function is this address in, who calls it,
 what does it read, which types did the metadata keep — and, in `N1Probe/`, what is
 called per frame.
@@ -11,7 +11,7 @@ never writes to the image. The exceptions are named as such below: `N1Probe/` is
 instrument (a DLL injected into a process) and `NativeInject/` is the injector N0.4
 needs. Nothing here modifies a game file.
 
-## The five instruments
+## The instruments
 
 | file | answers | needs |
 |---|---|---|
@@ -20,6 +20,7 @@ needs. Nothing here modifies a game file.
 | `census.py` | string/identifier census, exact-name search with context, dense-string-cluster detection | nothing |
 | `meta.py` | **name heaps**: which strings form dense length-prefixed tables (the settings list, the obfuscator's pool, Steam's enums) | nothing |
 | `metablob.py` | the AOT **metadata container**: every surviving type with its methods and fields, per assembly | nothing |
+| `rtrsections.py` | every **ReadyToRun section** with its real name, size and RVA — `TypeMap` (301), `InvokeMap` (306), `FieldAccessMap` (309), `EmbeddedMetadata` (313), and the only RVA→method-token map (327). Answers "is there a method map in this image?" from the artifact instead of from memory | nothing |
 
 `nmap.py` is the front door. One command per question, so a run's evidence is
 reproducible:
@@ -42,16 +43,20 @@ python hook\tools\native\nmap.py aot-info                    # the metadata blob
 python hook\tools\native\nmap.py aot-types --all --members    # every type and its members
 python hook\tools\native\nmap.py aot-find World Player Prefs
 python hook\tools\native\nmap.py aot-type DarzaCore.pkhc3s
+python hook\tools\native\rtrsections.py --image <exe>         # all 33 header sections, named
 ```
 
 The sibling directories, which are *not* static and say so in their own READMEs:
 
 | path | what it is |
 |---|---|
-| `Run-N1Probe.ps1` | **the operator run**: launch, wait past the launcher, inject elevated, record 60 s, report, close. One command; the guide is [NATIVE-OPERATOR-RUNS.md](../../../docs/hook/NATIVE-OPERATOR-RUNS.md) |
+| `Run-N1Probe.ps1` | **the operator run**: launch, wait past the launcher, inject elevated, record 60 s, report, close. One command; the guide is [NATIVE-OPERATOR-RUNS.md](../../../docs/hook/aot/NATIVE-OPERATOR-RUNS.md) |
+| `Run-Gate1Probe.ps1` | **the Gate 1 operator run**: writes the harness ini, launches via Steam, injects elevated, records 120 s, parses `summary.txt`, closes; `-Runs 8` for the torture series, `-Variant alloc|callback` for the two plan-mandated variants. Takes `-FrameRva` from a `Run-N1Probe.ps1` report (required: the 5.8.4 update moved it). Same guide, §C |
 | `probe_report.py` | reads a probe log and sorts every site into `FRAME` / `MULTIPLE` / `NOISE` / `PAYLOADS` — the part that is easy to get wrong by eye |
-| `N1Probe/` | the N1 probe DLL and its synthetic host: which native API is called per frame, from where, at what rate (`Test-Probe.ps1`, 11 checks, no game needed) |
-| `Test-RunN1Probe.ps1` | the operator script's own test, against the synthetic host in `--inject-me` mode (19 checks) |
+| `N1Probe/` | the N1 probe DLL and its synthetic host: which native API is called per frame, from where, at what rate (`Test-Probe.ps1`, 12 checks, no game needed) |
+| `Gate1Probe/` | **the Gate 1 torture harness**: a second probe DLL that runs our code once per frame inside the QPC native transition, with `callsWithCollectionInFlight` per window, max-gap reporting, the collector's own gen0 counter read from memory (`collectioncount`, 5.8.4 `countrva 0x5821a58` — no call into the GC), the suspension triple, a `call` predicate kept as history, and opt-in alloc/callback variants (`Test-Gate1.ps1`, 42 checks, no game needed; flown live on 5.8.4 — GATE1 §F12–F14). Design: [GATE1-GC-ROUTE.md](../../../docs/hook/aot/GATE1-GC-ROUTE.md) |
+| `Test-RunN1Probe.ps1` | the N1 operator script's own test, against the synthetic host in `--inject-me` mode (20 checks) |
+| `Test-RunGate1Probe.ps1` | the Gate 1 operator script's own test, end to end against `Gate1Host.exe --inject-me` (43 checks) |
 | `NativeInject/` | `NativeInject.exe --settle 2000 --name DarzasDominionGame.exe --dll <path>`: wait for the process, then `CreateRemoteThread` + `LoadLibraryW` resolved in the target |
 | `Test-DirectLaunch.ps1`, `Watch-GameLaunch.ps1`, `Trace-LaunchModules.ps1`, `Read-ErrorDialog.ps1` | the N0.4 launch instruments — why a direct launch returns 0, and what the surviving instance does |
 
@@ -69,8 +74,8 @@ image is ASLR-relocated, so subtract the process's module base first and pass th
 python -m pip install iced-x86        # only for xscan / nmap disasm / nmap at
 ```
 
-`pemap.py`, `census.py`, `meta.py` and `metablob.py` are standard-library only —
-deliberately, so the fact-checking half of the workbench never depends on a wheel being
+`pemap.py`, `census.py`, `meta.py`, `metablob.py` and `rtrsections.py` are standard-library
+only — deliberately, so the fact-checking half of the workbench never depends on a wheel being
 present. Ghidra is **not** required for anything here (a decompiler is for the handful of
 functions a spike chooses to read; see `N0.1` in the plan).
 
@@ -134,7 +139,7 @@ The names are obfuscated (`DarzaCore.pkhc3s`), so `World`, `Prefs`, `Projectile`
 `Enemy` are **absent** as names — but the *shapes* are all there, and a shape is what a
 memory search needs: a candidate object can be matched to a metadata type by field count
 and order instead of being guessed. N0.3's verdict, with the evidence and the correction
-that produced it: [NATIVE-MAP.md §N0.3](../../../docs/hook/NATIVE-MAP.md).
+that produced it: [NATIVE-MAP.md §N0.3](../../../docs/hook/aot/NATIVE-MAP.md).
 
 The byte format is specified in
 [`NATIVEAOT-METADATA.md`](NATIVEAOT-METADATA.md) and implemented in `metablob.py`; it is
@@ -145,7 +150,7 @@ plausible-looking garbage strings, not an error).
 ## Checking the instrument
 
 ```powershell
-.\hook\tools\Test-NativeTools.ps1        # 34 checks against the installed image
+.\hook\tools\Test-NativeTools.ps1        # 39 checks against the installed image
 ```
 
 It pins the plan's §1 facts and the two worked examples above. On a **different**
