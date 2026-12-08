@@ -142,14 +142,27 @@ Read mask 115 / Write mask 110 agree), fields declared at `GameProjectile.cs:8-7
 | 21 | proc block | `HasProcData` bool; if true: `HasProcAffixData` bool, then `ProcAffixType` i16 **or** `ProcItemType` i16, then `ProcType` u8, `ProcIndex` u8, `ProcProjIndex` u8 |
 | 22-24 | targeting block, in order | `IsRicochet` bool; `HasTargetPosition` bool then `TargetPosition` Point if true; `HasHomingTarget` bool then `HomingTargetId` varint if true |
 
-**Validated walk, 2026-12-08.** `hook/tools/native/wire_projectiles.py` decodes this table
+**Validated walk, 2026-12-08/09.** `hook/tools/native/wire_projectiles.py` decodes this table
 from the relay's own logged hex and accepts a frame only when the walk consumes the payload
 exactly (the same contract `UpdateScan.java` uses). Against
-`proxy/work/logs/relay-20261208-022116-600.log` it decoded **5 379 frames**, rejecting 12 —
-all of them the `AoeProjectile` bomb block below, which is not reversed. The one field the
-prose above got wrong was `AngleGap` (float, not u8); with that fixed the other 23 fields
-land byte-exact on every projectile. That script is the specification the in-process C++
-decoder should be ported from.
+`proxy/work/logs/relay-20261208-022116-600.log` it decoded **6 654 of 6 697 frames**,
+rejecting 43 — all of them the `AoeProjectile` bomb block below, which is not reversed. The
+one field the prose above got wrong was `AngleGap` (float, not u8); with that fixed the other
+23 fields land byte-exact on every projectile.
+
+> **The first count was 5 379/12.** It silently skipped the relay's `Game_Slave#N` sessions:
+> a dungeon instance's traffic is logged under `Game_Slave#`, not `Game#`, and the line
+> pattern only accepted `Game#`. The pattern now takes any `Name#N` prefix, and those frames
+> are where the dungeon's spawns are — the same mistake would have made a live capture look
+> empty to the offline tool.
+
+**`AngleGap` units.** The live volleys carry values like `45`, `72` and `90` next to
+`Amount` 8, 5 and 2 — a fan in **degrees**, not radians (72 rad is not an angle the client
+could use). Treat the wire field as degrees until the client's conversion is read out of the
+decomp; the spread geometry is unusable otherwise.
+
+That script is the specification the in-process C++ decoder was ported from; the DLL keeps
+the same exact-consumption contract (`ParseProjectiles`).
 
 `AoeProjectile` — exact order derived (`report-handlers.md:557-576`), fields at
 `AoeProjectile.cs:9-71`: `Target` Point, `OwnerId` varint, `OwnerType` varint(short), `ProjId`

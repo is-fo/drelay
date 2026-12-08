@@ -13,7 +13,12 @@ Usage:
 
 The relay log line shape it reads:
 
-    [Game#28 S->C] 23:31:15.423 len=57 id=0x56 Projectiles 5600...
+    [Game#28 S->C]       23:31:15.423 len=57 id=0x56 Projectiles 5600...
+    [Game_Slave#37 S->C] 00:05:00.113 len=61 id=0x56 Projectiles 5600...
+
+The session prefix is `Game#N` for the Nexus and `Game_Slave#N` for an instance
+(dungeon).  The first version only accepted `Game#`, so every dungeon frame was
+silently skipped and the corpus looked 1 275 frames smaller.
 """
 
 from __future__ import annotations
@@ -27,7 +32,7 @@ from pathlib import Path
 from typing import Any
 
 LINE_RE = re.compile(
-    r"\[(?P<sess>Game#\d+) (?P<dir>[SC]->[SC])\] (?P<time>[\d:.]+) "
+    r"\[(?P<sess>[\w-]+#\d+) (?P<dir>[SC]->[SC])\] (?P<time>[\d:.]+) "
     r"len=(?P<len>\d+) id=0x(?P<id>[0-9A-Fa-f]+) (?P<name>\S+)\s+(?P<hex>[0-9A-Fa-f]+)"
 )
 

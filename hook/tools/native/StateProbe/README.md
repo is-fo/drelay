@@ -120,17 +120,17 @@ candidate list is a silent no-op, which is why the count is now visible.
 `Projectiles` (0x56) is decoded **in the DLL** and published to a second shared block,
 `drelayProjectiles`, as a ring of 256 spawn records (position, angle, spread `amount`/`angleGap`,
 owner, startId, index, damage, flags). A frame is accepted only when the walk consumes it
-exactly and its aoe tail is empty; the 12 bomb-tail frames in the 2026-12-08 relay corpus are
+exactly and its aoe tail is empty; the 43 bomb-tail frames in the 2026-12-08 relay corpus are
 counted as rejected, everything else walks. The record layout is pinned by `static_assert` in
 `StateProbe.cpp` and read by
 [`../../agent/Read-Projectiles.ps1`](../../agent/Read-Projectiles.ps1).
 
 The offline reference is [`../wire_projectiles.py`](../wire_projectiles.py): it decoded
-**5 379 of 5 391** relay frames, and the one field the prose table got wrong (`AngleGap` is a
+**6 654 of 6 697** relay frames, and the one field the prose table got wrong (`AngleGap` is a
 float, not a u8) was corrected in `WIRE-STATE-SPEC.md`. `Test-StateProbe.ps1` pins one real
 5.9.0 frame (x=117.851, y=116.113, angle=0.98419) through the synthetic host, so the C++
 walk and the Python walk are the same walk. Live: 12 spawns in 25 s standing in the Nexus,
-0 rejected, and a 46 s dungeon capture decoded 214 spawns with 5 rejected (the aoe tail).
+0 rejected, and a 46 s dungeon capture decoded 214 spawns with 5 rejected (that build did not log why; spawnlog does now).
 
 With `spawnlog=1` (what the operator script sets) every accepted spawn is also written
 as one durable line — `spawn t=HH:MM:SS.mmm owner=... pos=(x,y) angle=... amount=...`,

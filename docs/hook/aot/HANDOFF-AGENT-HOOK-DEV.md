@@ -761,7 +761,7 @@ the kind of silent miss the calibration gate in N6 has to make loud.)
 |---|---|
 | `hook/tools/agent/Walk-To.ps1` | closed-loop waypoint controller: read `playerX/Y`, steer at the target, `ARRIVED`/`TIMEOUT`/`STUCK`, key released in `finally` |
 | `hook/tools/agent/Start-LiveRun.ps1` | the operator capture: fresh ini, launch → world → inject, wait for discovery, print the task and the evidence paths, summarize on Enter |
-| `hook/tools/native/wire_projectiles.py` | a **validated** `Projectiles` (0x56) decoder: 5 379 of 5 391 relay frames walk exactly, 12 rejected (all the unreversed `AoeProjectile` bomb block). Ported to the DLL in the same session (§16.5) |
+| `hook/tools/native/wire_projectiles.py` | a **validated** `Projectiles` (0x56) decoder: 6 654 of 6 697 relay frames walk exactly, 43 rejected (all the unreversed `AoeProjectile` bomb block). Ported to the DLL in the same session (§16.5) |
 | `hook/tools/agent/Read-Projectiles.ps1` | reads the probe's `drelayProjectiles` spawn ring: counters plus the last N spawns |
 
 ### 16.5 The projectile ring, and what is next
@@ -779,7 +779,7 @@ owner/startId/index, damage and flags. Three proofs:
   **154 frames / 214 spawns / 5 rejected** while HP fell 698 → 330. With `spawnlog=1` every
   spawn is now a durable log line, because the ring is in-memory and the relay's own file log
   was not a complete record of that window (224 S→C lines against 3 640 frames seen in-process).
-- The Python decoder remains the specification and the corpus check (5 379/5 391).
+- The Python decoder remains the specification and the corpus check (6 654/6 697).
 
 What is left on this axis: the decision host that *consumes* the ring (it is an event queue,
 not a state snapshot), and enemies — `Update` (0x01) is the larger walk and the next decoder.
