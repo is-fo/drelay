@@ -35,13 +35,15 @@ function Open-State {
 
 function Read-F32 {
     param($View, [int] $Offset)
-    $bits = $View.ReadInt32($Offset)
-    return [BitConverter]::Int32BitsToSingle($bits)
+    # BitConverter.Int32BitsToSingle is .NET Core 2.0+ and is absent from Windows
+    # PowerShell 5.1's .NET Framework; the byte round trip works on both.
+    $bytes = [BitConverter]::GetBytes($View.ReadInt32($Offset))
+    return [BitConverter]::ToSingle($bytes, 0)
 }
 
 function Write-F32 {
     param($View, [int] $Offset, [double] $Value)
-    $bits = [BitConverter]::SingleToInt32Bits([single]$Value)
+    $bits = [BitConverter]::ToInt32([BitConverter]::GetBytes([single]$Value), 0)
     $View.Write($Offset, $bits)
 }
 

@@ -43,15 +43,22 @@ $header = [pscustomobject]@{
 }
 $header | Format-List
 
+function Read-F32 {
+    param($View, [int] $Offset)
+    # Windows PowerShell 5.1 has no BitConverter.Int32BitsToSingle.
+    $bytes = [BitConverter]::GetBytes($View.ReadInt32($Offset))
+    return [BitConverter]::ToSingle($bytes, 0)
+}
+
 $head = $header.Head
 $shown = 0
 for ($i = 1; $i -le $Last -and $i -le $head -and $i -le 256; $i++) {
     $idx = [int](($head - $i) % 256)
     $o = 48 + $idx * 80
-    $x = [BitConverter]::Int32BitsToSingle($v.ReadInt32($o + 8))
-    $y = [BitConverter]::Int32BitsToSingle($v.ReadInt32($o + 12))
-    $angle = [BitConverter]::Int32BitsToSingle($v.ReadInt32($o + 16))
-    $gap = [BitConverter]::Int32BitsToSingle($v.ReadInt32($o + 20))
+    $x = Read-F32 $v ($o + 8)
+    $y = Read-F32 $v ($o + 12)
+    $angle = Read-F32 $v ($o + 16)
+    $gap = Read-F32 $v ($o + 20)
     [pscustomobject]@{
         Seq     = $head - $i
         Pos     = "({0:N2}, {1:N2})" -f $x, $y

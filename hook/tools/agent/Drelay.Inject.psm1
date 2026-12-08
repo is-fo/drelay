@@ -22,15 +22,15 @@ using System;
 using System.Runtime.InteropServices;
 public static class DrelayInject {
   [DllImport("kernel32.dll", SetLastError=true)] public static extern IntPtr OpenProcess(uint a, bool inh, int pid);
-  [DllImport("kernel32.dll", SetLastError=true)] public static extern IntPtr VirtualAllocEx(IntPtr p, IntPtr addr, UIntPtr size, uint type, uint prot);
-  [DllImport("kernel32.dll", SetLastError=true)] public static extern bool WriteProcessMemory(IntPtr p, IntPtr addr, byte[] buf, UIntPtr size, out UIntPtr written);
-  [DllImport("kernel32.dll", SetLastError=true)] public static extern IntPtr CreateRemoteThread(IntPtr p, IntPtr sa, UIntPtr stack, IntPtr start, IntPtr param, uint flags, out uint tid);
+  [DllImport("kernel32.dll", SetLastError=true)] public static extern IntPtr VirtualAllocEx(IntPtr p, IntPtr addr, IntPtr size, uint type, uint prot);
+  [DllImport("kernel32.dll", SetLastError=true)] public static extern bool WriteProcessMemory(IntPtr p, IntPtr addr, byte[] buf, IntPtr size, out IntPtr written);
+  [DllImport("kernel32.dll", SetLastError=true)] public static extern IntPtr CreateRemoteThread(IntPtr p, IntPtr sa, IntPtr stack, IntPtr start, IntPtr param, uint flags, out uint tid);
   [DllImport("kernel32.dll", SetLastError=true)] public static extern uint WaitForSingleObject(IntPtr h, uint ms);
   [DllImport("kernel32.dll", SetLastError=true)] public static extern bool GetExitCodeThread(IntPtr h, out uint code);
   [DllImport("kernel32.dll", SetLastError=true)] public static extern bool CloseHandle(IntPtr h);
   [DllImport("kernel32.dll", SetLastError=true)] public static extern IntPtr GetModuleHandle(string name);
   [DllImport("kernel32.dll", SetLastError=true)] public static extern IntPtr GetProcAddress(IntPtr m, string name);
-  [DllImport("kernel32.dll", SetLastError=true)] public static extern bool VirtualFreeEx(IntPtr p, IntPtr addr, UIntPtr size, uint type);
+  [DllImport("kernel32.dll", SetLastError=true)] public static extern bool VirtualFreeEx(IntPtr p, IntPtr addr, IntPtr size, uint type);
 }
 "@
     }
@@ -81,14 +81,17 @@ function Invoke-DllInjection {
     $th = [IntPtr]::Zero
     try {
         $bytes = [Text.Encoding]::Unicode.GetBytes($full + [char]0)
-        $remote = $t::VirtualAllocEx($proc, [IntPtr]::Zero, [UIntPtr]$bytes.Length, $MEM_COMMIT_RESERVE, $PAGE_READWRITE)
+        # SIZE_T parameters are declared IntPtr, not UIntPtr: Windows PowerShell 5.1
+        # cannot cast an Int32 to UIntPtr ("Cannot convert the ... value ... to type
+        # System.UIntPtr"), while IntPtr is a core type and converts in both 5.1 and 7.
+        $remote = $t::VirtualAllocEx($proc, [IntPtr]::Zero, [IntPtr]$bytes.Length, $MEM_COMMIT_RESERVE, $PAGE_READWRITE)
         if ($remote -eq [IntPtr]::Zero) {
             $err = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
             $lines.Add("result: FAIL VirtualAllocEx failed: error $err")
             return [pscustomobject]@{ Ok = $false; LoadedBase = $null; Error = "VirtualAllocEx failed: error $err"; Lines = $lines.ToArray() }
         }
-        $written = [UIntPtr]::Zero
-        if (-not $t::WriteProcessMemory($proc, $remote, $bytes, [UIntPtr]$bytes.Length, [ref]$written)) {
+        $written = [IntPtr]::Zero
+        if (-not $t::WriteProcessMemory($proc, $remote, $bytes, [IntPtr]$bytes.Length, [ref]$written)) {
             $err = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
             $lines.Add("result: FAIL WriteProcessMemory failed: error $err")
             return [pscustomobject]@{ Ok = $false; LoadedBase = $null; Error = "WriteProcessMemory failed: error $err"; Lines = $lines.ToArray() }
@@ -100,7 +103,7 @@ function Invoke-DllInjection {
             return [pscustomobject]@{ Ok = $false; LoadedBase = $null; Error = 'GetProcAddress failed'; Lines = $lines.ToArray() }
         }
         $tid = 0
-        $th = $t::CreateRemoteThread($proc, [IntPtr]::Zero, [UIntPtr]::Zero, $load, $remote, 0, [ref]$tid)
+        $th = $t::CreateRemoteThread($proc, [IntPtr]::Zero, [IntPtr]::Zero, $load, $remote, 0, [ref]$tid)
         if ($th -eq [IntPtr]::Zero) {
             $err = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
             $lines.Add("result: FAIL CreateRemoteThread failed: error $err")
@@ -119,7 +122,7 @@ function Invoke-DllInjection {
         return [pscustomobject]@{ Ok = $true; LoadedBase = [uint64]$code; Error = $null; Lines = $lines.ToArray() }
     }
     finally {
-        if ($remote -ne [IntPtr]::Zero) { [void]$t::VirtualFreeEx($proc, $remote, [UIntPtr]0, 0x8000) }
+        if ($remote -ne [IntPtr]::Zero) { [void]$t::VirtualFreeEx($proc, $remote, [IntPtr]0, 0x8000) }
         if ($th -ne [IntPtr]::Zero) { [void]$t::CloseHandle($th) }
         [void]$t::CloseHandle($proc)
     }

@@ -28,13 +28,14 @@ Add-Type -AssemblyName System.IO.MemoryMappedFiles
 
 function Read-F32 {
     param($View, [int] $Offset)
-    $bits = $View.ReadInt32($Offset)
-    return [BitConverter]::Int32BitsToSingle($bits)
+    # Works in Windows PowerShell 5.1 too; Int32BitsToSingle is .NET Core only.
+    $bytes = [BitConverter]::GetBytes($View.ReadInt32($Offset))
+    return [BitConverter]::ToSingle($bytes, 0)
 }
 
 function Write-F32 {
     param($View, [int] $Offset, [double] $Value)
-    $bits = [BitConverter]::SingleToInt32Bits([single]$Value)
+    $bits = [BitConverter]::ToInt32([BitConverter]::GetBytes([single]$Value), 0)
     $View.Write($Offset, $bits)
 }
 

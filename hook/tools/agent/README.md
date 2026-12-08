@@ -30,6 +30,11 @@ DSH refuses `OpenProcess` to a **spawned helper EXE** (`NativeInject.exe` gets
 therefore does the whole injection in-process with `Add-Type` P/Invoke. Do not replace it with
 a helper executable and do not call `NativeInject.exe` from this harness — see the handoff §3.
 
+The scripts run under **both Windows PowerShell 5.1 and pwsh 7**, because the operator's own
+shell is 5.1. Two things are avoided for that: `UIntPtr` casts (5.1 cannot convert an `Int32`
+to `UIntPtr`, so the P/Invoke SIZE_T parameters are `IntPtr`) and the .NET Core-only
+`BitConverter.Int32BitsToSingle`/`SingleToInt32Bits` (a byte round trip is used instead).
+
 ## Usage
 
 ```powershell
