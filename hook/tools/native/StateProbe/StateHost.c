@@ -401,6 +401,7 @@ int main(int argc, char** argv)
     SetEnvironmentVariableA("DRELAY_STATE_CAPTURE", "1");
     SetEnvironmentVariableA("DRELAY_STATE_DUMPWIRE", "1");
     SetEnvU64("DRELAY_STATE_DUMPWIRELIMIT", 20000);
+    SetEnvironmentVariableA("DRELAY_STATE_SPAWNLOG", "1");
 
     if (synth)
     {

@@ -378,6 +378,19 @@ scan and never finished, while the client stayed responsive; closing the client 
 worked, and the next run discovered **27** copies. If it repeats, keep the log — that hang is
 the only unexplained failure seen from this script, and it has not been reproduced.
 
+**First operator run (2026-12-09 00:05, `ambush-20261209-000541`).** Forty-six seconds in
+a dungeon, then the relay's auto-nexus escaped at low HP. The probe decoded **154 `0x56`
+frames / 214 spawns / 5 rejected** while HP fell **698 → 330**; the run is the first proof
+that the in-process walk survives real dungeon traffic, not just the Nexus. Two lessons:
+
+- The relay's own `relay-*.log` was **not** a complete record of that window (224 S→C lines
+  in the last 45 s against **3 640** frames the in-process tap counted), and the event log
+  had stopped at 23:24. So the probe now writes one durable `spawn` line per projectile
+  (`spawnlog=1`, which this script sets): the ring is in-memory and dies with the client.
+- Auto-nexus will end a capture the moment HP crosses the threshold. That is the relay doing
+  its job, not a hook fault; a longer capture needs the threshold lowered or the operator to
+  break line of sight before it fires.
+
 **What comes back.** The script prints:
 
 | path | what it is |

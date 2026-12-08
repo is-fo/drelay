@@ -179,6 +179,10 @@ static volatile LONG64 g_projRejected = 0;
 static volatile float  g_lastProjX = 0.0f;
 static volatile float  g_lastProjY = 0.0f;
 static volatile float  g_lastProjAngle = 0.0f;
+// capture evidence: one durable line per spawn, and the reason a frame was
+// rejected.  The ring is in-memory and dies with the client; a run whose
+// evidence matters has to have the records in the log.
+static int g_logSpawns = 0;
 
 // ---------------------------------------------------------------------------
 //  State.
@@ -285,7 +289,9 @@ static volatile LONG64 g_idCount[ID_TABLE];
 static volatile LONG64 g_idOther = 0;
 
 // ---------------------------------------------------------------------------
-//  Small logging helper.  WriteFile on the writer thread only.
+//  Small logging helper.  One WriteFile per line, which the file object
+//  serialises, so the writer thread and a net thread that logs a spawn cannot
+//  interleave inside a line.
 // ---------------------------------------------------------------------------
 static void Log(const char* s)
 {
@@ -594,10 +600,13 @@ static int ReadProjectile(ProjReader* r, ProjRec* out)
     return r->ok;
 }
 
-static void RejectProjectileFrame(void)
+static void RejectProjectileFrame(const char* why, const unsigned char* payload, unsigned int plen)
 {
     InterlockedIncrement64(&g_projRejected);
     if (g_proj) InterlockedIncrement64(&g_proj->rejected);
+    if (g_logSpawns && plen >= 4)
+        LogFmt("projectiles REJECT why=%s len=%u head=%02x%02x%02x%02x\n",
+               why, plen, payload[0], payload[1], payload[2], payload[3]);
 }
 
 static void PushProjectile(const ProjRec* rec)
@@ -613,6 +622,17 @@ static void PushProjectile(const ProjRec* rec)
     g_lastProjX = rec->x;
     g_lastProjY = rec->y;
     g_lastProjAngle = rec->angle;
+    if (g_logSpawns)
+    {
+        SYSTEMTIME st;
+        GetLocalTime(&st);
+        LogFmt("spawn t=%02d:%02d:%02d.%03d owner=%d start=%d idx=%u slot=%u type=%d "
+               "pos=(%.3f,%.3f) angle=%.4f gap=%.4f amount=%u dmg=%d flags=%u\n",
+               (int)st.wHour, (int)st.wMinute, (int)st.wSecond, (int)st.wMilliseconds,
+               rec->ownerId, rec->startId, (unsigned)rec->index, (unsigned)rec->slotIndex,
+               rec->ownerType, (double)rec->x, (double)rec->y, (double)rec->angle,
+               (double)rec->angleGap, (unsigned)rec->amount, rec->damage, rec->flags);
+    }
 }
 
 // Parse one `Projectiles` payload (starts at the 2-byte packet id).  Accept the
@@ -633,25 +653,25 @@ static void ParseProjectiles(const unsigned char* payload, unsigned int plen)
     count = (int)PrVarint(&r);
     if (!r.ok || count < 0 || count > (int)(sizeof batch / sizeof batch[0]))
     {
-        RejectProjectileFrame();
+        RejectProjectileFrame("count", payload, plen);
         return;
     }
     for (i = 0; i < count; i++)
     {
         if (!ReadProjectile(&r, &batch[i]))
         {
-            RejectProjectileFrame();
+            RejectProjectileFrame("walk", payload, plen);
             return;
         }
     }
     if (!r.ok || (int)PrVarint(&r) != 0)    // aoe count: nothing we can walk yet
     {
-        RejectProjectileFrame();
+        RejectProjectileFrame("aoe", payload, plen);
         return;
     }
     if (r.p != r.end)
     {
-        RejectProjectileFrame();
+        RejectProjectileFrame("trailing", payload, plen);
         return;
     }
 
@@ -2110,7 +2130,7 @@ static DWORD WINAPI WriterThread(LPVOID param)
                 "  pid=%lu base=0x%llx clock=%.0f Hz\n"
                 "  frame=0x%llx frame2=0x%llx fnsize=%llu capture=%d dump=%d hexbytes=%u\n"
                 "  anchors: qpc=%s send=%s recv=%s wsasend=%s wsarecv=%s\n"
-                "  discover=%d steer=%d steerangle=%.5f steerseconds=%.1f live=%d focusguard=%d\n"
+                "  discover=%d steer=%d steerangle=%.5f steerseconds=%.1f live=%d focusguard=%d spawnlog=%d\n"
                 "  window=%.1fs limit=%llus\n\n",
                 (unsigned long)GetCurrentProcessId(), g_base, g_qpf,
                 g_frameRva, g_frameRva2, g_frameFnSize, g_captureWire, g_dumpWire,
@@ -2121,7 +2141,7 @@ static DWORD WINAPI WriterThread(LPVOID param)
                 g_anchors[A_WSASEND].slot ? "yes" : "NO",
                 g_anchors[A_WSARECV].slot ? "yes" : "NO",
                 g_wantDiscover, g_wantSteer, g_steerAngle, g_steerSeconds,
-                g_wantLive, g_focusGuard,
+                g_wantLive, g_focusGuard, g_logSpawns,
                 (double)g_windowMs / 1000.0, g_seconds);
     Log(header);
 
@@ -2303,6 +2323,7 @@ static void Start(void)
     g_moveSpeedOffset = CfgU64(ini, "movespeedoffset", "DRELAY_STATE_MOVESPEEDOFFSET", 4);
     g_discoverDelayMs = CfgU64(ini, "discoverdelayms", "DRELAY_STATE_DISCOVERDELAYMS", 3000);
     g_focusGuard      = (int)CfgU64(ini, "focusguard", "DRELAY_STATE_FOCUSGUARD", 1);
+    g_logSpawns       = (int)CfgU64(ini, "spawnlog", "DRELAY_STATE_SPAWNLOG", 0);
     {
         char keyName[16];
         CfgStr(ini, "steerkey", "DRELAY_STATE_STEERKEY", keyName, sizeof keyName, "w");

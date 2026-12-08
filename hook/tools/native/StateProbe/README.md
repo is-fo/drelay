@@ -99,6 +99,7 @@ candidate list is a silent no-op, which is why the count is now visible.
 | `live` | accept `cmdAngle`/`cmdSteer` from the shared block (skips the one-shot steer test) |
 | `steer`, `steerangle`, `steerseconds` | one-shot steering validation |
 | `steerkey`, `steerspeed`, `movespeedoffset` | held key, speed to write, MoveSpeed offset (only used when the layout was confirmed) |
+| `spawnlog` | write one line per accepted spawn and the reason for each rejected 0x56 frame (default 0; the operator script sets 1) |
 | `focusguard` | while `cmdSteer` is set, take the game's own window back when it is not foreground (default 1). The client gates input on focus, and an agent session loses it between tool calls |
 | `syntheticphaserva`, `scanlo`, `scanhi` | offline host mode: phase cell and scan range |
 
@@ -129,7 +130,12 @@ The offline reference is [`../wire_projectiles.py`](../wire_projectiles.py): it 
 float, not a u8) was corrected in `WIRE-STATE-SPEC.md`. `Test-StateProbe.ps1` pins one real
 5.9.0 frame (x=117.851, y=116.113, angle=0.98419) through the synthetic host, so the C++
 walk and the Python walk are the same walk. Live: 12 spawns in 25 s standing in the Nexus,
-0 rejected.
+0 rejected, and a 46 s dungeon capture decoded 214 spawns with 5 rejected (the aoe tail).
+
+With `spawnlog=1` (what the operator script sets) every accepted spawn is also written
+as one durable line — `spawn t=HH:MM:SS.mmm owner=... pos=(x,y) angle=... amount=...`,
+and a rejected frame logs its reason. The ring is in-memory and dies with the client; a
+capture whose records matter must have the lines.
 
 ## What this does not do yet
 
@@ -145,6 +151,6 @@ walk and the Python walk are the same walk. Live: 12 spawns in 25 s standing in 
 ## Offline test
 
 ```powershell
-.\Test-StateProbe.ps1     # 20 checks: framing, parsers (Move/HealthUpdate/Projectiles),
+.\Test-StateProbe.ps1     # 21 checks: framing, parsers (Move/HealthUpdate/Projectiles),
                           # frame band, four-phase scan, Moving-byte offset, slot restore.
 ```

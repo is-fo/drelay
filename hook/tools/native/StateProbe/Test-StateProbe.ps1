@@ -78,6 +78,8 @@ Check 'the Projectiles parser recovers the spawn position' (
     [math]::Abs([double]$projLine.Matches[0].Groups[6].Value - 0.98419) -lt 0.001
 ) $(if ($projLine) { "x=$($projLine.Matches[0].Groups[4].Value) y=$($projLine.Matches[0].Groups[5].Value) angle=$($projLine.Matches[0].Groups[6].Value)" } else { '' })
 Check 'no Projectiles frame is rejected' ($projLine -and [int]$projLine.Matches[0].Groups[3].Value -eq 0) $(if ($projLine) { "$($projLine.Matches[0].Groups[3].Value) rejected" } else { '' })
+$spawnLines = ($text | Select-String -Pattern '^spawn t=\d\d:\d\d:\d\d\.\d\d\d owner=\d+ start=\d+ idx=').Count
+Check 'each decoded spawn is written to the log' ($spawnLines -gt 100) "$spawnLines lines"
 
 $cand = $text | Select-String -Pattern 'discover candidates after phase 4: (\d+)' | Select-Object -Last 1
 Check 'the four-phase scan leaves exactly one candidate' ($cand -and [int]$cand.Matches[0].Groups[1].Value -eq 1) $(if ($cand) { $cand.Matches[0].Groups[1].Value + ' candidates' } else { '' })

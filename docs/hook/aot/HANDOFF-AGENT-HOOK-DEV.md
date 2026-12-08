@@ -775,6 +775,10 @@ owner/startId/index, damage and flags. Three proofs:
   synthetic host; the C++ walk recovers x=117.851, y=116.113, angle=0.98419, 0 rejected.
 - A live Nexus run decoded **12 spawns in 25 s, 0 rejected**; the records include a
   `amount=8, angleGap=45` spread shot and plausible owner types.
+- The first operator dungeon run (`ambush-20261209-000541`, 46 s before auto-nexus) decoded
+  **154 frames / 214 spawns / 5 rejected** while HP fell 698 → 330. With `spawnlog=1` every
+  spawn is now a durable log line, because the ring is in-memory and the relay's own file log
+  was not a complete record of that window (224 S→C lines against 3 640 frames seen in-process).
 - The Python decoder remains the specification and the corpus check (5 379/5 391).
 
 What is left on this axis: the decision host that *consumes* the ring (it is an event queue,

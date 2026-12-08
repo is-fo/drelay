@@ -47,6 +47,7 @@ discoverdelayms=2000
 live=1
 steerkey=$SteerKey
 focusguard=1
+spawnlog=1
 "@
 Set-Content -LiteralPath (Join-Path $probe 'bin\drelay-state.ini') -Value $ini -Encoding ascii
 
