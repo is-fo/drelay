@@ -342,14 +342,15 @@ to the GUI no longer produces the old silent `moved=0.00`.
 
 **Question:** can the client's own plaintext `Projectiles` (0x56) frames be decoded from
 the same tap the probe already has, and do they describe the spawns the operator sees on
-screen? The offline half is answered: `hook/tools/native/wire_projectiles.py` walks 5 379 of
-5 391 frames from the 2026-12-08 relay log exactly (12 rejected: the unreversed
-`AoeProjectile` bomb block), after correcting `AngleGap` to a float in
+screen? The offline half is answered: `hook/tools/native/wire_projectiles.py` walks 6 654 of
+6 697 frames from the 2026-12-08 relay log exactly (43 rejected: the unreversed
+`AoeProjectile` bomb block), including the `Game_Slave#` sessions a dungeon is logged under.
+It also corrected `AngleGap` to a float in
 [`WIRE-STATE-SPEC.md`](WIRE-STATE-SPEC.md) §2.4. The in-process half is answered as well:
-the DLL now decodes 0x56 into the `drelayProjectiles` ring (a live Nexus run recorded 12
-spawns in 25 s, 0 rejected; `Test-StateProbe.ps1` pins a real frame, 20 checks green). What
-is left is the **dungeon**: whether spawns under real enemy fire line up with the client's
-own simulation, its timing, and the damage it takes.
+the DLL decodes 0x56 into the `drelayProjectiles` ring, publishes frames with an aoe tail
+instead of dropping them, and `Test-StateProbe.ps1` pins both cases (22 checks green). The
+**dungeon** half has now been flown twice below; what remains is joining a spawn to the
+damage it causes, which is the solver's input.
 
 **The run.** One command starts everything and leaves the playing to the operator:
 
@@ -390,6 +391,12 @@ that the in-process walk survives real dungeon traffic, not just the Nexus. Two 
 - Auto-nexus will end a capture the moment HP crosses the threshold. That is the relay doing
   its job, not a hook fault; a longer capture needs the threshold lowered or the operator to
   break line of sight before it fires.
+
+**Second run (2026-12-09 00:14, `ambush-20261209-001432`).** 226 s: **391 frames / 451
+spawns / 45 rejected**, every rejection an aoe tail (now skipped instead; see the probe README).
+422 of the spawns are dungeon-scale (`x` 1432–1934) from 52 owners, `amount` 1–3, `gap`
+5/10/20 degrees — a real threat-set corpus. HP stayed 669–698, so this one is ammunition for
+the solver, not a hit-timing corpus.
 
 **What comes back.** The script prints:
 

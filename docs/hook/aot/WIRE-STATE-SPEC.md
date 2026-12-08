@@ -161,8 +161,11 @@ one field the prose above got wrong was `AngleGap` (float, not u8); with that fi
 could use). Treat the wire field as degrees until the client's conversion is read out of the
 decomp; the spread geometry is unusable otherwise.
 
-That script is the specification the in-process C++ decoder was ported from; the DLL keeps
-the same exact-consumption contract (`ParseProjectiles`).
+That script is the specification the in-process C++ decoder was ported from. The DLL is
+slightly more lenient by design: it publishes the normal `GameProjectile` array even when the
+aoe tail cannot be walked, and logs `AOE-SKIP` (`ParseProjectiles`). The normal array precedes
+the tail, so that is safe, and a dungeon capture showed 45 aoe-carrying frames where the
+strict whole-frame reject would have thrown away their projectiles.
 
 `AoeProjectile` — exact order derived (`report-handlers.md:557-576`), fields at
 `AoeProjectile.cs:9-71`: `Target` Point, `OwnerId` varint, `OwnerType` varint(short), `ProjId`

@@ -120,9 +120,11 @@ candidate list is a silent no-op, which is why the count is now visible.
 `Projectiles` (0x56) is decoded **in the DLL** and published to a second shared block,
 `drelayProjectiles`, as a ring of 256 spawn records (position, angle, spread `amount`/`angleGap`,
 owner, startId, index, damage, flags). A frame is accepted only when the walk consumes it
-exactly and its aoe tail is empty; the 43 bomb-tail frames in the 2026-12-08 relay corpus are
-counted as rejected, everything else walks. The record layout is pinned by `static_assert` in
-`StateProbe.cpp` and read by
+exactly for its normal projectile array. The aoe tail that follows that array is not walked
+(the `AoeProjectile` bomb block is unreversed), but it no longer discards the frame: the
+normal projectiles are published and the tail is logged as `AOE-SKIP`. That matters in a
+dungeon — 45 of one capture's 379 frames carried an aoe tail. The record layout is pinned by
+`static_assert` in `StateProbe.cpp` and read by
 [`../../agent/Read-Projectiles.ps1`](../../agent/Read-Projectiles.ps1).
 
 The offline reference is [`../wire_projectiles.py`](../wire_projectiles.py): it decoded
@@ -133,7 +135,7 @@ walk and the Python walk are the same walk. Live: 12 spawns in 25 s standing in 
 0 rejected, and a 46 s dungeon capture decoded 214 spawns with 5 rejected (that build did not log why; spawnlog does now).
 
 With `spawnlog=1` (what the operator script sets) every accepted spawn is also written
-as one durable line — `spawn t=HH:MM:SS.mmm owner=... pos=(x,y) angle=... amount=...`,
+as one durable line — `spawn t=HH:MM:SS.mmm owner=... pos=(x,y) angle=... amount=... player=(px,py)`,
 and a rejected frame logs its reason. The ring is in-memory and dies with the client; a
 capture whose records matter must have the lines.
 
@@ -151,6 +153,6 @@ capture whose records matter must have the lines.
 ## Offline test
 
 ```powershell
-.\Test-StateProbe.ps1     # 21 checks: framing, parsers (Move/HealthUpdate/Projectiles),
+.\Test-StateProbe.ps1     # 22 checks: framing, parsers (Move/HealthUpdate/Projectiles),
                           # frame band, four-phase scan, Moving-byte offset, slot restore.
 ```

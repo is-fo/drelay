@@ -627,11 +627,13 @@ static void PushProjectile(const ProjRec* rec)
         SYSTEMTIME st;
         GetLocalTime(&st);
         LogFmt("spawn t=%02d:%02d:%02d.%03d owner=%d start=%d idx=%u slot=%u type=%d "
-               "pos=(%.3f,%.3f) angle=%.4f gap=%.4f amount=%u dmg=%d flags=%u\n",
+               "pos=(%.3f,%.3f) angle=%.4f gap=%.4f amount=%u dmg=%d flags=%u "
+               "player=(%.3f,%.3f)\n",
                (int)st.wHour, (int)st.wMinute, (int)st.wSecond, (int)st.wMilliseconds,
                rec->ownerId, rec->startId, (unsigned)rec->index, (unsigned)rec->slotIndex,
                rec->ownerType, (double)rec->x, (double)rec->y, (double)rec->angle,
-               (double)rec->angleGap, (unsigned)rec->amount, rec->damage, rec->flags);
+               (double)rec->angleGap, (unsigned)rec->amount, rec->damage, rec->flags,
+               (double)g_playerX, (double)g_playerY);
     }
 }
 
@@ -664,15 +666,25 @@ static void ParseProjectiles(const unsigned char* payload, unsigned int plen)
             return;
         }
     }
-    if (!r.ok || (int)PrVarint(&r) != 0)    // aoe count: nothing we can walk yet
+    // The aoe tail follows the normal projectiles, so the batch above is already
+    // complete.  Its tail is not walked (the AoeProjectile bomb block is not
+    // reversed); publish the spawns and say the tail was skipped rather than
+    // throwing away a whole frame's projectiles, which is most of a dungeon's.
     {
-        RejectProjectileFrame("aoe", payload, plen);
-        return;
-    }
-    if (r.p != r.end)
-    {
-        RejectProjectileFrame("trailing", payload, plen);
-        return;
+        int aoe = (int)PrVarint(&r);
+        if (!r.ok)
+        {
+            RejectProjectileFrame("walk", payload, plen);
+            return;
+        }
+        if (aoe == 0 && r.p != r.end)
+        {
+            RejectProjectileFrame("trailing", payload, plen);
+            return;
+        }
+        if (aoe > 0 && g_logSpawns)
+            LogFmt("projectiles AOE-SKIP len=%u aoe=%d projectiles=%d\n",
+                   plen, aoe, count);
     }
 
     QueryPerformanceCounter(&q);

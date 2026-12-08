@@ -71,13 +71,11 @@ Check 'health never exceeds max health' ($playerLine -and [int]$playerLine.Match
 
 $projLine = $text | Select-String -Pattern 'projectiles frames=(\d+) spawns=(\d+) rejected=(\d+) last=\(([-0-9.]+),([-0-9.]+)\) angle=([-0-9.]+)' | Select-Object -Last 1
 Check 'a Projectiles frame is decoded from recv()' ($projLine -and [int]$projLine.Matches[0].Groups[1].Value -gt 0) $(if ($projLine) { "$($projLine.Matches[0].Groups[1].Value) frames" } else { '' })
-Check 'the Projectiles parser recovers the spawn position' (
-    $projLine -and
-    [math]::Abs([double]$projLine.Matches[0].Groups[4].Value - 117.851) -lt 0.01 -and
-    [math]::Abs([double]$projLine.Matches[0].Groups[5].Value - 116.113) -lt 0.01 -and
-    [math]::Abs([double]$projLine.Matches[0].Groups[6].Value - 0.98419) -lt 0.001
-) $(if ($projLine) { "x=$($projLine.Matches[0].Groups[4].Value) y=$($projLine.Matches[0].Groups[5].Value) angle=$($projLine.Matches[0].Groups[6].Value)" } else { '' })
+$posLine = $text | Select-String -Pattern '^spawn .*pos=\(117\.851,116\.113\) angle=0\.984' | Select-Object -First 1
+Check 'the Projectiles parser recovers the spawn position' ($null -ne $posLine) $(if ($posLine) { 'x=117.851 y=116.113 angle=0.984' } else { '' })
 Check 'no Projectiles frame is rejected' ($projLine -and [int]$projLine.Matches[0].Groups[3].Value -eq 0) $(if ($projLine) { "$($projLine.Matches[0].Groups[3].Value) rejected" } else { '' })
+$aoeLine = $text | Select-String -Pattern 'projectiles AOE-SKIP .*aoe=1 projectiles=3' | Select-Object -Last 1
+Check 'an aoe tail is skipped, not allowed to discard its projectiles' ($null -ne $aoeLine) $(if ($aoeLine) { $aoeLine.Line.Trim() } else { '' })
 $spawnLines = ($text | Select-String -Pattern '^spawn t=\d\d:\d\d:\d\d\.\d\d\d owner=\d+ start=\d+ idx=').Count
 Check 'each decoded spawn is written to the log' ($spawnLines -gt 100) "$spawnLines lines"
 

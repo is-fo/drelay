@@ -779,6 +779,10 @@ owner/startId/index, damage and flags. Three proofs:
   **154 frames / 214 spawns / 5 rejected** while HP fell 698 → 330. With `spawnlog=1` every
   spawn is now a durable log line, because the ring is in-memory and the relay's own file log
   was not a complete record of that window (224 S→C lines against 3 640 frames seen in-process).
+- The second capture (`ambush-20261209-001432`, 226 s) decoded **391 frames / 451 spawns /
+  45 rejected**, every rejection an aoe tail. The DLL now publishes the normal projectiles
+  from those frames and logs `AOE-SKIP` instead of discarding them, and each spawn line
+  carries the player's position at spawn time.
 - The Python decoder remains the specification and the corpus check (6 654/6 697).
 
 What is left on this axis: the decision host that *consumes* the ring (it is an event queue,
