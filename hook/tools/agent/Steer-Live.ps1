@@ -15,7 +15,8 @@
 #   32 recvFrames, 40 sendBytes, 48 recvBytes, 56 playerX, 60 playerY,
 #   64 moveSeq, 72 lastMoveQpc, 80 health, 84 maxHealth,
 #   88 moveAngleAddr, 96 movingAddr, 104 candidates, 108 steerAngle,
-#   112 steerWrites, 120 steerState, 124 note[64], 188 cmdAngle, 192 cmdSteer.
+#   112 steerWrites, 120 steerState, 124 note[64], 188 cmdAngle, 192 cmdSteer,
+#   196 steerCopies, 200 focus, 204 held.
 [CmdletBinding()]
 param(
     [double] $Angle = 0,
@@ -65,6 +66,9 @@ function Read-State {
         SteerState     = $View.ReadInt32(120)
         CmdAngle       = Read-F32 $View 188
         CmdSteer       = $View.ReadInt32(192)
+        SteerCopies    = $View.ReadInt32(196)
+        Focus          = $View.ReadInt32(200)
+        Held           = $View.ReadInt32(204)
     }
 }
 

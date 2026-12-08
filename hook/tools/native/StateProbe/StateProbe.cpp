@@ -200,6 +200,12 @@ typedef struct
     // host writes; everything above is the probe's report.
     volatile float cmdAngle;
     volatile int   cmdSteer;
+    // How many addresses the frame writer is steering (0 = the single
+    // g_moveAngleAddr path).  A run that finds more copies than the writer
+    // covers silently steers nothing, so the count is published for the host.
+    volatile int   steerCopies;
+    volatile int   focus;              // the game had the foreground at publish
+    volatile int   held;               // the probe holds a movement key
 } Shared;
 
 #define SHARED_MAGIC 0x44525354u   // "DRST"
@@ -317,10 +323,16 @@ static int g_layoutConfirmed = 0;
 // Every MoveAngle copy the behavioural scan found.  Writing all of them covers
 // the case where the integrator reads a different copy from the one listed
 // first; they all passed the W->A->S pi/2 test, so they are angles.
-#define STEER_COPIES 8
+#define STEER_COPIES 64
 static unsigned long long g_steerAddrs[STEER_COPIES];
 static volatile LONG g_steerAddrCount = 0;
 static int g_steerKey = 'W';       // the key held when no Moving byte was found
+// Live steering diagnostics: whether the probe currently holds the key, and
+// whether the game had the foreground when it last looked.  Published so a run
+// log can say "no movement" instead of leaving the operator to guess why.
+static volatile LONG g_heldKey = 0;
+static volatile LONG g_hasFocus = 0;
+static int g_focusGuard = 1;
 
 static void WriteSteer(void)
 {
@@ -732,10 +744,11 @@ static void Snapshot(double elapsed, double interval)
            (double)g_playerX, (double)g_playerY,
            (long long)g_moveSeq, (long)g_health, (long)g_maxHealth);
     LogFmt("discover state=%ld moveangle=0x%llx moving=0x%llx candidates=%ld "
-           "steer state=%ld writes=%lld angle=%.5f\n",
+           "steer state=%ld writes=%lld copies=%ld focus=%ld held=%ld angle=%.5f\n",
            (long)g_discoverState, g_moveAngleAddr, g_movingAddr,
            (long)g_candidateCount, (long)g_steerState,
-           (long long)g_steerWrites, (double)g_steerAngleLive);
+           (long long)g_steerWrites, (long)g_steerAddrCount,
+           (long)g_hasFocus, (long)g_heldKey, (double)g_steerAngleLive);
 
     // top packet ids, so the log says what the client is actually seeing
     {
@@ -820,6 +833,9 @@ static void Publish(void)
     g_shared->steerAngle    = g_steerAngleLive;
     g_shared->steerWrites   = g_steerWrites;
     g_shared->steerState    = g_steerState;
+    g_shared->steerCopies   = (int)g_steerAddrCount;
+    g_shared->focus         = (int)g_hasFocus;
+    g_shared->held          = (int)g_heldKey;
     g_shared->discoverState = (unsigned int)g_discoverState;
 }
 
@@ -1179,6 +1195,42 @@ static int GameHasFocus(void)
     return pid == GetCurrentProcessId();
 }
 
+// Live steering needs the game foreground: the client gates keyboard input on
+// focus (darza.log "[Focus] ... input gated"), and in an agent session the DSH
+// GUI takes the foreground between tool calls.  SetForegroundWindow is normally
+// refused for a background process, so attach to the foreground thread for the
+// duration of the call.  Only ever called while a host has commanded steering.
+static BOOL CALLBACK FindGameWindowProc(HWND h, LPARAM lp)
+{
+    DWORD pid = 0;
+    if (!IsWindowVisible(h)) return TRUE;
+    GetWindowThreadProcessId(h, &pid);
+    if (pid != GetCurrentProcessId()) return TRUE;
+    if (GetWindowTextLengthA(h) == 0) return TRUE;
+    *(HWND*)lp = h;
+    return FALSE;
+}
+
+static void FocusGameWindow(void)
+{
+    HWND fg = GetForegroundWindow();
+    HWND h = NULL;
+    DWORD fpid = 0;
+    DWORD ftid = 0;
+    if (fg)
+    {
+        ftid = GetWindowThreadProcessId(fg, &fpid);
+        if (fpid == GetCurrentProcessId()) return;
+    }
+    EnumWindows(FindGameWindowProc, (LPARAM)&h);
+    if (!h) return;
+    if (ftid) AttachThreadInput(GetCurrentThreadId(), ftid, TRUE);
+    ShowWindow(h, SW_SHOW);
+    BringWindowToTop(h);
+    SetForegroundWindow(h);
+    if (ftid) AttachThreadInput(GetCurrentThreadId(), ftid, FALSE);
+}
+
 static void SendKey(unsigned short vk, int up)
 {
     INPUT in;
@@ -1291,6 +1343,11 @@ static void RunDiscovery(void)
 
         ReleaseAllKeys();
         Sleep(600);
+        if (!GameHasFocus() && g_focusGuard)
+        {
+            FocusGameWindow();
+            Sleep(300);
+        }
         if (!GameHasFocus())
         {
             g_discoverState = 3;
@@ -1334,6 +1391,11 @@ static void RunDiscovery(void)
             if (!g_running) { ReleaseAllKeys(); g_discoverState = 3; return; }
             if (phase > 1)
             {
+                if (!GameHasFocus() && g_focusGuard)
+                {
+                    FocusGameWindow();
+                    Sleep(200);
+                }
                 if (!GameHasFocus())
                 {
                     ReleaseAllKeys();
@@ -1558,6 +1620,11 @@ static void RunDiscovery(void)
         int bestScore = -1;
         int considered = 0;
 
+        if (!GameHasFocus() && g_focusGuard)
+        {
+            FocusGameWindow();
+            Sleep(200);
+        }
         if (!GameHasFocus())
         {
             g_discoverState = 3;
@@ -1676,6 +1743,11 @@ static void RunSteer(void)
     // Moving=1; the frame detour overwrites the angle it computed.
     if (!g_movingAddr)
     {
+        if (!GameHasFocus() && g_focusGuard)
+        {
+            FocusGameWindow();
+            Sleep(200);
+        }
         if (!GameHasFocus())
         {
             g_steerState = 3;
@@ -1736,6 +1808,7 @@ static void RunSteer(void)
 static DWORD WINAPI ControlThread(LPVOID param)
 {
     int held = 0;
+    int wasFocused = 0;
     (void)param;
     while (g_running)
     {
@@ -1743,24 +1816,52 @@ static DWORD WINAPI ControlThread(LPVOID param)
         {
             if (g_shared->cmdSteer && g_moveAngleAddr)
             {
+                int focused;
                 g_steerAngleLive = g_shared->cmdAngle;
-                if (!g_movingAddr && !held && GameHasFocus())
+                if (!g_movingAddr)
                 {
-                    SendKey((unsigned short)g_steerKey, 0);
-                    held = 1;
+                    // The client only reads keys while it owns the foreground.
+                    // An agent session loses it to the GUI between tool calls,
+                    // so take it back while (and only while) a host is steering.
+                    if (g_focusGuard && !GameHasFocus()) FocusGameWindow();
+                    focused = GameHasFocus();
+                    g_hasFocus = focused;
+                    if (focused && !wasFocused)
+                    {
+                        // A fresh press on refocus: the client may have gated
+                        // the old keydown while it was in the background.
+                        SendKey((unsigned short)g_steerKey, 1);
+                        SendKey((unsigned short)g_steerKey, 0);
+                        held = 1;
+                    }
+                    else if (focused && !held)
+                    {
+                        SendKey((unsigned short)g_steerKey, 0);
+                        held = 1;
+                    }
+                    wasFocused = focused;
                 }
+                else
+                {
+                    g_hasFocus = GameHasFocus();
+                }
+                g_heldKey = held;
                 g_steerState = 1;
                 g_shared->steerAngle = g_steerAngleLive;
             }
             else if (g_steerState == 1)
             {
                 if (held) { SendKey((unsigned short)g_steerKey, 1); held = 0; }
+                g_heldKey = 0;
+                g_hasFocus = GameHasFocus();
+                wasFocused = 0;
                 g_steerState = 2;
             }
         }
         Sleep(8);
     }
     if (held) SendKey((unsigned short)g_steerKey, 1);
+    g_heldKey = 0;
     return 0;
 }
 // ---------------------------------------------------------------------------
@@ -1786,7 +1887,7 @@ static DWORD WINAPI WriterThread(LPVOID param)
                 "  pid=%lu base=0x%llx clock=%.0f Hz\n"
                 "  frame=0x%llx frame2=0x%llx fnsize=%llu capture=%d dump=%d hexbytes=%u\n"
                 "  anchors: qpc=%s send=%s recv=%s wsasend=%s wsarecv=%s\n"
-                "  discover=%d steer=%d steerangle=%.5f steerseconds=%.1f\n"
+                "  discover=%d steer=%d steerangle=%.5f steerseconds=%.1f live=%d focusguard=%d\n"
                 "  window=%.1fs limit=%llus\n\n",
                 (unsigned long)GetCurrentProcessId(), g_base, g_qpf,
                 g_frameRva, g_frameRva2, g_frameFnSize, g_captureWire, g_dumpWire,
@@ -1797,6 +1898,7 @@ static DWORD WINAPI WriterThread(LPVOID param)
                 g_anchors[A_WSASEND].slot ? "yes" : "NO",
                 g_anchors[A_WSARECV].slot ? "yes" : "NO",
                 g_wantDiscover, g_wantSteer, g_steerAngle, g_steerSeconds,
+                g_wantLive, g_focusGuard,
                 (double)g_windowMs / 1000.0, g_seconds);
     Log(header);
 
@@ -1977,6 +2079,7 @@ static void Start(void)
     g_steerSpeed     = CfgDouble(ini, "steerspeed", "DRELAY_STATE_STEERSPEED", 1.0);
     g_moveSpeedOffset = CfgU64(ini, "movespeedoffset", "DRELAY_STATE_MOVESPEEDOFFSET", 4);
     g_discoverDelayMs = CfgU64(ini, "discoverdelayms", "DRELAY_STATE_DISCOVERDELAYMS", 3000);
+    g_focusGuard      = (int)CfgU64(ini, "focusguard", "DRELAY_STATE_FOCUSGUARD", 1);
     {
         char keyName[16];
         CfgStr(ini, "steerkey", "DRELAY_STATE_STEERKEY", keyName, sizeof keyName, "w");

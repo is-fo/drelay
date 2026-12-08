@@ -12,6 +12,8 @@ it says what is proven, what is missing, and what to build next.
 | `GamePilot.ps1` | focus, capture the window to PNG, `SendInput` keys and clicks | yes: menu → character → Nexus, WASD |
 | `Enter-World.ps1` | launch → PLAY → character → Play → wait for `[Client] Connected` → click an empty world spot → focus → inject a DLL; window-relative coordinates | yes, 5.9.0, 2026-12-08 |
 | `Steer-Live.ps1` | the decision-host seam: read the probe's `drelayState` block, write `cmdAngle`/`cmdSteer`, report where the character actually went | yes: π/2 → +Y residual −0.0000, 3π/2 → −Y residual 0.01 |
+| `Walk-To.ps1` | closed-loop waypoint walk over the same seam: read the wire position, steer at a world point, stop on arrival, and report `STUCK` when a wall is in the way | yes: 17.6 units, `ARRIVED` at 0.85/1.0; the stuck case reported on a blocked line |
+| `Start-LiveRun.ps1` | one command for an operator capture: fresh ini, launch → world → inject, wait for discovery, print instructions, then summarize the evidence paths | scripted, not yet flown end to end by an operator |
 | `Inject-Dll.ps1` | `LoadLibraryW` injection from **this shell's own token** (a thin wrapper over the module) | yes, N1 and Gate 1 harness loaded |
 | `Drelay.Inject.psm1` | the injection as a function (`Invoke-DllInjection`) so the run scripts can use it as `-Injector ps` without spawning anything | yes, both run scripts' self-tests |
 | `Read-Memory.ps1` | `ReadProcessMemory` primitive: dwords/qwords by RVA or VA, non-zero cells by default, loud on an unreadable address | yes, used to read the GC counters (GATE1 §F16) |

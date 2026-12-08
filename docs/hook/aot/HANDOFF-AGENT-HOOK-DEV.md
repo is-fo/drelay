@@ -635,7 +635,9 @@ the full usage).
    `MoveSpeed` only while a movement key is held, and input is gated on window focus, so the
    probe holds one key (`steerkey`, default `w`). Making actuation unfocused is a bounded
    follow-up (find the `Moving` byte beside the discovered `MoveAngle` copies and
-   write-verify it), not a research question.
+   write-verify it), not a research question. **Updated in §16.2:** the probe now takes its
+   own window back while steering, because an agent session loses the foreground to the GUI
+   between tool calls; without that, commands wrote the angle and moved nothing.
 4. **The scanner is sound.** The original N2 idea — find the exact float pair from the wire
    — works as a coverage check: ~100 exact copies of the player's position were found in
    the heap while standing still (`position scan: … hits=94–122`). That is also the seed
@@ -701,3 +703,81 @@ the first two discovery runs look like a broken scan.
 | `hook/obj/native/state-20261208-040901` | reference wire capture, 46 s, census-able |
 | `hook/obj/native/state-20261208-033058` | the first live attempt; the unvalidated write that killed the client (kept as the lesson) |
 | `hook/obj/native/state-selftest` | the offline harness's run |
+---
+
+## 16. Fourth session — the agent drives, and the focus gate (2026-12-08, late)
+
+This session ran with **no operator in the loop**: the agent launched the client, clicked
+PLAY → character row → Play, reached the Nexus, injected the probe, waited for
+`discover FOUND`, and walked. The relay was running; no elevation was needed. What it
+found changes the probe: the thing that made steering look broken was **the client gating
+input on window focus**, and an agent session loses that focus between tool calls.
+
+### 16.1 Proved end to end, no human
+
+| step | witness |
+|---|---|
+| launch → main menu | `Launch-Game.ps1`, window `Darza's Dominion`, 1296×759 |
+| menu → character → Nexus | `Enter-World.ps1`: `[Client] Connected` in `darza.log`, `[Scene] Set to: DarzasDominion.bph6gg` |
+| inject + discover | `discover FOUND (delta) moveangle=0x… copies=3`, `candidates=3`, frame 59.0 Hz |
+| walk four headings around spawn | `Steer-Live.ps1`: W 19.42 u residual **−0.0000**, S 7.47 u **0.0000**, E 9.54 u **0.0000**, N 11.95 u **−0.0000** (run `state-20261208-2356`) |
+| closed-loop waypoint | `Walk-To.ps1 -X 105 -Y 141.9`: travelled 17.63 u, arrived 0.85 u inside a 1.0 tolerance; a blocked line reported `STUCK` instead of grinding (run `state-20261208-2345`) |
+| closed-loop waypoint, 27 copies | `Start-LiveRun.ps1` smoke run: 27 addresses discovered, `Walk-To.ps1` from (110.83, 137.56) to (90.83, 137.56), travelled **20.21 u in 2.03 s**, arrived 0.21 u inside 1.2, no manual focus (run `smoke2-20261208-233807`) |
+
+The odd-looking numbers in earlier runs are geometry, not the hook: the Tavern/Nexus is one
+scene (no second `[Scene]` line), and east of `x≈100, y≈135` is a wall — the controller's
+stuck watchdog is what turns that into a reported fact instead of a 20-second timeout.
+
+### 16.2 The defect: focus is an actuator input
+
+`DesktopInput.Update` only reads keys while the game owns the foreground; `darza.log` says
+`[Focus] Foreground taken by …: input gated` when it does not. The probe therefore held its
+steer key only while `GetForegroundWindow()` was its own process. In an agent session the
+DSH GUI takes the foreground between tool calls, so a later `Steer-Live.ps1` would:
+
+1. write `cmdAngle` and set `cmdSteer`, and
+2. never press the key, because the focus check failed — while `steerWrites` kept rising.
+
+That is why a run could report `writes=977` and `moved=0.00`: the writes were real, the key
+was not pressed, and nothing said so. **Fix, in `ControlThread`:** while (and only while)
+`cmdSteer` is set, if the game is not foreground, take the window back with
+`AttachThreadInput` + `SetForegroundWindow`; re-assert a fresh key-down on the refocus edge;
+publish `focus` and `held` in `drelayState`; add `focusguard` (default 1) to the ini and the
+same attempt to discovery's focus gates. The published fields make "did not move" say why.
+Measured after the fix: four headings, no manual focus, residuals at −0.0000.
+
+### 16.3 A second, quieter defect: the copy cap
+
+The discovery's candidate list is runtime-dependent — 3, 11, 17 and 27 addresses on four
+runs of the same 5.9.0 image. The frame writer only wrote `STEER_COPIES` (8) of them, and a write
+to a copy the integrator does not read is a **silent no-op**. The cap is now 64, every
+discovered copy is written, and `steerCopies` is published. (This is a latent defect, not
+the cause of §16.2's runs — the focus gate was enough to explain those — but it is exactly
+the kind of silent miss the calibration gate in N6 has to make loud.)
+
+### 16.4 New primitives
+
+| file | what it is |
+|---|---|
+| `hook/tools/agent/Walk-To.ps1` | closed-loop waypoint controller: read `playerX/Y`, steer at the target, `ARRIVED`/`TIMEOUT`/`STUCK`, key released in `finally` |
+| `hook/tools/agent/Start-LiveRun.ps1` | the operator capture: fresh ini, launch → world → inject, wait for discovery, print the task and the evidence paths, summarize on Enter |
+| `hook/tools/native/wire_projectiles.py` | a **validated** `Projectiles` (0x56) decoder: 5 379 of 5 391 relay frames walk exactly, 12 rejected (all the unreversed `AoeProjectile` bomb block) |
+
+### 16.5 What is next, and what needs the operator
+
+The wire decoder is the first half of N3's cheap path (§15.3): it proves the spawn record
+can be reconstructed from the same bytes the probe already taps. The next edit ports it
+into the DLL and publishes a `drelayProjectiles` ring, so a decision host can read spawns
+without parsing text. Enemies (`Update`, 0x01) are the larger decoder and come after.
+
+**What needs a human:** a projectile-rich capture. The agent can reach the Nexus but not
+walk into a dungeon and stand in fire for minutes. The operator command is:
+
+```powershell
+.\hook\tools\agent\Start-LiveRun.ps1 -Tag ambush -Seconds 1800
+# then: portal into a dungeon, take real projectile hits for 2–5 min, press Enter
+```
+
+That produces a probe log and points at the live `proxy\work\logs\events-*.jsonl`. With it
+the C++ port can be checked against the client at the same instant, and the trajectory
+questions in `WIRE-STATE-SPEC.md` §4 stop being hypothetical.

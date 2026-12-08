@@ -137,10 +137,19 @@ Read mask 115 / Write mask 110 agree), fields declared at `GameProjectile.cs:8-7
 | 5 | `SlotIndex` | u8 |
 | 6 | `Angle` | f32 |
 | 7-12 | damage block, in order | `Damage` varint(ushort), `DamageHealthPercent` f32, `ManaDamage` varint(ushort), `DamageManaPercent` f32, `BarrierDamage` varint(int), `DamageBarrierPercent` f32 |
-| 13-14 | `Amount`, `AngleGap` | u8; `AngleGap` is present **only when `Amount > 1`** (else 0) |
+| 13-14 | `Amount` (u8), `AngleGap` (**f32**) | `AngleGap` is present **only when `Amount > 1`** (else 0). **Correction, 2026-12-08:** this table first said `u8`; `GameProjectile.Read` reads `r.ReadFloat()` and 5 379 live frames only walk exactly with the float. See [wire_projectiles.py](../../../hook/tools/native/wire_projectiles.py) |
 | 15-20 | cosmetic/combat block, in order | `AffixType` varint(short), `TextureIndex` u8, `OwnerType` i16 LE, `SpriteIndex` u8, `CriticalHit` bool, `CriticalDamage` f32 |
 | 21 | proc block | `HasProcData` bool; if true: `HasProcAffixData` bool, then `ProcAffixType` i16 **or** `ProcItemType` i16, then `ProcType` u8, `ProcIndex` u8, `ProcProjIndex` u8 |
 | 22-24 | targeting block, in order | `IsRicochet` bool; `HasTargetPosition` bool then `TargetPosition` Point if true; `HasHomingTarget` bool then `HomingTargetId` varint if true |
+
+**Validated walk, 2026-12-08.** `hook/tools/native/wire_projectiles.py` decodes this table
+from the relay's own logged hex and accepts a frame only when the walk consumes the payload
+exactly (the same contract `UpdateScan.java` uses). Against
+`proxy/work/logs/relay-20261208-022116-600.log` it decoded **5 379 frames**, rejecting 12 —
+all of them the `AoeProjectile` bomb block below, which is not reversed. The one field the
+prose above got wrong was `AngleGap` (float, not u8); with that fixed the other 23 fields
+land byte-exact on every projectile. That script is the specification the in-process C++
+decoder should be ported from.
 
 `AoeProjectile` — exact order derived (`report-handlers.md:557-576`), fields at
 `AoeProjectile.cs:9-71`: `Target` Point, `OwnerId` varint, `OwnerType` varint(short), `ProjId`

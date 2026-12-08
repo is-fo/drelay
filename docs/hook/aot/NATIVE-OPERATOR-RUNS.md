@@ -24,6 +24,7 @@ transcript. Nothing writes into the game directory, and no run modifies a game f
 | **B — the wire** | what bytes does the client send, from what code | **scripted** (same script, run in a world, with the relay) |
 | **C — Gate 1** | does a foreign frame survive a collection (observed, not forced since §F13) | **scripted**: `Run-Gate1Probe.ps1` |
 | **D — N2, the player** | where the player is, without offsets | **scripted**: `Enter-World.ps1` + `StateProbe` (wire `Move`/`GmHealthUpdate`, behavioural `MoveAngle` scan) |
+| **E — projectiles** | can 0x56 spawns be captured and decoded from a real dungeon | **needs an operator**: `Start-LiveRun.ps1`, then take projectile hits |
 
 ---
 
@@ -329,10 +330,63 @@ reference numbers: frame site `0x2c60e5` at 58.9 Hz; Move 5/s; `Update` 5/s;
 `Projectiles` 2/s in an idle Nexus. The offline harness is `Test-StateProbe.ps1` (17
 checks).
 
-**What still needs an operator:** nothing for the probe itself. The game must be focused
+**What still needs an operator:** the probe itself needs none. The game must be focused
 while a heading is commanded (the probe holds a movement key, and the client gates input on
-focus); `Enter-World.ps1` focuses it before injecting. If the client is behind another
-window, the probe logs `steer skipped: ... not focused` instead of moving.
+focus). Since the fourth session the probe takes its own window back while `cmdSteer` is set
+(`focusguard=1`) and publishes `focus`/`held`, so an agent session that loses the foreground
+to the GUI no longer produces the old silent `moved=0.00`.
+
+---
+
+## E — the projectile capture (needs an operator, scripted 2026-12-08)
+
+**Question:** can the client's own plaintext `Projectiles` (0x56) frames be decoded from
+the same tap the probe already has, and do they describe the spawns the operator sees on
+screen? The offline half is answered: `hook/tools/native/wire_projectiles.py` walks 5 379 of
+5 391 frames from the 2026-12-08 relay log exactly (12 rejected: the unreversed
+`AoeProjectile` bomb block), after correcting `AngleGap` to a float in
+[`WIRE-STATE-SPEC.md`](WIRE-STATE-SPEC.md) §2.4. What it cannot answer offline is whether a
+**live** session's spawns line up with the client's own simulation and with damage.
+
+**The run.** One command starts everything and leaves the playing to the operator:
+
+```powershell
+.\hook\tools\agent\Start-LiveRun.ps1 -Tag ambush -Seconds 1800
+```
+
+It writes a fresh `bin\drelay-state.ini` (log under `hook\obj\native\ambush-<stamp>\`),
+launches the client, reaches a world, injects `DrelayState.dll`, and waits up to 90 s for
+`discover FOUND`. When it prints `LIVE RUN`, do this:
+
+1. walk through a portal into a dungeon with enemies;
+2. let enemies shoot you — **take real hits**, do not only kite out of range; a death is
+   fine;
+3. if the map allows it, stand in the open for 20–30 s in front of a shooter, so the
+   capture contains a clean spawn → flight → hit sequence;
+4. leave the client at any point and press Enter in the script's window.
+
+Do not run `Steer-Live.ps1` or `Walk-To.ps1` during the capture: they command movement and
+would confound "what the operator did" with "what the host did". The probe does not steer
+unless a host sets `cmdSteer`.
+
+**If it does not come up:** the script waits 90 s for `discover FOUND` and then throws with
+the probe log path. One of five smoke runs stopped writing the log inside the discovery
+scan and never finished, while the client stayed responsive; closing the client and rerunning
+worked, and the next run discovered **27** copies. If it repeats, keep the log — that hang is
+the only unexplained failure seen from this script, and it has not been reproduced.
+
+**What comes back.** The script prints:
+
+| path | what it is |
+|---|---|
+| `hook\obj\native\ambush-<stamp>\state.log` | the probe: snapshots, discovery, and the wire census/hex |
+| `proxy\work\logs\events-*.jsonl` (newest) | the relay's structured wire log for the same window — ground truth with timestamps |
+| `proxy\work\logs\relay-*.log` | the relay's raw console: every frame with hex, which is what the decoder eats |
+
+**Acceptance.** `python hook\tools\native\wire_projectiles.py <newest relay-*.log>` decodes
+the dungeon's frames with no rejects except the `AoeProjectile` bomb block, and the spawn
+count per second rises when the operator is under fire. The follow-on (next session) is the
+C++ port and a `drelayProjectiles` ring in the probe; the operator is not needed for that.
 
 ---
 
