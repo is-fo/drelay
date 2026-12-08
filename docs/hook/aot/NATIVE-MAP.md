@@ -7,7 +7,7 @@
 workbench, the launch question and the metadata) is answered and every number here is
 reproducible from one command; the N1 probe has flown — injected into the live
 game, 60 s of menu-state play, a 58.8 Hz frame cadence measured — and Gate 1's torture
-loop has been attempted and **failed on the forcing call** (GATE1 §F12/F13), so what
+loop has been attempted and it failed on the forcing call (GATE1 §F12/F13), so what
 remains is the observation series, not a forced one.** This is the forward map for
 [PLAN-NATIVE-HOOK.md](PLAN-NATIVE-HOOK.md); it records what has been *measured*,
 with the command that measured it, and nothing else. Where a spike has not run, the
