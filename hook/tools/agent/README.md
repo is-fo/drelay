@@ -17,6 +17,7 @@ it says what is proven, what is missing, and what to build next.
 | `Inject-Dll.ps1` | `LoadLibraryW` injection from **this shell's own token** (a thin wrapper over the module) | yes, N1 and Gate 1 harness loaded |
 | `Drelay.Inject.psm1` | the injection as a function (`Invoke-DllInjection`) so the run scripts can use it as `-Injector ps` without spawning anything | yes, both run scripts' self-tests |
 | `Read-Memory.ps1` | `ReadProcessMemory` primitive: dwords/qwords by RVA or VA, non-zero cells by default, loud on an unreadable address | yes, used to read the GC counters (GATE1 §F16) |
+| `Read-Projectiles.ps1` | reads the probe's `drelayProjectiles` spawn ring (last N spawns + counters); the event-queue half of the decision-host seam | yes: 12 live Nexus spawns, 0 rejected, amount/gap/owner fields plausible |
 
 `Read-Memory.ps1` is also the seed of the N2 reader: it is the same `OpenProcess` +
 `ReadProcessMemory` pair the player search needs, and it makes "readable but wrong" visible

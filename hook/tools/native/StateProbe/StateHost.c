@@ -187,6 +187,32 @@ static int BuildHealth(unsigned char* out, int maxHp, int hp)
     return 4 + (int)len;
 }
 
+// One real `Projectiles` (0x56) frame, copied byte for byte from the 5.9.0
+// relay capture at relay-20261208-022116-600.log line 671 (55-byte payload).
+// The offline Python decoder gives: x=117.8510 y=116.1129 angle=0.98419
+// owner=9683 start=40024 amount=1.  The probe's C++ walk must agree, which is
+// what "the Projectiles parser recovers the spawn" checks.
+static int BuildProjectiles(unsigned char* out)
+{
+    static const unsigned char payload[] =
+    {
+        0x56, 0x00, 0x00, 0x01, 0xb7, 0xb3, 0xeb, 0x42,
+        0xcf, 0x39, 0xe8, 0x42, 0x93, 0x97, 0x01, 0x98,
+        0xf1, 0x04, 0x00, 0x00, 0xd6, 0xf3, 0x7b, 0x3f,
+        0x2d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+        0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+    };
+    unsigned int len = (unsigned int)sizeof payload;
+    out[0] = (unsigned char)(len >> 24);
+    out[1] = (unsigned char)(len >> 16);
+    out[2] = (unsigned char)(len >> 8);
+    out[3] = (unsigned char)len;
+    memcpy(out + 4, payload, len);
+    return 4 + (int)len;
+}
+
 // The peer: accepts one connection and answers every read with a health frame.
 static DWORD WINAPI PeerThread(LPVOID param)
 {
@@ -205,6 +231,10 @@ static DWORD WINAPI PeerThread(LPVOID param)
         if (n <= 0) break;
         if (!g_run) break;
         len = BuildHealth(out, 120, (int)((g_ticks % 100) + 20));
+        send(peer, (const char*)out, len, 0);
+        /* one spawn per reply: the probe must walk 0x56 under the lock and
+           publish it without the state snapshot's cooperation */
+        len = BuildProjectiles(out);
         send(peer, (const char*)out, len, 0);
     }
     closesocket(peer);

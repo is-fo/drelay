@@ -345,8 +345,11 @@ the same tap the probe already has, and do they describe the spawns the operator
 screen? The offline half is answered: `hook/tools/native/wire_projectiles.py` walks 5 379 of
 5 391 frames from the 2026-12-08 relay log exactly (12 rejected: the unreversed
 `AoeProjectile` bomb block), after correcting `AngleGap` to a float in
-[`WIRE-STATE-SPEC.md`](WIRE-STATE-SPEC.md) §2.4. What it cannot answer offline is whether a
-**live** session's spawns line up with the client's own simulation and with damage.
+[`WIRE-STATE-SPEC.md`](WIRE-STATE-SPEC.md) §2.4. The in-process half is answered as well:
+the DLL now decodes 0x56 into the `drelayProjectiles` ring (a live Nexus run recorded 12
+spawns in 25 s, 0 rejected; `Test-StateProbe.ps1` pins a real frame, 20 checks green). What
+is left is the **dungeon**: whether spawns under real enemy fire line up with the client's
+own simulation, its timing, and the damage it takes.
 
 **The run.** One command starts everything and leaves the playing to the operator:
 
@@ -384,9 +387,11 @@ the only unexplained failure seen from this script, and it has not been reproduc
 | `proxy\work\logs\relay-*.log` | the relay's raw console: every frame with hex, which is what the decoder eats |
 
 **Acceptance.** `python hook\tools\native\wire_projectiles.py <newest relay-*.log>` decodes
-the dungeon's frames with no rejects except the `AoeProjectile` bomb block, and the spawn
-count per second rises when the operator is under fire. The follow-on (next session) is the
-C++ port and a `drelayProjectiles` ring in the probe; the operator is not needed for that.
+the dungeon's frames with no rejects except the `AoeProjectile` bomb block, the spawn count
+per second rises when the operator is under fire, and
+`.\hook\tools\agent\Read-Projectiles.ps1 -Last 20` shows the same spawns (position, angle,
+owner) the relay logged for that window. The next step after that is the decision host,
+which consumes the ring; no new decoder is needed for the dungeon.
 
 ---
 

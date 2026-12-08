@@ -114,14 +114,22 @@ candidate list is a silent no-op, which is why the count is now visible.
 - The wire accumulator is serialised: the synthetic host (and a real client) can call send from more than one thread, and an unsynchronised accumulator underflowed a frame length into a memmove of 0xFFFFFFFFFFFFFFFF. It was intermittent and looked like a probe fault; it is fixed, and the offline host now runs the discovery path 8/8 clean.
 - All IAT slots are restored on unload and the log says so.
 
-## Wire decoding, offline
+## Projectiles: the first world-state channel
 
-`Projectiles` (0x56) now has a validated offline decoder:
-[`../wire_projectiles.py`](../wire_projectiles.py) reads the relay's logged hex and walks
-`GameProjectiles` in the order of `WIRE-STATE-SPEC.md` §2.4, accepting a frame only when the
-walk consumes it exactly. Against the 2026-12-08 relay log it decoded **5 379 frames** and
-rejected 12 (all of them the unreversed `AoeProjectile` bomb block). That script is the
-specification for the in-process C++ port; the DLL does not decode 0x56 yet.
+`Projectiles` (0x56) is decoded **in the DLL** and published to a second shared block,
+`drelayProjectiles`, as a ring of 256 spawn records (position, angle, spread `amount`/`angleGap`,
+owner, startId, index, damage, flags). A frame is accepted only when the walk consumes it
+exactly and its aoe tail is empty; the 12 bomb-tail frames in the 2026-12-08 relay corpus are
+counted as rejected, everything else walks. The record layout is pinned by `static_assert` in
+`StateProbe.cpp` and read by
+[`../../agent/Read-Projectiles.ps1`](../../agent/Read-Projectiles.ps1).
+
+The offline reference is [`../wire_projectiles.py`](../wire_projectiles.py): it decoded
+**5 379 of 5 391** relay frames, and the one field the prose table got wrong (`AngleGap` is a
+float, not a u8) was corrected in `WIRE-STATE-SPEC.md`. `Test-StateProbe.ps1` pins one real
+5.9.0 frame (x=117.851, y=116.113, angle=0.98419) through the synthetic host, so the C++
+walk and the Python walk are the same walk. Live: 12 spawns in 25 s standing in the Nexus,
+0 rejected.
 
 ## What this does not do yet
 
@@ -131,14 +139,12 @@ specification for the in-process C++ port; the DLL does not decode 0x56 yet.
 - **Steer while another window is foreground.** It now takes its own window back while a
   host is steering (`focusguard`), but it still needs the *game* to be the foreground
   process when the key is read; see §"two discoveries" for the unfocused follow-up.
-- **Decode 0x56 in-process.** The offline decoder is validated; the C++ port and a
-  projectile ring in shared memory are the next edit.
 - **Run the dodge solver.** That is the decision host, which this probe's shared block is
   the seam for.
 
 ## Offline test
 
 ```powershell
-.\Test-StateProbe.ps1     # 17 checks: framing, parsers, frame band, four-phase scan,
-                          # Moving-byte offset, slot restore.  No game needed.
+.\Test-StateProbe.ps1     # 20 checks: framing, parsers (Move/HealthUpdate/Projectiles),
+                          # frame band, four-phase scan, Moving-byte offset, slot restore.
 ```

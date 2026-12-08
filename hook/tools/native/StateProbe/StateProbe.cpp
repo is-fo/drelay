@@ -135,6 +135,52 @@ static volatile LONG   g_wireLockReady = 0;
 #define FRAME_MAX 65536
 
 // ---------------------------------------------------------------------------
+//  Projectile spawns.  `Projectiles` (0x56) is the only packet that carries a
+//  projectile's spawn; the client re-simulates the flight locally (WIRE-STATE-
+//  SPEC.md).  The field order below is the one validated offline by
+//  hook/tools/native/wire_projectiles.py against 5 379 relay frames; the only
+//  deviation from the first prose table is AngleGap, which is a float.
+//
+//  Spawns go into a separate read-only ring (`drelayProjectiles`) rather than
+//  the state block: a host consumes them like an event queue, and a record that
+//  is overwritten is older than the dodge's horizon anyway.
+// ---------------------------------------------------------------------------
+#define PROJ_RECORDS 256
+typedef struct
+{
+    unsigned long long qpc;
+    float x, y, angle, angleGap, criticalDamage;
+    float damageHealthPct, damageManaPct, damageBarrierPct;
+    int   ownerId, startId, ownerType, homingTargetId;
+    int   damage, manaDamage, barrierDamage;
+    unsigned int flags;        // 1 proc, 2 ricochet, 4 target position, 8 homing, 16 crit
+    unsigned char index, slotIndex, amount, textureIndex, spriteIndex;
+} ProjRec;
+
+typedef struct
+{
+    unsigned int magic, version, pid;
+    volatile long long head;       // number of records ever written
+    volatile long long count;      // spawns published (== head unless it wrapped)
+    volatile long long frames;     // 0x56 frames that walked exactly
+    volatile long long rejected;   // 0x56 frames that did not
+    ProjRec rec[PROJ_RECORDS];
+} ProjShared;
+
+#define PROJ_NAME  "drelayProjectiles"
+#define PROJ_MAGIC 0x44525052u     // "DRPR"
+static_assert(sizeof(ProjRec) == 80, "ProjRec layout is read by hosts; see Read-Projectiles.ps1");
+static_assert(sizeof(ProjShared) == 48 + 80 * PROJ_RECORDS, "ProjShared header is 48 bytes");
+static ProjShared* g_proj = NULL;
+static HANDLE      g_projMap = NULL;
+static volatile LONG64 g_projFrames = 0;
+static volatile LONG64 g_projCount = 0;
+static volatile LONG64 g_projRejected = 0;
+static volatile float  g_lastProjX = 0.0f;
+static volatile float  g_lastProjY = 0.0f;
+static volatile float  g_lastProjAngle = 0.0f;
+
+// ---------------------------------------------------------------------------
 //  State.
 // ---------------------------------------------------------------------------
 static volatile LONG   g_running = 0;
@@ -409,11 +455,13 @@ static LONG ReadVarint(const unsigned char** pp, const unsigned char* end)
     const unsigned char* p = *pp;
     LONG result;
     int shift = 6;
+    int signBit;
     unsigned char b;
 
     if (p >= end) return 0;
     b = *p++;
     result = (LONG)(b & 0x3F);
+    signBit = (b & 0x40) != 0;   // the sign lives in the FIRST byte, not the last
     while (b & 0x80)
     {
         if (p >= end) break;
@@ -423,7 +471,7 @@ static LONG ReadVarint(const unsigned char** pp, const unsigned char* end)
         if (shift > 63) break;
     }
     *pp = p;
-    return (b & 0x40) ? -result : result;
+    return signBit ? -result : result;
 }
 
 static void RingPush(Ring* r, const unsigned char* frame, unsigned int len)
@@ -447,6 +495,174 @@ static void RingPush(Ring* r, const unsigned char* frame, unsigned int len)
     InterlockedExchange(&r->head, i + 1);
     InterlockedIncrement64(&r->frames);
     InterlockedExchangeAdd64(&r->bytes, (LONGLONG)len);
+}
+
+// Bounds-checked reader for one 0x56 payload.  A short read clears `ok`; the
+// frame is then discarded whole, the same contract the client's own walkers
+// use (a partial decode would desynchronise every later field).
+typedef struct
+{
+    const unsigned char* p;
+    const unsigned char* end;
+    int ok;
+} ProjReader;
+
+static unsigned char PrU8(ProjReader* r)
+{
+    if (r->p >= r->end) { r->ok = 0; return 0; }
+    return *r->p++;
+}
+
+static short PrI16(ProjReader* r)
+{
+    unsigned short v;
+    if (r->end - r->p < 2) { r->ok = 0; return 0; }
+    memcpy(&v, r->p, 2);
+    r->p += 2;
+    return (short)v;
+}
+
+static float PrF32(ProjReader* r)
+{
+    float v = 0.0f;
+    if (r->end - r->p < 4) { r->ok = 0; return 0.0f; }
+    memcpy(&v, r->p, 4);
+    r->p += 4;
+    return v;
+}
+
+static int PrBool(ProjReader* r)
+{
+    return PrU8(r) == 1;
+}
+
+static LONG PrVarint(ProjReader* r)
+{
+    LONG v;
+    if (r->p >= r->end) { r->ok = 0; return 0; }
+    v = ReadVarint(&r->p, r->end);
+    return v;
+}
+
+// One GameProjectile, in the order of WIRE-STATE-SPEC.md section 2.4.  The
+// damage block is read (it is part of the walk) but only the raw damage value
+// and percentages are published; the dodge needs the position and angle.
+static int ReadProjectile(ProjReader* r, ProjRec* out)
+{
+    memset(out, 0, sizeof *out);
+    out->x = PrF32(r);
+    out->y = PrF32(r);
+    out->ownerId = PrVarint(r);
+    out->startId = PrVarint(r);
+    out->index = PrU8(r);
+    out->slotIndex = PrU8(r);
+    out->angle = PrF32(r);
+    out->damage = PrVarint(r);
+    out->damageHealthPct = PrF32(r);
+    out->manaDamage = PrVarint(r);
+    out->damageManaPct = PrF32(r);
+    out->barrierDamage = PrVarint(r);
+    out->damageBarrierPct = PrF32(r);
+    out->amount = PrU8(r);
+    if (out->amount > 1) out->angleGap = PrF32(r);   // float, not u8
+    (void)PrVarint(r);                               // AffixType
+    out->textureIndex = PrU8(r);
+    out->ownerType = PrI16(r);
+    out->spriteIndex = PrU8(r);
+    if (PrBool(r)) out->flags |= 16u;                // CriticalHit
+    out->criticalDamage = PrF32(r);
+    if (PrBool(r))                                   // HasProcData
+    {
+        out->flags |= 1u;
+        if (PrBool(r)) (void)PrI16(r);               // ProcAffixType
+        else           (void)PrI16(r);               // ProcItemType
+        (void)PrU8(r);                               // ProcType
+        (void)PrU8(r);                               // ProcIndex
+        (void)PrU8(r);                               // ProcProjIndex
+    }
+    if (PrBool(r)) out->flags |= 2u;                 // IsRicochet
+    if (PrBool(r))                                   // HasTargetPosition
+    {
+        out->flags |= 4u;
+        (void)PrF32(r); (void)PrF32(r);
+    }
+    if (PrBool(r))                                   // HasHomingTarget
+    {
+        out->flags |= 8u;
+        out->homingTargetId = PrVarint(r);
+    }
+    return r->ok;
+}
+
+static void RejectProjectileFrame(void)
+{
+    InterlockedIncrement64(&g_projRejected);
+    if (g_proj) InterlockedIncrement64(&g_proj->rejected);
+}
+
+static void PushProjectile(const ProjRec* rec)
+{
+    ProjShared* s = g_proj;
+    long long i;
+    if (!s) return;
+    i = s->head;
+    memcpy(&s->rec[i % PROJ_RECORDS], rec, sizeof(ProjRec));   // one producer: under g_wireLock
+    InterlockedIncrement64(&s->head);
+    InterlockedIncrement64(&s->count);
+    InterlockedIncrement64(&g_projCount);
+    g_lastProjX = rec->x;
+    g_lastProjY = rec->y;
+    g_lastProjAngle = rec->angle;
+}
+
+// Parse one `Projectiles` payload (starts at the 2-byte packet id).  Accept the
+// frame only when the walk consumes it exactly and the aoe tail is empty: an
+// AoeProjectile with bomb data cannot be walked yet, and a half-decoded tail
+// would be worse than a counted rejection.
+static void ParseProjectiles(const unsigned char* payload, unsigned int plen)
+{
+    ProjReader r;
+    ProjRec batch[64];
+    int count, i;
+    LARGE_INTEGER q;
+
+    r.p = payload + 2;
+    r.end = payload + plen;
+    r.ok = 1;
+    (void)PrVarint(&r);              // ProjectilesId (batch id, echoed by the ack)
+    count = (int)PrVarint(&r);
+    if (!r.ok || count < 0 || count > (int)(sizeof batch / sizeof batch[0]))
+    {
+        RejectProjectileFrame();
+        return;
+    }
+    for (i = 0; i < count; i++)
+    {
+        if (!ReadProjectile(&r, &batch[i]))
+        {
+            RejectProjectileFrame();
+            return;
+        }
+    }
+    if (!r.ok || (int)PrVarint(&r) != 0)    // aoe count: nothing we can walk yet
+    {
+        RejectProjectileFrame();
+        return;
+    }
+    if (r.p != r.end)
+    {
+        RejectProjectileFrame();
+        return;
+    }
+
+    QueryPerformanceCounter(&q);
+    for (i = 0; i < count; i++)
+    {
+        batch[i].qpc = (unsigned long long)q.QuadPart;
+        PushProjectile(&batch[i]);
+    }
+    InterlockedIncrement64(&g_projFrames);
+    if (g_proj) InterlockedIncrement64(&g_proj->frames);
 }
 
 // Parse one complete frame: census + the two packets the dodge needs immediately.
@@ -484,6 +700,10 @@ static void OnFrame(const char* dir, const unsigned char* frame, unsigned int le
         const unsigned char* end = frame + len;
         g_maxHealth = ReadVarint(&p, end);
         g_health = ReadVarint(&p, end);
+    }
+    else if (_stricmp(dir, "R") == 0 && id == 0x56)
+    {
+        ParseProjectiles(payload, len - 4);
     }
 }
 
@@ -743,6 +963,9 @@ static void Snapshot(double elapsed, double interval)
     LogFmt("player x=%.4f y=%.4f moves=%lld health=%ld/%ld\n",
            (double)g_playerX, (double)g_playerY,
            (long long)g_moveSeq, (long)g_health, (long)g_maxHealth);
+    LogFmt("projectiles frames=%lld spawns=%lld rejected=%lld last=(%.2f,%.2f) angle=%.3f\n",
+           (long long)g_projFrames, (long long)g_projCount, (long long)g_projRejected,
+           (double)g_lastProjX, (double)g_lastProjY, (double)g_lastProjAngle);
     LogFmt("discover state=%ld moveangle=0x%llx moving=0x%llx candidates=%ld "
            "steer state=%ld writes=%lld copies=%ld focus=%ld held=%ld angle=%.5f\n",
            (long)g_discoverState, g_moveAngleAddr, g_movingAddr,
@@ -2121,6 +2344,19 @@ static void Start(void)
     if (g_map) g_shared = (Shared*)MapViewOfFile(g_map, FILE_MAP_ALL_ACCESS, 0, 0, 0);
     if (g_shared) ZeroMemory(g_shared, sizeof(Shared));
 
+    // The projectile ring is a second mapping on purpose: a host consumes it as
+    // an event queue and must not have to walk the state struct's layout.
+    g_projMap = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0,
+                                   (DWORD)sizeof(ProjShared), PROJ_NAME);
+    if (g_projMap) g_proj = (ProjShared*)MapViewOfFile(g_projMap, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+    if (g_proj)
+    {
+        ZeroMemory(g_proj, sizeof(ProjShared));
+        g_proj->magic = PROJ_MAGIC;
+        g_proj->version = 1;
+        g_proj->pid = (unsigned int)GetCurrentProcessId();
+    }
+
     InitializeCriticalSection(&g_wireLock);
     InterlockedExchange(&g_wireLockReady, 1);
     g_running = 1;
@@ -2160,6 +2396,8 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
         g_log = INVALID_HANDLE_VALUE;
         if (g_shared) { UnmapViewOfFile(g_shared); g_shared = NULL; }
         if (g_map) { CloseHandle(g_map); g_map = NULL; }
+        if (g_proj) { UnmapViewOfFile(g_proj); g_proj = NULL; }
+        if (g_projMap) { CloseHandle(g_projMap); g_projMap = NULL; }
     }
     return TRUE;
 }

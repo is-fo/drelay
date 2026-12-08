@@ -761,17 +761,26 @@ the kind of silent miss the calibration gate in N6 has to make loud.)
 |---|---|
 | `hook/tools/agent/Walk-To.ps1` | closed-loop waypoint controller: read `playerX/Y`, steer at the target, `ARRIVED`/`TIMEOUT`/`STUCK`, key released in `finally` |
 | `hook/tools/agent/Start-LiveRun.ps1` | the operator capture: fresh ini, launch → world → inject, wait for discovery, print the task and the evidence paths, summarize on Enter |
-| `hook/tools/native/wire_projectiles.py` | a **validated** `Projectiles` (0x56) decoder: 5 379 of 5 391 relay frames walk exactly, 12 rejected (all the unreversed `AoeProjectile` bomb block) |
+| `hook/tools/native/wire_projectiles.py` | a **validated** `Projectiles` (0x56) decoder: 5 379 of 5 391 relay frames walk exactly, 12 rejected (all the unreversed `AoeProjectile` bomb block). Ported to the DLL in the same session (§16.5) |
+| `hook/tools/agent/Read-Projectiles.ps1` | reads the probe's `drelayProjectiles` spawn ring: counters plus the last N spawns |
 
-### 16.5 What is next, and what needs the operator
+### 16.5 The projectile ring, and what is next
 
-The wire decoder is the first half of N3's cheap path (§15.3): it proves the spawn record
-can be reconstructed from the same bytes the probe already taps. The next edit ports it
-into the DLL and publishes a `drelayProjectiles` ring, so a decision host can read spawns
-without parsing text. Enemies (`Update`, 0x01) are the larger decoder and come after.
+The wire decoder went into the DLL in the same session: `ParseProjectiles` walks 0x56 in the
+recv hook (bounds-checked, exact-consumption contract, `AngleGap` as f32) and publishes
+`drelayProjectiles`, a 256-record ring of spawns — position, angle, spread `amount`/`angleGap`,
+owner/startId/index, damage and flags. Three proofs:
 
-**What needs a human:** a projectile-rich capture. The agent can reach the Nexus but not
-walk into a dungeon and stand in fire for minutes. The operator command is:
+- `Test-StateProbe.ps1` now has **20 checks** and pins one real 5.9.0 frame through the
+  synthetic host; the C++ walk recovers x=117.851, y=116.113, angle=0.98419, 0 rejected.
+- A live Nexus run decoded **12 spawns in 25 s, 0 rejected**; the records include a
+  `amount=8, angleGap=45` spread shot and plausible owner types.
+- The Python decoder remains the specification and the corpus check (5 379/5 391).
+
+What is left on this axis: the decision host that *consumes* the ring (it is an event queue,
+not a state snapshot), and enemies — `Update` (0x01) is the larger walk and the next decoder.
+**What still needs a human:** the dungeon half. The agent can reach the Nexus and stand in it;
+it cannot clear a portal and stand in fire. The operator run is:
 
 ```powershell
 .\hook\tools\agent\Start-LiveRun.ps1 -Tag ambush -Seconds 1800
@@ -779,5 +788,5 @@ walk into a dungeon and stand in fire for minutes. The operator command is:
 ```
 
 That produces a probe log and points at the live `proxy\work\logs\events-*.jsonl`. With it
-the C++ port can be checked against the client at the same instant, and the trajectory
-questions in `WIRE-STATE-SPEC.md` §4 stop being hypothetical.
+the ring can be checked against the client's own spawn timing and damage in the same instant,
+and the trajectory questions in `WIRE-STATE-SPEC.md` §4 stop being hypothetical.

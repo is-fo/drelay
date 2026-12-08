@@ -1,10 +1,11 @@
 # Test-StateProbe.ps1 -- DrelayState.dll, checked without the game.
 #
 # WHAT THIS PROVES: the IAT walk finds QPC and send/recv by NAME and by ORDINAL;
-# the Telepathy accumulator reassembles frames and the Move/HealthUpdate parsers
-# read the right bytes; the frame filter counts a 60 Hz tick; the four-phase
-# differential scan finds a MoveAngle field and the Moving byte in a host-owned
-# fake input object whose layout the probe is not told; every IAT slot is
+# the Telepathy accumulator reassembles frames and the Move/HealthUpdate/Projectiles
+# parsers read the right bytes (the Projectiles frame is a real 5.9.0 capture, so the
+# C++ walk is pinned to the offline decoder); the frame filter counts a 60 Hz tick;
+# the four-phase differential scan finds a MoveAngle field and the Moving byte in a
+# host-owned fake input object whose layout the probe is not told; every IAT slot is
 # restored on unload.
 #
 # WHAT IT DOES NOT PROVE: anything about the game.  The MoveAngle layout this
@@ -67,6 +68,16 @@ $playerLine = $text | Select-String -Pattern 'player x=([-0-9.]+) y=([-0-9.]+) m
 Check 'the Move parser recovers the player position' ($playerLine -and [math]::Abs([double]$playerLine.Matches[0].Groups[1].Value) -gt 1) $(if ($playerLine) { "x=$($playerLine.Matches[0].Groups[1].Value)" } else { '' })
 Check 'the HealthUpdate parser recovers max health' ($playerLine -and [int]$playerLine.Matches[0].Groups[5].Value -gt 0) $(if ($playerLine) { "max=$($playerLine.Matches[0].Groups[5].Value)" } else { '' })
 Check 'health never exceeds max health' ($playerLine -and [int]$playerLine.Matches[0].Groups[4].Value -le [int]$playerLine.Matches[0].Groups[5].Value)
+
+$projLine = $text | Select-String -Pattern 'projectiles frames=(\d+) spawns=(\d+) rejected=(\d+) last=\(([-0-9.]+),([-0-9.]+)\) angle=([-0-9.]+)' | Select-Object -Last 1
+Check 'a Projectiles frame is decoded from recv()' ($projLine -and [int]$projLine.Matches[0].Groups[1].Value -gt 0) $(if ($projLine) { "$($projLine.Matches[0].Groups[1].Value) frames" } else { '' })
+Check 'the Projectiles parser recovers the spawn position' (
+    $projLine -and
+    [math]::Abs([double]$projLine.Matches[0].Groups[4].Value - 117.851) -lt 0.01 -and
+    [math]::Abs([double]$projLine.Matches[0].Groups[5].Value - 116.113) -lt 0.01 -and
+    [math]::Abs([double]$projLine.Matches[0].Groups[6].Value - 0.98419) -lt 0.001
+) $(if ($projLine) { "x=$($projLine.Matches[0].Groups[4].Value) y=$($projLine.Matches[0].Groups[5].Value) angle=$($projLine.Matches[0].Groups[6].Value)" } else { '' })
+Check 'no Projectiles frame is rejected' ($projLine -and [int]$projLine.Matches[0].Groups[3].Value -eq 0) $(if ($projLine) { "$($projLine.Matches[0].Groups[3].Value) rejected" } else { '' })
 
 $cand = $text | Select-String -Pattern 'discover candidates after phase 4: (\d+)' | Select-Object -Last 1
 Check 'the four-phase scan leaves exactly one candidate' ($cand -and [int]$cand.Matches[0].Groups[1].Value -eq 1) $(if ($cand) { $cand.Matches[0].Groups[1].Value + ' candidates' } else { '' })
