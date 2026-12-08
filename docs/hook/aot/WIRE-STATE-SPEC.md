@@ -230,12 +230,22 @@ re-derived here and is not needed for a first dodge (ally effects cannot hit the
 | 6 | `Shoot` | `Position` Point → `Angle` f32 → `Time` varint → `BulletId` varint(ushort) → `BulletIndex` u8 (derived both directions, `report-handlers.md:62, 583-586`) | the local player's own shots, to exclude from threats and attribute to `StartId` |
 | 64 | `ProjectilesAck` | `ProjectileId` varint → `Time` varint → `Position` Point (`GmProjectilesAck.cs:55-89`; `report-handlers.md:578-581`) | the client's own position/clock when it processed each batch — a free calibration sample (risk 7) |
 | 83 | `UpdateAck` | `UpdateId` varint → `Time` varint (`GmUpdateAck.cs:15-25`) | the previous tick's client clock, i.e. a per-tick age anchor |
+| 102 | `ProjHit` (`GmHit`) | `Time` varint → `ProjectileId` varint → `ObjectId` varint → `PlayerProj` bool — **derived 2026-12-09** from `GmHit.Read` and confirmed by joining 34 live hits to their spawns | **the hit ground truth.** `ProjectileId` is the spawn's `StartId + bulletIndex`, so a hit joins its spawn exactly (`hook/tools/native/hit_join.py`); `PlayerProj == false` is an enemy projectile hitting the local player. The client only sends it for hits on the local object, so it carries the flight time the wire otherwise lacks |
 
 `ProjectilesAck` is the only positional ground truth the server gets about the client
 (`World.cs:10989-10994`) — which is why it exists at all. `PlayerLaser` (272) / `PlayerSweep` (278)
 are the client's own casts and carry no additional world state.
 
 ---
+
+**The spawn→hit join, measured 2026-12-09.** `hook/tools/native/hit_join.py` reads a
+probe log's `spawn` lines and a relay log's `ProjHit` lines, and matches by `ProjectileId`.
+On the `hits-20261209-003744` capture (a dungeon, operator standing in fire): 383 spawns,
+94 `ProjHit` packets, 36 of them enemy projectiles, **34 joined**. Flight time
+0.13–3.61 s (p50 **0.54 s**), spawn→player distance 0.94–16.27 u (p50 5.5), average speed
+**4.1–19.1 u/s (p50 10.4)**; owner type 1136 is the slow one (p50 4.8 u/s). This is the
+first speed measurement the dodge has ever had from the wire, and it is why the hit packet
+matters more than a trajectory model for the first version.
 
 ## 3. GmUpdate stat ids that matter (ordinal = numeric id)
 

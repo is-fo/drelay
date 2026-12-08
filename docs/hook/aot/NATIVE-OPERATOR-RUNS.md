@@ -398,6 +398,14 @@ spawns / 45 rejected**, every rejection an aoe tail (now skipped instead; see th
 5/10/20 degrees — a real threat-set corpus. HP stayed 669–698, so this one is ammunition for
 the solver, not a hit-timing corpus.
 
+**Hits run (2026-12-09 00:37, `hits-20261209-003744`).** The operator stood in fire, as
+asked. The capture was still open when it was joined, and the first pass matched **34
+enemy-projectile hits** to their spawns through `ProjHit`'s `ProjectileId`: flight
+**0.13–3.61 s (p50 0.54)**, spawn→player distance 0.94–16.27 u, average speed
+**4.1–19.1 u/s (p50 10.4)**. That is the first measured projectile-speed distribution, and
+it says the dodge has about half a second from spawn to impact in this dungeon — the number
+the solver work was missing.
+
 **What comes back.** The script prints:
 
 | path | what it is |

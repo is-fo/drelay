@@ -783,6 +783,10 @@ owner/startId/index, damage and flags. Three proofs:
   45 rejected**, every rejection an aoe tail. The DLL now publishes the normal projectiles
   from those frames and logs `AOE-SKIP` instead of discarding them, and each spawn line
   carries the player's position at spawn time.
+- `hook/tools/native/hit_join.py` closes the loop the wire was missing: `ProjHit` (0x66) carries
+  `ProjectileId = StartId + bulletIndex`, so it joins a hit to its spawn exactly. The hits capture
+  gave **34 matched enemy hits**: flight p50 **0.54 s**, average speed p50 **10.4 u/s**
+  (range 4.1–19.1), which is the first measured dodge input that did not require a trajectory model.
 - The Python decoder remains the specification and the corpus check (6 654/6 697).
 
 What is left on this axis: the decision host that *consumes* the ring (it is an event queue,

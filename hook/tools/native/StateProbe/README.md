@@ -139,6 +139,11 @@ as one durable line — `spawn t=HH:MM:SS.mmm owner=... pos=(x,y) angle=... amou
 and a rejected frame logs its reason. The ring is in-memory and dies with the client; a
 capture whose records matter must have the lines.
 
+The other half of a capture is the hit: `ProjHit` (0x66, client→server) names the
+`ProjectileId`, which is the spawn's `StartId + bulletIndex`. The committed joiner
+[`../hit_join.py`](../hit_join.py) matches the two and reports flight time, distance and
+average speed — the first calibrated projectile-speed input the wire can give.
+
 ## What this does not do yet
 
 - **Read enemies/projectiles from memory.** The wire carries spawns and updates (see
