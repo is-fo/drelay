@@ -802,3 +802,7 @@ it cannot clear a portal and stand in fire. The operator run is:
 That produces a probe log and points at the live `proxy\work\logs\events-*.jsonl`. With it
 the ring can be checked against the client's own spawn timing and damage in the same instant,
 and the trajectory questions in `WIRE-STATE-SPEC.md` §4 stop being hypothetical.
+
+**Next session:** the merge of `feat/aot-direct-call` (`fd734d9`), the measured speed/flight
+numbers, and the first live-dodge design are in
+[`HANDOFF-20261209-AOT-MERGE-AND-DODGE.md`](HANDOFF-20261209-AOT-MERGE-AND-DODGE.md).

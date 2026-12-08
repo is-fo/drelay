@@ -57,7 +57,8 @@ no startup hook, and no address that survives a game update.
 | [NATIVE-MAP.md](aot/NATIVE-MAP.md) | the image **as measured**: `.pdata`, the AOT metadata blob and its type graph, the RTR sections, launch and injection, the frame probe |
 | [NATIVE-OPERATOR-RUNS.md](aot/NATIVE-OPERATOR-RUNS.md) | one section per live run: the command, what to do while it runs, how to read what comes back |
 | [GATE1-GC-ROUTE.md](aot/GATE1-GC-ROUTE.md) | **Gate 1's prerequisite**: how a collection gets forced, why forcing is dead in this image, and how it gets counted instead |
-| [HANDOFF-AGENT-HOOK-DEV.md](aot/HANDOFF-AGENT-HOOK-DEV.md) | the operations handoff for an autonomous agent — the harness permission model, the client's own log as a state channel, the build order. **§15 is the current state and supersedes earlier sections** |
+| [HANDOFF-AGENT-HOOK-DEV.md](aot/HANDOFF-AGENT-HOOK-DEV.md) | the operations handoff for an autonomous agent — the harness permission model, the client's own log as a state channel, the build order. **§15–§16 are the current state and supersede earlier sections** |
+| [HANDOFF-20261209-AOT-MERGE-AND-DODGE.md](aot/HANDOFF-20261209-AOT-MERGE-AND-DODGE.md) | **the session handoff and the next work order**: what the probe can do after the `0x56`/`ProjHit` work, the measured projectile speeds and flight times, how to merge `feat/aot-direct-call` (`fd734d9`), and the design for the first live dodge |
 | [INPUT-ACTUATION-SPEC.md](aot/INPUT-ACTUATION-SPEC.md) | what the client's movement law consumes, where the fields live, and the conditions under which a write survives |
 | [WIRE-STATE-SPEC.md](aot/WIRE-STATE-SPEC.md) | what the wire actually carries, and what the client re-simulates from it — the boundary the dodge has to respect |
 
