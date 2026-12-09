@@ -111,10 +111,19 @@ Check 'the Projectile MethodTable is learned from wire spawns' ($null -ne $learn
 
 $bul = $wt | Select-String -Pattern 'projmem bullets n=(\d+) first=\(([-0-9.]+),([-0-9.]+)\) vel=\(([-0-9.]+),([-0-9.]+)\)'
 Check 'a live bullet is published with its position' ($null -ne $bul) $(if ($bul) { $bul.Line.Trim() } else { '' })
+Check 'the first-bullet line reports the candidate node id (+0x15C)' `
+    (($wt | Select-String -Pattern 'projmem bullets n=\d+ .*ids=0x[0-9a-f,]+').Count -gt 0)
+# The first bullet of the first frame has no previous position yet, so the
+# measured velocity comes from the `vel ok` line (a real sample, not rec[0]).
+$vel = $wt | Select-String -Pattern 'projmem vel ok n=(\d+) at=\(([-0-9.]+),([-0-9.]+)\) vel=\(([-0-9.]+),([-0-9.]+)\)'
+Check 'a velocity is measured from two consecutive positions' ($null -ne $vel) $(if ($vel) { $vel.Line.Trim() } else { '' })
 Check 'the measured velocity matches the host''s 8,3 u/s bullet' `
-    ($bul -and [math]::Abs([double]$bul.Matches[0].Groups[4].Value - 8) -lt 1 -and `
-             [math]::Abs([double]$bul.Matches[0].Groups[5].Value - 3) -lt 1) `
-    $(if ($bul) { "vel=($($bul.Matches[0].Groups[4].Value),$($bul.Matches[0].Groups[5].Value))" } else { '' })
+    ($vel -and [int]$vel.Matches[0].Groups[1].Value -ge 1 -and `
+             [math]::Abs([double]$vel.Matches[0].Groups[4].Value - 8) -lt 1 -and `
+             [math]::Abs([double]$vel.Matches[0].Groups[5].Value - 3) -lt 1) `
+    $(if ($vel) { "vel=($($vel.Matches[0].Groups[4].Value),$($vel.Matches[0].Groups[5].Value))" } else { '' })
+Check 'every published bullet carries its velocity in the snapshot' `
+    (($wt | Select-String -Pattern 'projmem state=2 .*count=([1-9]\d*) vel=([1-9]\d*)').Count -gt 0)
 Check 'the walk is armed (state=2) and publishes a non-zero count' `
     (($wt | Select-String -Pattern 'projmem state=2 mt=0x[0-9a-f]+ count=[1-9]').Count -gt 0)
 
@@ -130,6 +139,55 @@ $npt = if (Test-Path -LiteralPath $npLog) { Get-Content -LiteralPath $npLog } el
 $npFound = $npt | Select-String -Pattern 'projfind FOUND .*playeridx=-1' | Select-Object -Last 1
 Check 'the layer is still found when World.Player is not in it' ($null -ne $npFound) $(if ($npFound) { $npFound.Line.Trim() } else { '' })
 Check 'that fallback used the position witness (posmatch>=0)' (($npt | Select-String -Pattern 'posmatch=[0-9]+').Count -gt 0)
+
+# A zone change: the client hands the movement integrator a NEW World object and
+# frees the old one.  Run 3 latched the first pointer and went blind for the rest
+# of the session.  The host drives the walk from a real detour (HostIntegrator is
+# hooked exactly like the client's integrator) and swaps the world after the
+# MethodTable has been learned.
+Write-Host "`nprojectile memory walk, zone change (a new World object):`n"
+$zsLog = Join-Path $outDir 'world-zoneswap.log'
+if (Test-Path -LiteralPath $zsLog) { Remove-Item -LiteralPath $zsLog -Force }
+$env:SH_WORLDHOOK = '1'
+$env:SH_WORLDSWAP = '1'
+$zs = Start-Process -FilePath $hostExe -ArgumentList @('--world', $dll, $zsLog, '18') -PassThru -Wait -NoNewWindow
+Remove-Item Env:\SH_WORLDHOOK -ErrorAction SilentlyContinue
+Remove-Item Env:\SH_WORLDSWAP -ErrorAction SilentlyContinue
+$zst = if (Test-Path -LiteralPath $zsLog) { Get-Content -LiteralPath $zsLog } else { @() }
+
+Check 'the world host exits 0 after a zone change' ($zs.ExitCode -eq 0) "exit $($zs.ExitCode)"
+$hookLine = $zst | Select-String -Pattern 'hook: integrator 0x[0-9a-f]+ hooked' | Select-Object -First 1
+Check 'the walk is driven by the integrator detour, as in the game' ($null -ne $hookLine) $(if ($hookLine) { $hookLine.Line.Trim() } else { '' })
+$wc = $zst | Select-String -Pattern 'projmem world changed 0x([0-9a-f]+) -> 0x([0-9a-f]+) \(state=(\d+) layeroff=0x([0-9a-f]+)'
+Check 'a replaced World pointer is noticed' ($null -ne $wc) $(if ($wc) { $wc.Line.Trim() } else { '' })
+Check 'the change is to a different object, with the layer offset reused' `
+    ($wc -and $wc.Matches[0].Groups[1].Value -ne $wc.Matches[0].Groups[2].Value -and `
+             $wc.Matches[0].Groups[3].Value -eq '2' -and $wc.Matches[0].Groups[4].Value -eq '400')
+Check 'the old World is not scanned after the change (no "is not an object")' `
+    (($zst | Select-String -SimpleMatch 'is not an object').Count -eq 0)
+$after = @()
+if ($wc) { $after = $zst[(($zst.IndexOf($wc.Line)) + 1)..($zst.Count - 1)] }
+$rearmed = $after | Select-String -Pattern 'projmem state=2 mt=0x[0-9a-f]+ count=[1-9] vel=[1-9]' | Select-Object -Last 1
+Check 'the walk re-arms in the new zone with a measured velocity' ($null -ne $rearmed) $(if ($rearmed) { $rearmed.Line.Trim() } else { '' })
+
+# The negative control for the velocity evidence: bullets that never move must be
+# reported as `vel=0` with a `projmem vel NONE` line naming the reason, instead of
+# printing nothing (which is what run 3's log looked like).
+Write-Host "`nprojectile memory walk, bullets that never move:`n"
+$frLog = Join-Path $outDir 'world-frozen.log'
+if (Test-Path -LiteralPath $frLog) { Remove-Item -LiteralPath $frLog -Force }
+$env:SH_WORLDHOOK = '1'
+$env:SH_FROZEN = '1'
+$fr = Start-Process -FilePath $hostExe -ArgumentList @('--world', $dll, $frLog, '12') -PassThru -Wait -NoNewWindow
+Remove-Item Env:\SH_WORLDHOOK -ErrorAction SilentlyContinue
+Remove-Item Env:\SH_FROZEN -ErrorAction SilentlyContinue
+$frt = if (Test-Path -LiteralPath $frLog) { Get-Content -LiteralPath $frLog } else { @() }
+
+Check 'the frozen-bullet host exits 0' ($fr.ExitCode -eq 0) "exit $($fr.ExitCode)"
+Check 'bullets are still published when they do not move' `
+    (($frt | Select-String -Pattern 'projmem state=2 .*count=[1-9] .*vel=0 ').Count -gt 0)
+$none = $frt | Select-String -Pattern 'projmem vel NONE: .*prevmiss=(\d+) jumps=(\d+)' | Select-Object -Last 1
+Check 'a run with no measurable velocity says so, and why' ($null -ne $none) $(if ($none) { $none.Line.Trim() } else { '' })
 
 Write-Host ""
 if ($failed -eq 0) {

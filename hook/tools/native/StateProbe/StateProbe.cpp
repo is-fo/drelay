@@ -435,6 +435,7 @@ static unsigned long long g_pmMt = 0;
 static int  g_pmLayerFound = -1;
 static int  g_pmListFound = -1;
 static int  g_pmCount = 0;
+static int  g_pmVelCount = 0;    // published bullets with a measured velocity
 static int  g_pmNodeCount = 0;
 static long long g_pmFrames = 0;
 static long long g_pmCostUs = 0;
@@ -1150,9 +1151,9 @@ static void Snapshot(double elapsed, double interval)
            (long long)g_driveWrites, (long long)g_callCount,
            g_shared ? g_shared->cmdCall : 0LL,
            (double)g_lastAngle, (double)g_lastSpeed, (long)g_lastMoving);
-    LogFmt("projmem state=%ld mt=0x%llx count=%d nodes=%d layeroff=0x%x listoff=%d "
+    LogFmt("projmem state=%ld mt=0x%llx count=%d vel=%d nodes=%d layeroff=0x%x listoff=%d "
            "frames=%lld spawns=%lld votes=%lld costus=%lld maxus=%lld faults=%d\n",
-           (long)g_pmState, g_pmMt, g_pmCount, g_pmNodeCount,
+           (long)g_pmState, g_pmMt, g_pmCount, g_pmVelCount, g_pmNodeCount,
            (unsigned)g_pmLayerFound, g_pmListFound,
            g_pmFrames, g_pmSpawnsSeen, g_pmVotes,
            g_pmCostUs, g_pmCostMax, g_pmFaults);
@@ -1427,6 +1428,9 @@ static int  g_pmWorldDumped = 0;
 static int  g_pmDiscoverTries = 0;
 static int  g_pmGiveUpLogged = 0;
 static int  g_pmLooseLogged = 0;
+static int  g_pmBadWorldLogs = 0;    // the three "which hop failed" lines are capped
+static int  g_pmNoPlayerLogs = 0;
+static int  g_pmBadPosLogs = 0;
 static int  g_pmLocateFails = 0;
 static int  g_pmSkipVotes = 0;
 // The discovery scan is incremental across ticks: `g_pmScanOff` is where the next
@@ -1437,6 +1441,39 @@ static unsigned long long g_pmLastWalkQpc = 0;   // for the velocity's dt
 static float g_pmWalkDtSec = 0.0f;
 static int  g_pmBulletsLogged = 0;
 static char g_pmWhy[96] = "off";
+
+// The World object is replaced by a zone change, so the pointer is refreshed on
+// every integrator tick instead of latched once (run 3 went blind for 150 s on a
+// dangling World).  The change is debounced over two ticks so a call site that
+// alternates two pointers cannot reset the walk every frame.
+static unsigned long long g_pmWorldCand = 0;
+static int  g_pmWorldCandHits = 0;
+static int  g_pmWorldChanges = 0;
+
+// Velocity evidence: run 3 published bullets (count>0) but never printed the
+// `projmem bullets ... vel=` line, which means every published velocity was zero.
+// These counters make the next run say why instead of staying silent.
+static int  g_pmVelLogged = 0;          // one line when velocity first works
+static int  g_pmVelNoneLogged = 0;
+// The first bullet is not always the one with a known velocity (its previous
+// entry can be missing or stale while its neighbours are fine), so the evidence
+// line reports a real measured sample, not rec[0].
+static float g_pmVelSampleX = 0.0f;
+static float g_pmVelSampleY = 0.0f;
+static float g_pmVelSampleVx = 0.0f;
+static float g_pmVelSampleVy = 0.0f;
+static long long g_pmVelNoneSince = 0;  // frame at which a zero-velocity streak began
+static long long g_pmPrevMiss = 0;      // bullets with no previous frame entry
+static long long g_pmPrevJump = 0;      // bullets whose previous entry was >4 u away
+static long long g_pmDtZero = 0;        // bullets skipped because dt was unusable
+
+// A candidate per-object serial, for the consumer's "same bullet across ticks"
+// identity (the pointer is stable within a zone but the wire ring has no node
+// pointer at all).  Run 3's bullet dumps carry sequential values at +0x15C
+// (0x2ce, 0x2d1, 0x2d2, 0x2d3; the player's node 0x36) -- a lead, not a fact, so
+// this only *reports* the field; nothing filters or matches on it yet.
+static unsigned long long g_pmIdOff = 0x15C;
+static unsigned int g_pmBulletId[8];    // read inside the walk's SEH block
 
 // Vote tally for the MethodTable, so one odd node cannot define the filter.
 typedef struct { unsigned long long mt; int votes; } PmVote;
@@ -1810,20 +1847,31 @@ static int PmDiscover(void)
     }
     if (!PmObjectMt(world, NULL))
     {
-        LogFmt("projfind World=0x%llx is not an object; image=[0x%llx,0x%llx)\n",
-               world, g_base, g_base + (g_imageSize ? g_imageSize : 0x10000000ull));
+        // Capped: a stale World used to print this every attempt, thousands of
+        // lines that buried the rest of the log (run 3 after its zone change).
+        if (g_pmBadWorldLogs++ < 3)
+        {
+            LogFmt("projfind World=0x%llx is not an object; image=[0x%llx,0x%llx)\n",
+                   world, g_base, g_base + (g_imageSize ? g_imageSize : 0x10000000ull));
+        }
         return 0;
     }
     if (!ReadField(world + g_playerOff, &player, 8) || !PmObjectMt(player, &playerMt))
     {
-        LogFmt("projfind World=0x%llx has no object at +0x%llx (World->Player)\n",
-               world, (unsigned long long)g_playerOff);
+        if (g_pmNoPlayerLogs++ < 3)
+        {
+            LogFmt("projfind World=0x%llx has no object at +0x%llx (World->Player)\n",
+                   world, (unsigned long long)g_playerOff);
+        }
         return 0;
     }
     if (!PmReadPos(player, &px, &py))
     {
-        LogFmt("projfind player=0x%llx position at +0x%llx is not plausible\n",
-               player, (unsigned long long)g_posXOff);
+        if (g_pmBadPosLogs++ < 3)
+        {
+            LogFmt("projfind player=0x%llx position at +0x%llx is not plausible\n",
+                   player, (unsigned long long)g_posXOff);
+        }
         return 0;
     }
     {
@@ -1862,7 +1910,10 @@ static int PmDiscover(void)
         // inside one tick. The budget bounds one tick, and the scan RESUMES at
         // the offset it reached -- aborting the pass instead is what made the
         // second live run give up 22 containers in, before the layer at 0x728.
-        if (((layerOff >> 3) & 3) == 0 && GetTickCount64() - budgetMs > 50)
+        // Checked every offset, not every fourth: run 3 still overran to 137 ms,
+        // because a single container can cost tens of ms and the check was four
+        // containers apart.
+        if (GetTickCount64() - budgetMs > 50)
         {
             budgetHit = 1;
             break;
@@ -2089,6 +2140,52 @@ static int PmReadPlayerPos(float* px, float* py)
     return PmReadPos(player, px, py);
 }
 
+// The World object itself is replaced on a zone change: the client hands a NEW
+// `World*` to the movement integrator and the old object is freed.  Run 3 latched
+// the first pointer forever, so after the dungeon transition every discovery
+// attempt failed with `projfind World=... is not an object` and the reader stayed
+// blind to the end of the run even though the client was in a live zone with 414
+// more spawns.  The layer offset and the learned MethodTable are build-stable, so
+// they survive; the per-frame caches do not.
+static void PmWorldChanged(unsigned long long world)
+{
+    unsigned long long old = g_worldPtr;
+    if (world == 0 || world == old) return;
+    g_worldPtr = world;
+    if (old == 0)
+    {
+        // The first sighting is not a change: nothing has been cached yet.
+        return;
+    }
+    g_pmWorldChanges++;
+
+    // Node pointers from the old zone are dead (and their memory may be reused),
+    // so every cached identity and position goes with them.
+    PmPrevClear();
+    g_pmNodeCount = 0;
+    g_pmCount = 0;
+    g_pmLastWalkQpc = 0;            // no bogus dt across the transition
+    g_pmVelCount = 0;
+    g_pmLocateFails = 0;
+    g_pmBulletsLogged = 0;          // one evidence line per zone
+    g_pmVelLogged = 0;
+    g_pmVelNoneLogged = 0;
+    g_pmVelNoneSince = 0;
+    g_pmSkipVotes = 1;              // the first walk after a change is all "new"
+
+    if (g_pmWorldChanges <= 8)
+    {
+        LogFmt("projmem world changed 0x%llx -> 0x%llx (state=%d layeroff=0x%x "
+               "mt=0x%llx); re-reading the layer\n",
+               old, world, g_pmState, (unsigned)g_pmLayerFound, g_pmMt);
+    }
+    else if (g_pmWorldChanges == 9)
+    {
+        Log("projmem world changed again; further changes are not logged "
+            "(a flapping World pointer would show as frames= not advancing)\n");
+    }
+}
+
 static void PmWalk(unsigned long long nowQpc)
 {
     unsigned long long arr = 0;
@@ -2122,12 +2219,14 @@ static void PmWalk(unsigned long long nowQpc)
             PmPrevClear();
             g_pmNodeCount = 0;
             g_pmCount = 0;
+            g_pmVelCount = 0;
             Log("projmem: the layer moved (zone change?); rediscovering\n");
         }
         return;
     }
     g_pmLocateFails = 0;
     if (count > PM_MAX_NODES) count = PM_MAX_NODES;
+    g_pmVelCount = 0;
 
     if (learning) spawnCount = PmRecentSpawns(nowQpc, spawns, 8);
     g_pmSpawnsSeen += spawnCount;
@@ -2184,7 +2283,18 @@ static void PmWalk(unsigned long long nowQpc)
                 float oy = 0.0f;
                 float vx = 0.0f;
                 float vy = 0.0f;
-                if (PmPrevFind(node, &ox, &oy) >= 0 && g_pmWalkDtSec > 0.0f)
+                // Every "no velocity" case is counted: a run that publishes
+                // positions with vel=(0,0) for ever must say which of the three
+                // reasons it hit (no previous frame, a jump >4 u, a bad dt).
+                if (PmPrevFind(node, &ox, &oy) < 0)
+                {
+                    g_pmPrevMiss++;
+                }
+                else if (g_pmWalkDtSec <= 0.0f)
+                {
+                    g_pmDtZero++;
+                }
+                else
                 {
                     float ddx = x - ox;
                     float ddy = y - oy;
@@ -2199,6 +2309,18 @@ static void PmWalk(unsigned long long nowQpc)
                         vy = ddy / g_pmWalkDtSec;
                         if (vx * vx + vy * vy > 3600.0f) { vx = 0.0f; vy = 0.0f; }
                     }
+                    else
+                    {
+                        g_pmPrevJump++;
+                    }
+                }
+                if (vx != 0.0f || vy != 0.0f)
+                {
+                    g_pmVelCount++;
+                    g_pmVelSampleX = x;
+                    g_pmVelSampleY = y;
+                    g_pmVelSampleVx = vx;
+                    g_pmVelSampleVy = vy;
                 }
                 g_pmRecs[bullets].x = x;
                 g_pmRecs[bullets].y = y;
@@ -2206,6 +2328,13 @@ static void PmWalk(unsigned long long nowQpc)
                 g_pmRecs[bullets].vy = vy;
                 g_pmRecs[bullets].mt = (int)(mt & 0xFFFFFFFFull);
                 g_pmRecs[bullets].flags = 0;
+                // Read inside the SEH block: the node is live right now.
+                if (bullets < 8)
+                {
+                    unsigned int id = 0;
+                    if (!ReadU32(node + g_pmIdOff, &id)) id = 0;
+                    g_pmBulletId[bullets] = id;
+                }
                 bullets++;
             }
 
@@ -2271,14 +2400,57 @@ static void PmWalk(unsigned long long nowQpc)
 
     if (learning) PmConsiderMt();
     PmPublish(px, py);
-    if (bullets > 0 && !g_pmBulletsLogged &&
-        (g_pmRecs[0].vx != 0.0f || g_pmRecs[0].vy != 0.0f))
+    // The first published bullet is worth a line even when its velocity is not
+    // known yet: run 3 published a dozen bullets and printed nothing, which left
+    // "does the velocity work?" unanswerable from the log.  This line now carries
+    // the dt and the evidence line below says when a velocity was measured.
+    if (bullets > 0 && !g_pmBulletsLogged)
     {
+        char idbuf[64];
+        char one[16];
+        int k;
+        idbuf[0] = 0;
+        for (k = 0; k < bullets && k < 4; k++)
+        {
+            _snprintf_s(one, sizeof one, _TRUNCATE, "%s%08x", k ? "," : "", g_pmBulletId[k]);
+            strcat_s(idbuf, sizeof idbuf, one);
+        }
         g_pmBulletsLogged = 1;
-        LogFmt("projmem bullets n=%d first=(%.3f,%.3f) vel=(%.2f,%.2f) mt=0x%llx\n",
+        LogFmt("projmem bullets n=%d first=(%.3f,%.3f) vel=(%.2f,%.2f) mt=0x%llx dt=%.4f "
+               "ids=0x%s\n",
                bullets, (double)g_pmRecs[0].x, (double)g_pmRecs[0].y,
                (double)g_pmRecs[0].vx, (double)g_pmRecs[0].vy,
-               g_pmMt);
+               g_pmMt, (double)g_pmWalkDtSec, idbuf);
+    }
+    if (g_pmVelCount > 0 && !g_pmVelLogged)
+    {
+        g_pmVelLogged = 1;
+        LogFmt("projmem vel ok n=%d at=(%.2f,%.2f) vel=(%.2f,%.2f) dt=%.4f\n",
+               g_pmVelCount, (double)g_pmVelSampleX, (double)g_pmVelSampleY,
+               (double)g_pmVelSampleVx, (double)g_pmVelSampleVy,
+               (double)g_pmWalkDtSec);
+    }
+    if (bullets > 0)
+    {
+        if (g_pmVelCount > 0)
+        {
+            g_pmVelNoneSince = 0;
+        }
+        else if (g_pmVelNoneSince == 0)
+        {
+            g_pmVelNoneSince = g_pmFrames;
+        }
+        else if (!g_pmVelNoneLogged && g_pmFrames - g_pmVelNoneSince > 180)
+        {
+            // ~2 s of bullets with no measured velocity: say which gate rejected
+            // them, because "vel=0 forever" is otherwise indistinguishable from a
+            // missing log line (which is exactly what run 3 looked like).
+            g_pmVelNoneLogged = 1;
+            LogFmt("projmem vel NONE: %lld frames of %d bullets with no velocity "
+                   "(dt=%.4f prevmiss=%lld jumps=%lld dtzero=%lld)\n",
+                   g_pmFrames - g_pmVelNoneSince, bullets, (double)g_pmWalkDtSec,
+                   g_pmPrevMiss, g_pmPrevJump, g_pmDtZero);
+        }
     }
 }
 
@@ -3902,7 +4074,38 @@ static void WriteInput(unsigned long long gameInput, float angle, int moving, fl
 static void IntegratorDetour(void* world, float logicDt, float frameDt)
 {
     InterlockedIncrement64(&g_hookHits);
-    if (!g_worldPtr) g_worldPtr = (unsigned long long)world;
+    // The World is refreshed on every tick, not latched once: a zone change hands
+    // the integrator a NEW World and frees the old one.  Debounced over two ticks
+    // so a call site that alternates two pointers cannot reset the walk per frame.
+    {
+        unsigned long long w = (unsigned long long)world;
+        if (w == 0 || w == g_worldPtr)
+        {
+            g_pmWorldCand = 0;
+            g_pmWorldCandHits = 0;
+        }
+        else if (g_worldPtr == 0)
+        {
+            // First sighting: latch it at once, there is nothing to distrust yet.
+            PmWorldChanged(w);
+            g_pmWorldCand = 0;
+            g_pmWorldCandHits = 0;
+        }
+        else if (w == g_pmWorldCand)
+        {
+            if (++g_pmWorldCandHits >= 2)
+            {
+                PmWorldChanged(w);
+                g_pmWorldCand = 0;
+                g_pmWorldCandHits = 0;
+            }
+        }
+        else
+        {
+            g_pmWorldCand = w;
+            g_pmWorldCandHits = 1;
+        }
+    }
     if (world)
     {
         // Resolve the input object on every tick, not only while driving: call
@@ -4286,6 +4489,7 @@ static void Start(void)
     g_pmMtWanted      = CfgU64(ini, "projmt", "DRELAY_STATE_PROJMT", 0);
     g_pmWorldAddr     = CfgU64(ini, "worldaddr", "DRELAY_STATE_WORLDADDR", 0);
     g_pmNodeXOff      = CfgU64(ini, "nodexoff", "DRELAY_STATE_NODEXOFF", 0);
+    g_pmIdOff         = CfgU64(ini, "projidoff", "DRELAY_STATE_PROJIDOFF", 0x15C);
     g_pmMax           = (int)CfgU64(ini, "projmax", "DRELAY_STATE_PROJMAX", PM_MAX_REC);
     g_pmStride        = CfgU64(ini, "projstride", "DRELAY_STATE_PROJSTRIDE", 1);
     g_pmDump          = (int)CfgU64(ini, "projdump", "DRELAY_STATE_PROJDUMP", 0);

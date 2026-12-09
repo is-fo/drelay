@@ -201,6 +201,30 @@ static volatile LONG g_bulletCount;
 static volatile float g_spawnX = 117.8510f;   /* the captured spawn's position */
 static volatile float g_spawnY = 116.1129f;
 
+// A SECOND world, for the zone-change scenario.  The real client hands the
+// movement integrator a new `World*` on a zone transition and frees the old
+// object; the probe used to latch the first pointer and go blind.  `SH_WORLDSWAP=1`
+// makes the fake integrator start passing this one once the MethodTable has had
+// time to be learned (`g_swapTick`).
+static FakeWorld g_world2;
+static FakeLayer g_layer2;
+static FakeList  g_list2;
+static FakeArray g_array2;
+static FakeNode  g_playerNode2;
+static FakeNode  g_bullets2[FAKE_MAXBULLETS];
+static volatile LONG g_bulletCount2;
+static FakeWorld* g_activeWorld = &g_world;
+static volatile LONG g_worldSwaps;
+static int g_frozen = 0;         // SH_FROZEN=1: bullets never move (velocity must read 0)
+
+// The probe hooks this exactly like the client's movement integrator when
+// `SH_WORLDHOOK=1`: the world it is handed is the world the walk must read.
+static volatile float g_integratorSum;
+__declspec(noinline) void HostIntegrator(void* world, float logicDt, float frameDt)
+{
+    g_integratorSum += logicDt + frameDt + (float)((unsigned long long)world & 1ull);
+}
+
 static void InitFakeWorld(void)
 {
     int i;
@@ -269,13 +293,71 @@ static void FakeStep(float dt)
 {
     LONG n = g_bulletCount;
     LONG i;
-    for (i = 0; i < n; i++)
+    if (!g_frozen)
     {
-        g_bullets[i].x += g_bullets[i].vx * dt;
-        g_bullets[i].y += g_bullets[i].vy * dt;
+        for (i = 0; i < n; i++)
+        {
+            g_bullets[i].x += g_bullets[i].vx * dt;
+            g_bullets[i].y += g_bullets[i].vy * dt;
+        }
+        for (i = 0; i < g_bulletCount2; i++)
+        {
+            g_bullets2[i].x += g_bullets2[i].vx * dt;
+            g_bullets2[i].y += g_bullets2[i].vy * dt;
+        }
     }
     g_playerNode.x = g_fake.x;
     g_playerNode.y = g_fake.y;
+    g_playerNode2.x = g_fake.x;
+    g_playerNode2.y = g_fake.y;
+}
+
+// The second world: same shape (same MethodTables -- one type per process), a
+// different player node and a different layer, with two bullets already alive so
+// the walk has something to publish from its first tick after the swap.
+static void FakeInitWorld2(void)
+{
+    int i;
+    g_world2.mt = (unsigned long long)(ULONG_PTR)&g_mtWorld;
+    g_world2.player = &g_playerNode2;
+    g_world2.layer = &g_layer2;
+
+    g_layer2.mt = (unsigned long long)(ULONG_PTR)&g_mtLayer;
+    g_layer2.list = &g_list2;
+
+    g_list2.mt = (unsigned long long)(ULONG_PTR)&g_mtList;
+    g_list2.items = &g_array2;
+    g_list2.size = 3;
+    g_list2.version = 0;
+
+    g_array2.mt = (unsigned long long)(ULONG_PTR)&g_mtArray;
+    g_array2.len = 3;
+
+    g_playerNode2.mt = (unsigned long long)(ULONG_PTR)&g_mtPlayer;
+    g_playerNode2.x = g_fake.x;
+    g_playerNode2.y = g_fake.y;
+    g_array2.elem[0] = &g_playerNode2;
+
+    for (i = 0; i < 2; i++)
+    {
+        g_bullets2[i].mt = (unsigned long long)(ULONG_PTR)&g_mtProjectile;
+        g_bullets2[i].x = 120.0f + (float)i * 3.0f;
+        g_bullets2[i].y = 100.0f + (float)i * 2.0f;
+        g_bullets2[i].vx = 8.0f;
+        g_bullets2[i].vy = 3.0f;
+        g_array2.elem[i + 1] = &g_bullets2[i];
+    }
+    g_bulletCount2 = 2;
+}
+
+// A zone transition, as the client performs it: a new World object, and the
+// integrator starts being called with it.  The old world stays mapped here (the
+// probe must stop reading it, not crash on it).
+static void FakeSwapWorld(void)
+{
+    FakeInitWorld2();
+    g_activeWorld = &g_world2;
+    InterlockedIncrement(&g_worldSwaps);
 }
 
 // The phase driver: the host owns time in the synthetic mode, so the probe's
@@ -297,6 +379,12 @@ static void SetEnvU64(const char* name, unsigned long long v)
     char buf[64];
     _snprintf_s(buf, sizeof buf, _TRUNCATE, "0x%llx", v);
     SetEnvironmentVariableA(name, buf);
+}
+
+static int EnvFlag(const char* name)
+{
+    char v[16];
+    return GetEnvironmentVariableA(name, v, sizeof v) > 0 && v[0] == '1';
 }
 
 // The client's varint: 6 value bits + a sign bit in the first byte, 7-bit
@@ -512,6 +600,9 @@ static DWORD WINAPI WireThread(LPVOID param)
 }
 
 static int g_worldMode = 0;
+static int g_worldHook = 0;      // SH_WORLDHOOK=1: hook HostIntegrator, like the client
+static int g_worldSwap = 0;      // SH_WORLDSWAP=1: a zone change partway through
+static int g_swapTick = 620;     // after the MethodTable is normally learned
 
 static DWORD WINAPI FrameThread(LPVOID param)
 {
@@ -535,9 +626,15 @@ static DWORD WINAPI FrameThread(LPVOID param)
         HostFrameTick();
         if (g_worldMode)
         {
+            /* With the hook installed the walk runs from the detour instead (the
+               frame anchor stands down), which is the live path: the World* comes
+               in as the integrator's first argument. */
+            if (g_worldHook) HostIntegrator((void*)g_activeWorld, dt, dt);
             FakeStep(dt);
+            ticks++;
             /* one new bullet every ~0.4 s, at the position the wire announced */
-            if ((++ticks % 80) == 0) FakeAddBullet();
+            if ((ticks % 80) == 0) FakeAddBullet();
+            if (g_worldSwap && ticks == g_swapTick) FakeSwapWorld();
         }
         Sleep(5);
     }
@@ -662,6 +759,16 @@ int main(int argc, char** argv)
         SetEnvironmentVariableA("DRELAY_STATE_PROJFIND", "1");
         SetEnvironmentVariableA("DRELAY_STATE_PROJDUMP", "1");
         SetEnvironmentVariableA("DRELAY_STATE_PROJSTRIDE", "1");
+        if (EnvFlag("SH_WORLDHOOK"))
+        {
+            // The live path: the walk is driven from a detour that receives a
+            // World* argument, so a new World (a zone change) is observable.
+            g_worldHook = 1;
+            SetEnvironmentVariableA("DRELAY_STATE_HOOK", "1");
+            SetEnvU64("DRELAY_STATE_HOOKRVA", RvaOfPtr((const void*)&HostIntegrator));
+        }
+        if (EnvFlag("SH_WORLDSWAP")) g_worldSwap = 1;
+        if (EnvFlag("SH_FROZEN")) g_frozen = 1;
     }
     else
     {

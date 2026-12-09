@@ -1,8 +1,12 @@
 # PROJECTILE-MEMORY — reading live projectiles from the 5.9.0 client
 
-**Date:** 2026-12-09. **Branch:** `feat/autododge`. **Status:** the reader is built and
-proven offline against a fabricated object graph; **one live dungeon run is the missing
-evidence**. This page is the design, the algorithm and the reading instructions for that run.
+**Date:** 2026-12-09. **Branch:** `feat/autododge`. **Status:** the reader is built, proven
+offline against a fabricated object graph, and **has published live bullets in a real
+dungeon** (`projmem3`, 2026-12-09 03:09 — 13 bullets, MethodTable learned from 6/6 votes).
+What is still missing is a run that carries that through a zone change: the world object was
+replaced at the transition and the reader (which had latched the first `World*`) went blind
+for the rest of the session. That is fixed and pinned offline; the next run is the acceptance
+test. This page is the design, the algorithm and the reading instructions for that run.
 
 Read with: [`HANDOFF-20261209-AUTODODGE-LIVE.md`](HANDOFF-20261209-AUTODODGE-LIVE.md) §4 (why
 the wire cannot answer "where is the bullet"), [`DIRECT-CALL.md`](DIRECT-CALL.md) (the
@@ -175,6 +179,55 @@ The run answered three things and falsified one:
 The 1166 spawn lines and 700 wire frames in that run are a good corpus: the wire side of the
 learning pass was healthy throughout, only the position offset was wrong.
 
+### 3.0.1 The second and third runs (2026-12-09 03:00 and 03:09, `projmem2`, `projmem3`)
+
+Run 2 (`projmem2`) proved the offset (`posxoff 0x148 agrees with wire=(...)`) and then died on
+a 120 ms scan budget that aborted the pass instead of resuming it — since fixed (the scan
+resumes at the offset it reached; a full pass is ~512 offsets).
+
+Run 3 (`projmem3`) is the first run that published live bullets:
+
+```
+projfind FOUND layeroff=0x728 listoff=8 mode=0 count=375 playeridx=50 playerpos=1
+projvote mt=0x7ff63c3ab1b0 node=0x155897baab0 pos=(117.52,114.40) spawn=(106.91,126.57) ...
+projfind mt=0x7ff63c3ab1b0 LEARNED from 6/6 votes (of 1 tables)
+projmem state=2 mt=0x7ff63c3ab1b0 count=13 nodes=380 ...      # 13 bullets this tick
+```
+
+Three things it established and one it broke:
+
+1. **The layer and the filter are right in a real dungeon.** The layer was found by the
+   identity witness at `+0x728` (375 nodes, player at index 50); the learned MethodTable came
+   from six agreeing votes against the wire's own spawn positions; the bullet dumps show
+   `+0x148/+0x14C` carrying the spawn's `(x,y)` and no other candidate offset.
+2. **The walk is cheap live.** `costus` 74-601 µs for ~375 nodes (2-4 % of a 19 ms tick), with
+   no faults.
+3. **A zone change replaces the `World` object, not just the layer.** At t=44 s the client
+   transitioned; the probe logged `projmem: the layer moved (zone change?); rediscovering` and
+   then `projfind World=0x1558b0521e8 is not an object` for the next 150 s — while the client
+   was in a live zone with 414 more spawns and a full health bar. The detour kept receiving a
+   `World*`, but the probe had latched the *first* one (`if (!g_worldPtr) g_worldPtr = ...`),
+   and that object is freed on the transition. Two internal counters stayed frozen at
+   `frames=3649`, which is the signature: **the walk stops, the wire does not.**
+4. **Velocity is unproven.** No `projmem bullets ... vel=(...)` line ever appeared. The old
+   line was gated on `g_pmRecs[0]` having a non-zero velocity, so a first bullet with no
+   previous frame (or a stale previous entry) suppressed it even when its neighbours were
+   measured — the log cannot distinguish "no velocity" from "no line". The state line now
+   carries `vel=N`, and the walk logs `projmem vel ok` or `projmem vel NONE ... (prevmiss /
+   jumps / dtzero)` so the next run answers it in one line.
+
+The fix for (3): the `World*` is refreshed on every integrator tick (debounced over two
+ticks), and on a change the walk drops its previous-frame node set, re-reads the layer at the
+same offset and keeps the learned MethodTable (per-process). `projmem world changed 0x.. ->
+0x.. (state=2 layeroff=0x728 mt=0x..); re-reading the layer` is the new evidence line.
+
+Offline this is pinned by two new scenarios in `Test-StateProbe.ps1`: the walk is driven from
+a real detour on a host function with a `World*` argument (`SH_WORLDHOOK=1`, the game path and
+not the frame-anchor fallback), and the detour is then handed a second World object
+(`SH_WORLDSWAP=1`) — the zone change — after which the walk must re-arm and publish a
+measured velocity from the new zone. `SH_FROZEN=1` is the negative control: bullets that
+never move must log `vel=0` plus `projmem vel NONE`. 45 checks, 0 failed.
+
 ### 3.1 Reading the log
 
 The evidence directory is printed; the log is `<evidence>\state.log`. In order of what a run
@@ -188,12 +241,17 @@ proves:
 | `projfind FOUND layeroff=... listoff=... mode=... count=...` | the layer; `count` is the number of nodes (a real zone is 200-300) |
 | `projfind none: ... budget=...` + `objdump world` | nothing matched — the dump says which hop failed |
 | `projvote ...` / `projfind mt=... LEARNED` | the Projectile MethodTable, and the evidence for it |
-| `projmem bullets n=... first=(..) vel=(..)` | the first published bullet; the velocity should be ~5-15 u/s and point away from the spawn |
-| `projmem state=2 mt=... count=... nodes=... costus=...` | every snapshot: armed, bullet count, node count, walk cost |
-| `projmem: the layer moved (zone change?); rediscovering` | the redetection fired |
+| `projmem bullets n=... first=(..) vel=(..) mt=0x.. dt=.. ids=0x..` | the first published bullet. Its `vel` may legitimately be `(0,0)` on the first observed frame; `dt` is the walk's tick interval (~0.011 s live); `ids` are the candidate per-object serials read at `+0x15C` (see §4 item 5) |
+| `projmem vel ok n=... at=(..) vel=(..)` | the first **measured** velocity: `n` bullets had one on that walk, and the sample is a real bullet (normally 5-15 u/s, pointing away from the spawn) |
+| `projmem vel NONE: ... (prevmiss= jumps= dtzero=)` | after ~2 s of bullets with no velocity: which gate rejected them — no previous-frame entry, a previous entry more than 4 u away, or an unusable `dt` |
+| `projmem world changed 0x.. -> 0x.. (state=2 layeroff=0x728 mt=0x..)` | a zone change: the World object was replaced and the walk re-read the layer in the new one |
+| `projmem state=2 mt=... count=... vel=... nodes=... costus=...` | every snapshot: armed, bullets published, of which how many carry a measured velocity, node count, walk cost |
+| `projmem: the layer moved (zone change?); rediscovering` | the redetection fired (the layer no longer resolves after ~150 failed walks) |
 
 **Success** = `state=2`, `count` rising with visible bullets, `nodes` in the hundreds, and
-`costus` well inside a frame (tens of µs). **Failure modes and their signatures:**
+`costus` well inside a frame (tens of µs). **Success across a zone change** = a
+`projmem world changed` line at the transition and `frames=` still rising afterwards (run 3's
+`frames=3649` frozen for 150 s is what "the walk died at the transition" looks like). **Failure modes and their signatures:**
 
 - `projfind none` with `containers` small → the layer is not a direct field inside
   `World[0..0x1000]`; raise the bound or look at the `objdump world` for a nested scene.
@@ -236,3 +294,10 @@ ones worth pinning.
 4. **Ownership**: the live read can carry the node's `HitsPlayer`/`LocalSeedDerived` booleans
    once their offsets are derived the same way (a hex dump of a bullet, plus the wire's own
    owner/anchor behaviour, is the input to that derivation).
+5. **Identity across ticks.** The published record has no node identity, and the consumer needs
+   one ("still the same bullet", "gone from the live set"). The run-3 bullet dumps carry what
+   looks like a per-object serial at `+0x15C` (player node `0x36`; four bullets in spawn order
+   `0x2ce, 0x2d1, 0x2d2, 0x2d3`). The first-bullet line now prints the first four of those
+   (`ids=0x...`), so the next run can check that they are distinct and constant per bullet over
+   several frames before anything depends on them. `projidoff` re-points the read if they turn
+   out not to be.

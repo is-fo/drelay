@@ -195,6 +195,12 @@ run whose integrator hook failed. That is the only thread a managed-heap read is
 from, and every read is inside SEH (a fault aborts that tick's walk and is counted).
 Measured cost on the fabricated graph: tens of microseconds per walk.
 
+**A zone change replaces the `World` object.** The integrator is then called with a *new*
+pointer and the old object is freed, so the pointer is refreshed on every tick (debounced
+over two ticks) instead of latched once. On a change the walk drops the previous-frame node
+set (those pointers belong to the old zone), re-reads the layer at the same offset and
+keeps the learned MethodTable, which is per-process. It logs `projmem world changed ...`.
+
 | key | default | meaning |
 |---|---|---|
 | `projmem` | 0 | enable the walk |
@@ -203,6 +209,7 @@ Measured cost on the fabricated graph: tens of microseconds per walk.
 | `listmode` | 0 | 0 `List` field, 1 `Node[]` field, 2 `List` at `World+layeroff` |
 | `projmt` | 0 | pin the Projectile MethodTable instead of learning it |
 | `nodexoff` | 0 | the node position offset (0 = `posxoff`, `0x148`; auto-calibrated against the client's `Move` sample) |
+| `projidoff` | `0x15C` | where the first-bullet line reads a candidate per-object serial from (reported only; nothing matches on it yet) |
 | `projmax` / `projstride` | 512 / 1 | record cap, walk every Nth tick |
 | `projdump` | 0 | hex-dump the player object and the first bullets (layout work) |
 | `worldaddr` | 0 | absolute `World*` (the offline host's seam) |
@@ -212,6 +219,20 @@ Offline, `Test-StateProbe.ps1` builds the same shape in `StateHost --world` (Wor
 that discovery finds those exact offsets, that the MethodTable is learned from the wire, and
 that a moving node is published with its measured velocity — including a run where
 `World.Player` is deliberately wrong, which only the position witness can survive.
+
+Two more scenarios pin the parts a live run is slow to reproduce: `SH_WORLDHOOK=1` drives the
+walk from a real detour on a host function with a `World*` argument (the game path, not the
+frame-anchor fallback), and `SH_WORLDSWAP=1` then hands the detour a **second** World object
+partway through — the zone change that blinded run 3. `SH_FROZEN=1` freezes the bullets, so
+the log must say `vel=0` and `projmem vel NONE: ... (prevmiss= jumps= dtzero=)` rather than
+staying silent.
+
+**Velocity evidence in the log.** `projmem state=... count=N vel=M` says how many published
+bullets carry a measured velocity *on that frame*; `projmem vel ok n=... at=(..) vel=(..)`
+is the first real measurement (not record 0 — the first bullet of the first frame has no
+previous position yet, which is why the older `projmem bullets` line could look empty);
+`projmem vel NONE` appears after ~2 s of bullets with no measurable velocity and names the
+gate that rejected them.
 
 ## What this does not do yet
 
