@@ -289,6 +289,7 @@ typedef struct
     volatile int   projNodes;                  // 296: nodes in the layer last frame
     volatile int   projLayerOff;               // 300: World -> layer/list offset
     volatile int   projListOff;                // 304: layer -> children offset (-1 = direct)
+    volatile int   projZone;                   // 308: zone generation (World or layer replaced)
     volatile long long projCostUs;             // 312: last walk, microseconds
 } Shared;
 
@@ -309,6 +310,7 @@ static_assert(offsetof(Shared, projState) == 284, "projState offset is read by t
 static_assert(offsetof(Shared, projCount) == 288, "projCount offset is read by the dodge host");
 static_assert(offsetof(Shared, projMt)    == 292, "projMt offset is read by the dodge host");
 static_assert(offsetof(Shared, projNodes) == 296, "projNodes offset is read by the dodge host");
+static_assert(offsetof(Shared, projZone)  == 308, "projZone offset is read by the dodge host");
 static_assert(offsetof(Shared, projCostUs) == 312, "projCostUs offset is read by the dodge host");
 
 #define SHARED_MAGIC 0x44525354u   // "DRST"
@@ -1119,6 +1121,20 @@ static void DrainRing(Ring* r, const char* dir)
     r->tail = tail;
 }
 
+// The zone generation a consumer can key on.  It rises on a replaced World and on
+// a replaced layer (runs 6 and 10 changed zone with the same World pointer).  The
+// layer's identity is the CONTAINER and the child LIST objects, not the array they
+// point at: a List reallocates its backing array as the zone fills up (run 10 grew
+// from 371 to 786 nodes), and treating that as a zone change would retire every
+// keyed threat mid-fight for no reason.  Declared here because `Snapshot` prints it;
+// it is maintained by the projectile walk below.
+static int  g_pmZone = 0;                        // published (0 = no zone yet)
+static unsigned long long g_pmZoneContainer = 0; // the layer the walk is reading
+static unsigned long long g_pmZoneList = 0;
+static int  g_pmZoneValid = 0;                   // the two above have been adopted
+static unsigned long long g_pmResolvedContainer = 0;  // set by PmResolve each call
+static unsigned long long g_pmResolvedList = 0;
+
 static void Snapshot(double elapsed, double interval)
 {
     LONG j;
@@ -1152,11 +1168,11 @@ static void Snapshot(double elapsed, double interval)
            g_shared ? g_shared->cmdCall : 0LL,
            (double)g_lastAngle, (double)g_lastSpeed, (long)g_lastMoving);
     LogFmt("projmem state=%ld mt=0x%llx count=%d vel=%d nodes=%d layeroff=0x%x listoff=%d "
-           "frames=%lld spawns=%lld votes=%lld costus=%lld maxus=%lld faults=%d\n",
+           "frames=%lld spawns=%lld votes=%lld costus=%lld maxus=%lld faults=%d zone=%d\n",
            (long)g_pmState, g_pmMt, g_pmCount, g_pmVelCount, g_pmNodeCount,
            (unsigned)g_pmLayerFound, g_pmListFound,
            g_pmFrames, g_pmSpawnsSeen, g_pmVotes,
-           g_pmCostUs, g_pmCostMax, g_pmFaults);
+           g_pmCostUs, g_pmCostMax, g_pmFaults, g_pmZone);
 
     // top packet ids, so the log says what the client is actually seeing
     {
@@ -1263,6 +1279,7 @@ static void Publish(void)
     g_shared->projNodes   = g_pmNodeCount;
     g_shared->projLayerOff = g_pmLayerFound;
     g_shared->projListOff = g_pmListFound;
+    g_shared->projZone    = g_pmZone;
     g_shared->projCostUs  = g_pmCostUs;
 }
 
@@ -1391,12 +1408,22 @@ typedef struct
     volatile long long votes;      // MethodTable observations
     volatile float playerX;
     volatile float playerY;
-    unsigned int pad2[6];
+    // Zone generation.  `serial` (PmRec.flags) is unique per node at one tick and
+    // stable over a node's life, but it is ZONE-scoped: run 9 saw the same two
+    // serials (1457/1458) in two consecutive zones.  A consumer that keys anything
+    // by serial therefore has to know when the zone changed, and neither `count`
+    // nor `nodes` is a safe witness (a List reallocates as it grows).  So the walk
+    // publishes the answer: `zone` rises when the World is replaced OR when the
+    // layer object / child list the walk is reading is replaced (runs 6 and 10
+    // returned to the Nexus with the same World and a different layer).
+    volatile int zone;                 // 104: zone generation, 0 = no zone yet
+    unsigned int pad2[5];              // 108..128
     PmRec rec[PM_MAX_REC];
 } PmShared;
 
 static_assert(sizeof(PmRec) == 24, "PmRec is read by the host");
 static_assert(offsetof(PmShared, rec) == 128, "PmShared header is 128 bytes");
+static_assert(offsetof(PmShared, zone) == 104, "zone is read by the dodge host at 104");
 
 static PmShared* g_pm = NULL;
 static HANDLE     g_pmMap = NULL;
@@ -2114,6 +2141,9 @@ static int PmResolve(int layerOff, int listOff, int mode,
     if (size > 8192u) return 0;
     *arrOut = arr;
     *countOut = (int)size;
+    // The layer's identity for the zone generation: the objects, not their array.
+    g_pmResolvedContainer = container;
+    g_pmResolvedList = list;
     return 1;
 }
 
@@ -2339,6 +2369,7 @@ static void PmPublish(float playerX, float playerY)
     g_pm->spawnsSeen = g_pmSpawnsSeen;
     g_pm->votes = g_pmVotes;
     g_pm->frames = g_pmFrames;
+    g_pm->zone = g_pmZone;
     g_pm->playerX = playerX;
     g_pm->playerY = playerY;
     for (i = 0; i < g_pmCount; i++) g_pm->rec[i] = g_pmRecs[i];
@@ -2597,6 +2628,8 @@ static void PmWorldChanged(unsigned long long world)
         return;
     }
     g_pmWorldChanges++;
+    g_pmZone++;                 // a new World is a new zone, whatever the layer says
+    g_pmZoneValid = 0;          // the next successful locate adopts its layer objects
 
     // Node pointers from the old zone are dead (and their memory may be reused),
     // so every cached identity and position goes with them.
@@ -2620,8 +2653,8 @@ static void PmWorldChanged(unsigned long long world)
     if (g_pmWorldChanges <= 8)
     {
         LogFmt("projmem world changed 0x%llx -> 0x%llx (state=%d layeroff=0x%x "
-               "mt=0x%llx); re-reading the layer\n",
-               old, world, g_pmState, (unsigned)g_pmLayerFound, g_pmMt);
+               "mt=0x%llx zone=%d); re-reading the layer\n",
+               old, world, g_pmState, (unsigned)g_pmLayerFound, g_pmMt, g_pmZone);
     }
     else if (g_pmWorldChanges == 9)
     {
@@ -2680,6 +2713,8 @@ static void PmWalk(unsigned long long nowQpc)
             g_pmCount = 0;
             g_pmVelCount = 0;
     g_pmVelMax = 0.0f;
+            g_pmZone++;             // the layer was lost: the next find is a new zone
+            g_pmZoneValid = 0;
             Log("projmem: the layer moved (zone change?); rediscovering\n");
         }
         return;
@@ -2688,6 +2723,36 @@ static void PmWalk(unsigned long long nowQpc)
     if (count > PM_MAX_NODES) count = PM_MAX_NODES;
     g_pmVelCount = 0;
     g_pmVelMax = 0.0f;
+
+    // A zone change that does NOT replace the World (runs 6 and 10: same pointer,
+    // 672 -> 347 nodes, and 767 -> 371) is invisible in the World pointer, but the
+    // layer object or its child List is replaced.  Adopting the pair here (and
+    // bumping `zone` when it changes) is what lets a consumer reset a serial map
+    // exactly once per zone instead of guessing from a node count that also moves
+    // when the list reallocates.
+    if (!g_pmZoneValid)
+    {
+        g_pmZoneContainer = g_pmResolvedContainer;
+        g_pmZoneList = g_pmResolvedList;
+        g_pmZoneValid = 1;
+        if (g_pmZone == 0) g_pmZone = 1;
+    }
+    else if (g_pmResolvedContainer != g_pmZoneContainer || g_pmResolvedList != g_pmZoneList)
+    {
+        g_pmZoneContainer = g_pmResolvedContainer;
+        g_pmZoneList = g_pmResolvedList;
+        g_pmZone++;
+        if (g_pmZone <= 9)
+        {
+            LogFmt("projmem layer changed (zone=%d container=0x%llx list=0x%llx "
+                   "nodes=%d mt=0x%llx)\n",
+                   g_pmZone, g_pmZoneContainer, g_pmZoneList, g_pmNodeCount, g_pmMt);
+        }
+        else if (g_pmZone == 10)
+        {
+            Log("projmem layer changed again; further layer changes are not logged\n");
+        }
+    }
 
     if (learning)
     {

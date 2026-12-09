@@ -65,7 +65,15 @@ function Invoke-Host {
     $prog = Host-Program
     $program = $prog[0]
     $rest = @($prog | Select-Object -Skip 1) + $HostArgs
-    $out = & $program @rest 2>&1
+    # The host writes its banner to stderr, and Windows PowerShell turns redirected stderr
+    # into a terminating error while $ErrorActionPreference is Stop. Capture it, do not stop.
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $out = & $program @rest 2>&1
+    } finally {
+        $ErrorActionPreference = $previous
+    }
     return [pscustomobject]@{ Code = $LASTEXITCODE; Lines = @($out); Text = ($out -join "`n") }
 }
 
@@ -152,6 +160,8 @@ try {
     Check 'read expands the spawn into one threat' ($read.Text -match 'threats \(1\)') ''
     Check 'read decides on it' ($read.Text -match 'decision' -and $read.Text -match '(Move|Escape|NoAdmissible)') ''
 } finally {
+    if ($ring) { $ring.Dispose() }
+    if ($state) { $state.Dispose() }
     if ($ringMap) { $ringMap.Dispose() }
     if ($stateMap) { $stateMap.Dispose() }
 }
@@ -185,6 +195,7 @@ try {
     $pm.Write(88, [long]12)             # votes
     Write-F32 $pm 96 12.5               # playerX
     Write-F32 $pm 100 -3.25             # playerY
+    $pm.Write(104, [int]3)              # zone generation: unique serials within it
     $o = 128
     Write-F32 $pm ($o + 0) 17.5
     Write-F32 $pm ($o + 4) -3.25
@@ -210,6 +221,7 @@ try {
     Check 'projread decodes the header' `
         ($pr.Text -match 'count 2 nodes 700 player \(12\.500, -3\.250\)' -and `
          $pr.Text -match 'layeroff 0x728 listoff 8 listmode 0') ''
+    Check 'projread reads the zone generation' ($pr.Text -match 'zone 3') ''
     Check 'projread reads the first live position and velocity' `
         ($pr.Text -match 'rec 0 id 0x[0-9A-F]{8} \(17\.500, -3\.250\) vel \(1\.500, -2\.000\)') ''
     Check 'projread reads every record, not just the first' `
@@ -217,7 +229,89 @@ try {
     Check 'projread reads the per-node id the record carries' `
         ($pr.Text -match 'rec 0 id 0x00001457' -and $pr.Text -match 'rec 1 id 0x00001458') ''
 } finally {
+    if ($pm) { $pm.Dispose() }
     if ($pmMap) { $pmMap.Dispose() }
+}
+
+# ------------------------------------------------------------------------- read, from memory
+Write-Host ""
+Write-Host "read -- the decision path from the LIVE memory bullets"
+
+# The seam read above exercised the wire model.  This one has NO ring at all: the only
+# sensor is `drelayProjMem`, and the threat has to come from the record's observed
+# position and measured velocity.  It is the end-to-end check of the consumer: block
+# layout -> ProjMemThreats -> DodgeSolver -> a decision, with the zone-scoped key
+# printed so the identity rule is visible rather than asserted.
+$pmMap2 = $null
+$stateMap2 = $null
+try {
+    $stateMap2 = [System.IO.MemoryMappedFiles.MemoryMappedFile]::CreateNew('drelayState', 4096)
+    $state2 = $stateMap2.CreateViewAccessor()
+    $state2.Write(0, [uint32]0x44525354)
+    $state2.Write(4, [uint32]1)
+    $state2.Write(8, [uint32]$PID)
+    $state2.Write(16, [long]500)
+    Write-F32 $state2 56 12.5
+    Write-F32 $state2 60 -3.25
+    $state2.Write(64, [uint32]900)
+    $state2.Write(80, [uint32]420)
+    $state2.Write(84, [uint32]500)
+    $state2.Write(216, [int]1)
+
+    $pmMap2 = [System.IO.MemoryMappedFiles.MemoryMappedFile]::CreateNew('drelayProjMem', 12416)
+    $pm2 = $pmMap2.CreateViewAccessor()
+    $pm2.Write(0, [uint32]0x4D525044)
+    $pm2.Write(4, [uint32]1)
+    $pm2.Write(8, [uint32]$PID)
+    $pm2.Write(16, [long]1000)          # seq even: a complete frame
+    $pm2.Write(24, [long]900)
+    $pm2.Write(32, [int]1)              # count: one live bullet
+    $pm2.Write(36, [int]2)              # state: armed
+    $pm2.Write(40, [int]12345)
+    $pm2.Write(44, [int]700)
+    $pm2.Write(48, [int]0x728)
+    $pm2.Write(52, [int]8)
+    $pm2.Write(56, [int]0)
+    Write-F32 $pm2 96 12.5
+    Write-F32 $pm2 100 -3.25
+    $pm2.Write(104, [int]3)             # zone 3
+    $o = 128
+    Write-F32 $pm2 ($o + 0) 17.5        # five units east of the player
+    Write-F32 $pm2 ($o + 4) -3.25
+    Write-F32 $pm2 ($o + 8) -10.0       # measured velocity: straight at the player
+    Write-F32 $pm2 ($o + 12) 0.0
+    $pm2.Write($o + 16, [int]12345)
+    $pm2.Write($o + 20, [int]0x1457)
+
+    $mr = Invoke-Host @('read')
+    $mrFile = Join-Path $ev 'read-live.txt'
+    Set-Content -LiteralPath $mrFile -Value $mr.Text
+    Write-Host $mr.Text
+    Check 'read from memory exits 0' ($mr.Code -eq 0) "exit=$($mr.Code)"
+    Check 'read sees the armed walk and its zone' `
+        ($mr.Text -match 'state\s+2\s' -and $mr.Text -match 'bullets\s+1\s+\(the live snapshot; zone 3\)') ''
+    Check 'the memory walk is the source of the threats' ($mr.Text -match 'source\s+memory') ''
+    Check 'the threat is the live bullet, not a ring prediction' `
+        ($mr.Text -match 'threats \(1\)' -and $mr.Text -match 'live=\(17\.50,-3\.25\)') ''
+    Check 'the key carries the zone and the node serial' ($mr.Text -match 'key=0x300001457') ''
+    Check 'the solver decides on the live bullet' `
+        ($mr.Text -match 'decision' -and $mr.Text -match '(Move|Escape|NoAdmissible)') ''
+
+    # The production loop, on the same blocks.  One second is shorter than the liveness
+    # window, so a static fabricated state block is not "stale" -- what this asserts is the
+    # source switch and the shutdown path, not the clock.
+    $lv = Invoke-Host @('live', '--dry-run', '--seconds', '1', '--quiet', '--source', 'mem')
+    $lvFile = Join-Path $ev 'live-mem.txt'
+    Set-Content -LiteralPath $lvFile -Value $lv.Text
+    Write-Host $lv.Text
+    Check 'the live loop runs on the memory walk' ($lv.Code -eq 0) "exit=$($lv.Code)"
+    Check 'every live frame took its threats from memory' `
+        ($lv.Text -match 'dodge source mem=([1-9]\d*) ring=0') ''
+} finally {
+    if ($state2) { $state2.Dispose() }
+    if ($pm2) { $pm2.Dispose() }
+    if ($stateMap2) { $stateMap2.Dispose() }
+    if ($pmMap2) { $pmMap2.Dispose() }
 }
 
 if ($failed -eq 0) {

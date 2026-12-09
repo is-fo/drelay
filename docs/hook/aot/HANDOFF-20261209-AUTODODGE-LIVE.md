@@ -45,6 +45,12 @@ are the ranked hypotheses in §4.
 > `ProbeMemory.cs`, printed by `DodgeHost projread`) but its **decision path still predicts from
 > the wire ring** — that is the operator's complaint above. Items 1-3 below remain useful, but
 > the accurate fix is now an integration, not a research task.
+>
+> **Further update:** the integration exists as of run 10 — `ProjMemThreats` (in
+> `hook/tools/DodgeHost`) builds the solver's trajectories from the live position and measured
+> velocity, and the host decides from memory by default (`--source auto`). See
+> [`HANDOFF-20261209-PROJMEM-CONSUMER.md`](HANDOFF-20261209-PROJMEM-CONSUMER.md); it is proven
+> offline, and the live steering run is that page's §3.
 
 The immediate work order:
 
@@ -57,8 +63,8 @@ The immediate work order:
    (measured p50 10.3; type 1136 4.4; singles up to 12.4).
 4. ~~Only then consider reading the client's live projectile list from memory~~ — **done** on
    2026-12-09: the walk exists, works live, and publishes `drelayProjMem` (49 bullets with
-   velocity in run 6). The host integration is the open half, see
-   [`HANDOFF-20261209-PROJECTILE-MEMORY.md`](HANDOFF-20261209-PROJECTILE-MEMORY.md) §5.
+   velocity in run 6). The host integration is done too:
+   [`HANDOFF-20261209-PROJMEM-CONSUMER.md`](HANDOFF-20261209-PROJMEM-CONSUMER.md).
 
 ---
 

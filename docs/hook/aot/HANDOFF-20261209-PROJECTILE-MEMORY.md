@@ -1,5 +1,10 @@
 # HANDOFF 2026-12-09 — reading enemy projectiles from memory
 
+> **The decision path has moved on.** [`HANDOFF-20261209-PROJMEM-CONSUMER.md`](HANDOFF-20261209-PROJMEM-CONSUMER.md)
+> records run 10 (`projmem10`, the reader's acceptance pass), the zone generation the walk now
+> publishes, and `DodgeHost`'s live consumer (`ProjMemThreats`, `--source auto|ring|mem`). §3 and
+> §5.1 below are superseded by that page; everything about the *reader* stands as written.
+
 **Branch:** `feat/autododge`. **Last commits:** `8326bf8` (the reader), `7fda7b0`
 (position offset + scan hardening), `de18f83` (resumable scan), `a4ba9cf` (follow a
 replaced World), `0c9d894`/`c39f3ee` (learn the moving class, vote ordering + survey), and the
@@ -16,11 +21,7 @@ at `dist=0.00`) and it learned `0x7ff63c3b0db0` — the run-6 projectile class �
 counter-examples. The record now carries the node's **zone-scoped serial** (`+0xD0`, published
 in `flags`; run 9 shows it repeats across a zone transition, so the consumer resets its map
 when the World/layer changes). The decision path in `DodgeHost` (`ThreatBook`, still ring-only)
-is the remaining integration. Offline: 60 checks, 0 failed.
-
-Read with: [`PROJECTILE-MEMORY.md`](PROJECTILE-MEMORY.md) (design, algorithm and log-reading
-instructions), [`DIRECT-CALL.md`](DIRECT-CALL.md) §3 (the measured
-`World → Player → Position` chain).
+is the remaining integration. Offline: 62 checks, 0 failed.
 
 Read with: [`PROJECTILE-MEMORY.md`](PROJECTILE-MEMORY.md) (design, algorithm and log-reading
 instructions), [`DIRECT-CALL.md`](DIRECT-CALL.md) §3 (the measured
@@ -283,7 +284,7 @@ record's `flags` word now. `+0x15C` moved from `0x3f67d101` to `0x3f800000` betw
 ```powershell
 cd C:\Users\isvac\drelaysuite\src
 .\hook\tools\native\StateProbe\build.ps1
-.\hook\tools\native\StateProbe\Test-StateProbe.ps1 -NoBuild   # expect 0 failed (60)
+.\hook\tools\native\StateProbe\Test-StateProbe.ps1 -NoBuild   # expect 0 failed (62)
 .\hook\tools\agent\Start-LiveRun.ps1 -Tag projmem10 -Seconds 900
 ```
 
@@ -387,6 +388,7 @@ integrator) and `Test-StateProbe.ps1` pins all of it.
 | `hook/obj/native/projmem7-20261209-050601/state.log` | **run 7: one vote learned a character class (`count` up to 178, `vel` at most 26), the real class moving and unvoted, `+0xD0` named as the identity candidate, a replaced `World` survived** |
 | `hook/obj/native/projmem8-20261209-052752/state.log` | **run 8: 29 votes, three-vote rule still learned a mostly static class (`count` ~20, `same=107145`); `projgate` reachable (`near=15`); `+0xD0` proven unique per node and stable over 20 walks** |
 | `hook/obj/native/projmem9-20261209-054231/state.log` | **run 9: the acceptance pass under three votes — two stray votes refused, then six at `dist=0.00` after the zone change, `count==vel` (21/21, 23/23, 22/22); `projnear` shows the refused zone at 3.75-15 u; the `+0xD0` serial is zone-scoped (1457/1458 twice)** |
+| `hook/obj/native/projmem10-20261209-055736/state.log` | **run 10: the reader's acceptance pass again — a zone refused at 5-15 u (`projnear` naming only the static anchor class), then `0x7ff63c3b0db0` learned from votes at `dist=0.00` (5/7, `moved=23`), `count` to 78 with `count==vel` in 92/109 snapshots, three zones in both transition forms, `maxus` 47-63 ms. See [`HANDOFF-20261209-PROJMEM-CONSUMER.md`](HANDOFF-20261209-PROJMEM-CONSUMER.md)** |
 | `hook/obj/native/state-selftest/world.log` | offline: the decoy static class loses to the moving one, and the survey names the learned table |
 | `hook/obj/native/state-selftest/world-pinned.log` | offline: a good pin verifies with no scan |
 | `hook/obj/native/state-selftest/world-pin-bad.log` | offline: a wrong pin falls back to the scan |

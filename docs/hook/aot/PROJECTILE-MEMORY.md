@@ -9,7 +9,7 @@ new node and the walk **refused to learn** from the two stray votes, then the zo
 the announcements exactly on the bullet nodes (six votes at `dist=0.00`) and it learned
 `0x7ff63c3b0db0`, publishing `count=21 vel=21`, `23/23`, `15/15`, `22/22`. `+0xD0` is the
 node's **zone-scoped serial** and is now published in the record's `flags` word. Everything
-offline is green (60 checks).
+offline is green (62 checks).
 
 Read with: [`HANDOFF-20261209-AUTODODGE-LIVE.md`](HANDOFF-20261209-AUTODODGE-LIVE.md) §4 (why
 the wire cannot answer "where is the bullet"), [`DIRECT-CALL.md`](DIRECT-CALL.md) (the
@@ -42,7 +42,7 @@ Nothing is guessed by name: the 5.9.0 image is obfuscated, so `metablob.py find 
 is `ABSENT` and there is no type name to look up. Nothing is guessed by offset either: only
 `World+0x3E8` and the position field are measured facts; everything else is found by a witness.
 
-**What is proven, offline.** `Test-StateProbe.ps1` (60 checks) builds the same object shape in
+**What is proven, offline.** `Test-StateProbe.ps1` (62 checks) builds the same object shape in
 `StateHost --world` and asserts: discovery returns the fabricated offsets exactly
 (`layeroff=0x400`, `listoff=0x18`), the MethodTable is learned from the wire spawns, a moving
 node is published with the correct velocity (8,3 u/s within tolerance), and the discovery
@@ -205,6 +205,17 @@ block is double-written under an odd/even `seq`. Velocity is `Δposition / Δtic
 larger than 4 u in one tick (a teleport, an anchored re-parent, a recycled previous entry) is
 reported as **unknown** rather than as 9000 u/s.
 
+The header also carries the **zone generation** at `+104` (`zone`, mirrored in `drelayState` at
+`projZone`, 308). It starts at 0, becomes 1 on the first layer the walk adopts, and rises when
+the client replaces the `World` **or** replaces the layer object / child `List` the walk is
+reading. That second form is what runs 6 and 10 showed: the same `World` pointer with a
+different layer (672→347 and 767→371 nodes) and no `projmem world changed` line. The identity
+is the layer's container/list objects, not the backing array: a `List` reallocates its array as
+the zone fills up (run 10 grew 371→786 nodes) and that must not read as a zone change. A
+consumer keying on `serial` pairs it with `zone`, so a key can never match a different zone's
+bullet; nothing else needs resetting, because the sample set is rebuilt from the live record
+every walk.
+
 ---
 
 ## 3. The live run
@@ -304,7 +315,7 @@ a real detour on a host function with a `World*` argument (`SH_WORLDHOOK=1`, the
 not the frame-anchor fallback), and the detour is then handed a second World object
 (`SH_WORLDSWAP=1`) — the zone change — after which the walk must re-arm and publish a
 measured velocity from the new zone. `SH_FROZEN=1` is the negative control: bullets that
-never move must log `vel=0` plus `projmem vel NONE`. 60 checks, 0 failed.
+never move must log `vel=0` plus `projmem vel NONE`. 62 checks, 0 failed.
 
 ### 3.0.2 The fourth pair (2026-12-09 03:46 and 03:48, both `projmem4`)
 
@@ -610,26 +621,27 @@ own `FOUND`. `projmt` is only useful within one process; the layer offsets are b
 
 ## 4. Next, after the live run
 
-1. **`DodgeHost` reads `drelayProjMem`** and builds each threat's samples from the observed
-   position and velocity, re-anchored every tick — the old adapter's anchor rule, without the
-   `ProjDesc` model. The wire ring stays for spawn events. The read side is done
-   (`ProjMemBlock`, `DodgeHost projread`, checked offline) and the record now carries the
-   zone-scoped serial, so the decision path (`ThreatBook`, still ring-only) is the remaining
-   integration: key a threat by `serial`, drop the map on a World/layer change and on any
-   `serial` that stops appearing.
+1. **The decision path now consumes the live bullets.** `ProjMemThreats` (`hook/tools/
+   DodgeHost`) fills each threat's samples from the observed position and measured velocity,
+   re-anchored every walk — the old adapter's anchor rule, without the `ProjDesc` model. The
+   wire ring is the fallback until the walk is armed (`--source auto|ring|mem`). A record whose
+   velocity is not yet measured is published as a stationary hazard at its observed position
+   (never as a guessed direction). Threats are keyed `(zone, serial)`. See
+   [`HANDOFF-20261209-PROJMEM-CONSUMER.md`](HANDOFF-20261209-PROJMEM-CONSUMER.md).
 2. **Watch the zones where the walk refuses to learn.** Run 9 shows the healthy outcome
    (announcements 3.75-15 u from every new node, no filter, then a good zone and 6 votes at
    `dist=0.00`), while runs 7/8 show the unhealthy one (stray votes reaching the bar in a
    crowded muzzle). If a refused zone is where the fight is happening, the lever is the vote
    geometry: distance **and** direction, or `listoff=392`. `projnear` is the input.
-3. **Removal stops being a timer**: a bullet whose `serial` is no longer in the live set is
-   gone, which retires the ghost class (`HANDOFF §4.4` hypothesis 1) outright.
+3. **Removal stops being a timer**: a bullet whose `(zone, serial)` is no longer in the live
+   set is gone, which retires the ghost class (`HANDOFF §4.4` hypothesis 1) outright.
 4. **Families**: with live positions, a curved or homing bullet is *observed* to curve; the
    velocity estimate lags by one tick but the position never lags. `ProjDesc` (for a
    curvature prediction) becomes an accuracy improvement, not a correctness requirement.
 5. **Ownership**: the live read can carry the node's `HitsPlayer`/`LocalSeedDerived` booleans
    once their offsets are derived the same way (a hex dump of a bullet, plus the wire's own
-   owner/anchor behaviour, is the input to that derivation).
+   owner/anchor behaviour, is the input to that derivation). Until then the consumer publishes
+   every learned-class bullet as `HitsPlayer = true` — an over-approximation of danger.
 6. **The cold-start walk.** A new layer costs one 44-200 ms walk (run 6: `maxus=200024`; run 7:
-   44.5 ms; run 9: 69 ms). Spreading the first walk over a few ticks would remove the only
-   frame the reader can visibly drop.
+   44.5 ms; run 9: 69 ms; run 10: 48-63 ms). Spreading the first walk over a few ticks would
+   remove the only frame the reader can visibly drop.

@@ -42,14 +42,19 @@ namespace Drelay.DodgeHost
         private readonly DodgeSolver _solver;
         private readonly DodgeSnapshot _snapshot = new DodgeSnapshot();
         private readonly ThreatBook _book = new ThreatBook();
+        private readonly ProjMemThreats _live = new ProjMemThreats();
         private readonly double _epoch;
 
         private IStateChannel _state;
         private ISpawnChannel _ring;
+        private ProjMemBlock _projmem;
+        private ProjMemSnapshot _projSnap;
+        private string _projError;
         private StreamWriter _log;
         private volatile bool _stop;
         private bool _ownsState;
         private bool _ownsRing;
+        private bool _ownsProjmem;
 
         private long _frames;
         private long _moves;
@@ -59,6 +64,8 @@ namespace Drelay.DodgeHost
         private long _noThreat;
         private long _logLines;
         private long _threatFrames;
+        private long _memFrames;
+        private long _ringFrames;
         private double _lastSummarySeconds;
         private readonly Liveness _liveness = new Liveness();
 
@@ -110,8 +117,33 @@ namespace Drelay.DodgeHost
 
         public int RunLive()
         {
-            if (!Open())
+            if (!Open(requireRing: false))
             {
+                Close();
+                return 2;
+            }
+
+            // At least one sensor must exist, and the one that was asked for must be the one
+            // that does.  A run that silently falls back from `--source mem` to the wire would
+            // look like a working memory reader in the log.
+            if (_ring == null && _projmem == null)
+            {
+                Console.Error.WriteLine(
+                    "no projectile sensor: the probe has neither drelayProjectiles (capture=1) " +
+                    "nor drelayProjMem (projmem=1)");
+                Close();
+                return 2;
+            }
+            if (_options.ProjectileSource == "mem" && _projmem == null)
+            {
+                Console.Error.WriteLine(
+                    "--source mem was asked for, but drelayProjMem is not openable: {0}", _projError);
+                Close();
+                return 2;
+            }
+            if (_options.ProjectileSource == "ring" && _ring == null)
+            {
+                Console.Error.WriteLine("--source ring was asked for, but drelayProjectiles is not openable");
                 Close();
                 return 2;
             }
@@ -223,7 +255,7 @@ namespace Drelay.DodgeHost
 
                 if (_ring == null)
                 {
-                    Console.WriteLine("ring          NOT FOUND (the dodge needs capture=1)");
+                    Console.WriteLine("ring          NOT FOUND (the wire model needs capture=1)");
                 }
                 else
                 {
@@ -247,6 +279,8 @@ namespace Drelay.DodgeHost
                     _book.Expire(now, _options);
                 }
 
+                RefreshProjMem();
+                PrintProjMem();
                 BuildSnapshot(st, now, 1.0 / _options.Hz, stale: false);
                 DodgeDecision d = _solver.Decide(_snapshot);
                 PrintThreats();
@@ -308,6 +342,7 @@ namespace Drelay.DodgeHost
                     _book.Ingest(_ring, Stopwatch.Frequency, _options);
                     _book.Expire(now, _options);
                 }
+                RefreshProjMem();
                 BuildSnapshot(st, now, dt, stale);
                 if (_snapshot.Threats.Count > 0) _threatFrames++;
                 DodgeDecision decision = _solver.Decide(_snapshot);
@@ -335,6 +370,12 @@ namespace Drelay.DodgeHost
             }
 
             if (!_options.Quiet) PrintSummary(lastDecision, _state.Read());
+            // Which sensor actually decided, over the whole run.  A run that says `mem=0` while
+            // the walk was armed is a host defect, and it must be visible without reading 900 s
+            // of decision lines.
+            Console.WriteLine(
+                "dodge source mem={0} ring={1} threatFrames={2} frozenTotal={3} zones={4}",
+                _memFrames, _ringFrames, _threatFrames, _live.Frozen, _live.ZoneChanges);
             return 0;
         }
 
@@ -392,10 +433,74 @@ namespace Drelay.DodgeHost
             p.SafeWorld = false;
             _snapshot.Player = p;
 
-            if (_ring != null)
+            // Which sensor decides.  The memory walk is authoritative the moment it is armed,
+            // including `count == 0`: "the probe sees no bullets" must not be overridden by a
+            // ring still holding the last two seconds of spawns.  Before it is armed (the
+            // MethodTable is still being learned, or the walk failed) the wire model is used.
+            if (UseMem())
+            {
+                _live.Fill(_snapshot, _projSnap, _options);
+                _memFrames++;
+            }
+            else if (_ring != null)
             {
                 _book.Fill(_snapshot, nowSeconds, _options);
+                _ringFrames++;
             }
+        }
+
+        /// <summary>True when this frame's threats come from `drelayProjMem`.</summary>
+        private bool UseMem()
+        {
+            if (_projSnap == null) return false;
+            if (_options.ProjectileSource == "ring") return false;
+            if (_options.ProjectileSource == "mem") return _projSnap.State == 2;
+            return _projSnap.State == 2;   // auto: the armed walk wins outright
+        }
+
+        /// <summary>
+        /// One consistent read of `drelayProjMem` per frame.  A read failure is remembered (and
+        /// printed) rather than treated as "no bullets": the two are different facts, and the
+        /// host must not steer on the wrong one.
+        /// </summary>
+        private void RefreshProjMem()
+        {
+            _projSnap = null;
+            if (_projmem == null) return;
+            ProjMemSnapshot s;
+            string error;
+            if (_projmem.TryRead(out s, out error))
+            {
+                _projSnap = s;
+                _projError = null;
+            }
+            else
+            {
+                _projError = error;
+            }
+        }
+
+        private void PrintProjMem()
+        {
+            if (_projmem == null)
+            {
+                Console.WriteLine("projmem       NOT FOUND ({0})", _projError ?? "not openable");
+                return;
+            }
+            if (_projSnap == null)
+            {
+                Console.WriteLine("projmem       NOT READABLE ({0})", _projError);
+                return;
+            }
+            Console.WriteLine("projmem");
+            Console.WriteLine("  state        {0}   (2 = armed: the walk learned the Projectile table)", _projSnap.State);
+            Console.WriteLine("  bullets      {0}   (the live snapshot; zone {1})", _projSnap.Count, _projSnap.Zone);
+            Console.WriteLine("  mt          0x{0:X8}  nodes {1}  frames {2}", _projSnap.Mt, _projSnap.Nodes, _projSnap.Frames);
+            Console.WriteLine("  layout      layeroff 0x{0:X} listoff {1} listmode {2}",
+                _projSnap.LayerOff, _projSnap.ListOff, _projSnap.ListMode);
+            Console.WriteLine("  cost        {0} us (max {1} us)  spawns {2} votes {3}",
+                _projSnap.CostUs, _projSnap.MaxCostUs, _projSnap.SpawnsSeen, _projSnap.Votes);
+            Console.WriteLine("  source      {0}  (--source {1})", UseMem() ? "memory" : "wire", _options.ProjectileSource);
         }
 
         private void Count(DodgeDecision d)
@@ -421,6 +526,10 @@ namespace Drelay.DodgeHost
             _log.Write(RelSeconds.ToString("0.000", CultureInfo.InvariantCulture));
             _log.Write(" threats=");
             _log.Write(_snapshot.Threats.Count.ToString(CultureInfo.InvariantCulture));
+            _log.Write(" src=");
+            _log.Write(UseMem() ? "M" : (_ring != null ? "R" : "N"));
+            _log.Write(" zone=");
+            _log.Write(_projSnap != null ? _projSnap.Zone.ToString(CultureInfo.InvariantCulture) : "0");
             _log.Write(" action=");
             _log.Write(d.Action.ToString());
             _log.Write(" reason=");
@@ -458,10 +567,14 @@ namespace Drelay.DodgeHost
         {
             string line = string.Format(
                 CultureInfo.InvariantCulture,
-                "dodge {0,7:0.0}s threats={1,2} {2,-8} {3,-18} heading={4,7:0.0}deg hp={5,4} frames={6} moves={7} stand={8} escape={9} degraded={10} pos=({11:0.00},{12:0.00})",
+                "dodge {0,7:0.0}s threats={1,2} {2,-8} {3,-18} heading={4,7:0.0}deg hp={5,4} frames={6} moves={7} stand={8} escape={9} degraded={10} src={11} zone={12} frozen={13} pos=({14:0.00},{15:0.00})",
                 RelSeconds, _snapshot.Threats.Count, d.Action, d.Reason,
                 d.HeadingRadians * (180.0 / Math.PI), st.Health, _frames, _moves, _stands,
-                _escapes, _degraded, st.PlayerX, st.PlayerY);
+                _escapes, _degraded,
+                UseMem() ? "mem" : (_ring != null ? "ring" : "none"),
+                _projSnap != null ? _projSnap.Zone : 0,
+                _live.FrozenLast,
+                st.PlayerX, st.PlayerY);
             Console.WriteLine(line);
         }
 
@@ -536,6 +649,23 @@ namespace Drelay.DodgeHost
                 }
             }
 
+            try
+            {
+                _projmem = ProjMemBlock.Open();
+                _ownsProjmem = true;
+            }
+            catch (Exception ex)
+            {
+                _projmem = null;
+                _projError = ex.Message;
+                if (_options.ProjectileSource == "mem")
+                {
+                    Console.Error.WriteLine(
+                        "--source mem was asked for, but drelayProjMem is not openable: {0}", ex.Message);
+                    return false;
+                }
+            }
+
             if (!string.IsNullOrEmpty(_options.LogPath))
             {
                 try
@@ -579,6 +709,9 @@ namespace Drelay.DodgeHost
             }
             if (_ring != null && _ownsRing) { ((ProjectileRing)_ring).Dispose(); }
             _ring = null;
+            if (_projmem != null && _ownsProjmem) { _projmem.Dispose(); }
+            _projmem = null;
+            _projSnap = null;
             if (_state != null && _ownsState) { ((StateBlock)_state).Dispose(); }
             _state = null;
         }

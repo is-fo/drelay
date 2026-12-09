@@ -202,6 +202,101 @@ namespace Drelay.DodgeHost
                 return l.Update(3.0, 8, 7, 7) == LivenessState.Alive;
             });
 
+            Check("a live bullet keeps its observed position and measured velocity", () =>
+            {
+                HostOptions o = new HostOptions();
+                ProjMemThreats live = new ProjMemThreats();
+                DodgeSnapshot s = NewSnapshot(o, now);
+                ProjMemSnapshot snap = LiveSnapshot(3, 0, 1);   // armed, zone 3
+                snap.Records[0] = Live(5.0f, 0.0f, -10.0f, 0.0f, 0x1457);
+                int n = live.Fill(s, snap, o);
+                if (n != 1 || s.Threats.Count != 1) return false;
+                Trajectory t = s.Threats[0];
+                // t = 0 is the live position; 300 ms at -10 u/s is 3 units west.
+                return Math.Abs(t.LiveX - 5.0f) < 0.001f
+                    && Math.Abs(t.LiveY) < 0.001f
+                    && Math.Abs(t.XAt(10) - 2.0f) < 0.05f
+                    && t.Count == 21
+                    && Math.Abs(t.StepMs - 30.0f) < 0.001f
+                    && live.Frozen == 0;
+            });
+
+            Check("a record with no measured velocity is stationary, not a guess", () =>
+            {
+                HostOptions o = new HostOptions();
+                ProjMemThreats live = new ProjMemThreats();
+                DodgeSnapshot s = NewSnapshot(o, now);
+                ProjMemSnapshot snap = LiveSnapshot(3, 0, 1);
+                snap.Records[0] = Live(4.0f, 1.0f, 0.0f, 0.0f, 0x1458);
+                live.Fill(s, snap, o);
+                Trajectory t = s.Threats[0];
+                for (int i = 0; i < t.Count; i++)
+                {
+                    if (Math.Abs(t.Xs[i] - 4.0f) > 1e-5f || Math.Abs(t.Ys[i] - 1.0f) > 1e-5f) return false;
+                }
+                return live.Frozen == 1 && t.Alive[0];
+            });
+
+            Check("the key is (zone, serial), so two zones cannot collide", () =>
+            {
+                HostOptions o = new HostOptions();
+                ProjMemThreats live = new ProjMemThreats();
+                DodgeSnapshot s = NewSnapshot(o, now);
+                ProjMemSnapshot one = LiveSnapshot(3, 0, 1);
+                one.Records[0] = Live(5.0f, 0.0f, -1.0f, 0.0f, 0x1457);
+                live.Fill(s, one, o);
+                long first = s.Threats[0].Key;
+                ProjMemSnapshot two = LiveSnapshot(4, 0, 1);
+                two.Records[0] = Live(5.0f, 0.0f, -1.0f, 0.0f, 0x1457);
+                live.Fill(s, two, o);
+                long second = s.Threats[0].Key;
+                return first == ProjMemThreats.KeyOf(3, 0x1457, 0)
+                    && second == ProjMemThreats.KeyOf(4, 0x1457, 0)
+                    && first != second
+                    && live.ZoneChanges == 2;
+            });
+
+            Check("the cull and the cap keep the nearest bullets", () =>
+            {
+                HostOptions o = new HostOptions { Cull = 12.0, MaxThreats = 1 };
+                ProjMemThreats live = new ProjMemThreats();
+                DodgeSnapshot s = NewSnapshot(o, now);
+                ProjMemSnapshot snap = LiveSnapshot(1, 0, 3);
+                snap.Records[0] = Live(20.0f, 0.0f, 0.0f, 0.0f, 11);   // outside the cull
+                snap.Records[1] = Live(2.0f, 0.0f, 0.0f, 0.0f, 12);    // nearest
+                snap.Records[2] = Live(9.0f, 0.0f, 0.0f, 0.0f, 13);    // inside, capped away
+                live.Fill(s, snap, o);
+                return s.Threats.Count == 1
+                    && Math.Abs(s.Threats[0].LiveX - 2.0f) < 0.001f
+                    && live.Culled == 1
+                    && live.Dropped == 1;
+            });
+
+            Check("a live head-on bullet produces a safe move", () =>
+            {
+                HostOptions o = new HostOptions();
+                ProjMemThreats live = new ProjMemThreats();
+                DodgeSnapshot s = NewSnapshot(o, now);
+                ProjMemSnapshot snap = LiveSnapshot(2, 0, 1);
+                snap.Records[0] = Live(6.0f, 0.0f, -10.0f, 0.0f, 0x1457);
+                live.Fill(s, snap, o);
+                DodgeDecision d = NewSolver(o).Decide(s);
+                if (d.Action != DodgeAction.Move) return false;
+                double sep = MinSeparation(s, d.HeadingRadians, 0.5);
+                double toward = Math.Abs(Math.Atan2(Math.Sin(d.HeadingRadians), Math.Cos(d.HeadingRadians)));
+                return toward >= (Math.PI / 4.0) && sep > 0.5;
+            });
+
+            Check("an armed walk with no bullets publishes no threats", () =>
+            {
+                HostOptions o = new HostOptions();
+                ProjMemThreats live = new ProjMemThreats();
+                DodgeSnapshot s = NewSnapshot(o, now);
+                ProjMemSnapshot snap = LiveSnapshot(2, 0, 0);
+                int n = live.Fill(s, snap, o);
+                return n == 0 && s.Threats.Count == 0 && live.Armed && live.Records == 0;
+            });
+
             Console.WriteLine();
             Console.WriteLine("{0}/{1} PASS", _passed, _passed + _failed);
             return _failed == 0 ? 0 : 1;
@@ -266,6 +361,31 @@ namespace Drelay.DodgeHost
             rec.SpawnSeconds = spawnSeconds;
             rec.Damage = 10;
             return rec;
+        }
+
+        /// <summary>A `drelayProjMem` snapshot as the walk publishes it, without a mapping.</summary>
+        private static ProjMemSnapshot LiveSnapshot(int zone, int mt, int count)
+        {
+            ProjMemSnapshot s = new ProjMemSnapshot();
+            s.Magic = ProjMemBlock.MagicValue;
+            s.Version = ProjMemBlock.VersionValue;
+            s.State = 2;
+            s.Mt = mt;
+            s.Zone = zone;
+            s.Count = count;
+            s.Records = new LiveProj[count < 1 ? 1 : count];
+            return s;
+        }
+
+        private static LiveProj Live(float x, float y, float vx, float vy, int serial)
+        {
+            LiveProj r = default(LiveProj);
+            r.X = x;
+            r.Y = y;
+            r.Vx = vx;
+            r.Vy = vy;
+            r.Serial = serial;
+            return r;
         }
 
         /// <summary>

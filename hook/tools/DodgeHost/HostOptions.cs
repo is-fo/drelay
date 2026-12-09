@@ -74,6 +74,15 @@ namespace Drelay.DodgeHost
         /// operator's exclusion for anything the ring carries that is not a threat.</summary>
         public readonly List<int> IgnoreOwners = new List<int>();
 
+        /// <summary>
+        /// Which sensor feeds the threats: `auto` (the memory walk once it is armed, the wire
+        /// ring before that), `ring` (always the wire), `mem` (always the memory walk, and
+        /// refusing to start without it).  `auto` is the default because the walk is armed in
+        /// the first frame on this build, and its bullets carry measured velocity; the ring is
+        /// the fallback for a run with `projmem=0` or while the MethodTable is still learning.
+        /// </summary>
+        public string ProjectileSource = "auto";
+
         public string LogPath;
 
         public bool Quiet;
@@ -114,6 +123,16 @@ namespace Drelay.DodgeHost
                     case "--samples": if (!Int(next, out o.Samples)) { error = Bad(a); return o; } i++; break;
                     case "--log": o.LogPath = next; i++; break;
                     case "--ignore-owner": if (!Int(next, out int owner)) { error = Bad(a); return o; } o.IgnoreOwners.Add(owner); i++; break;
+                    case "--source":
+                        if (next != null && (next.Equals("auto", StringComparison.OrdinalIgnoreCase)
+                                          || next.Equals("ring", StringComparison.OrdinalIgnoreCase)
+                                          || next.Equals("mem", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            o.ProjectileSource = next.ToLowerInvariant();
+                        }
+                        else { error = "--source needs auto, ring or mem"; return o; }
+                        i++;
+                        break;
                     case "--gap-units":
                         if (next != null && next.Equals("radian", StringComparison.OrdinalIgnoreCase)) o.GapIsDegrees = false;
                         else if (next != null && next.Equals("degree", StringComparison.OrdinalIgnoreCase)) o.GapIsDegrees = true;
@@ -181,6 +200,7 @@ options
   --samples N          samples per trajectory (<=21)                   [21]
   --gap-units U        degree | radian for AngleGap                    [degree]
   --ignore-owner N     drop this owner id (repeatable)
+  --source S           auto | ring | mem: which sensor feeds the threats [auto]
   --log PATH           write one line per decision
   --quiet              no per-second console summary
 ";

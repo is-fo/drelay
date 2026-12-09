@@ -49,8 +49,8 @@ namespace Drelay.DodgeHost
                     "state {0} mt 0x{1:X8} frames {2} seq {3}",
                     s.State, s.Mt, s.Frames, s.Seq);
                 Console.WriteLine(
-                    "count {0} nodes {1} player ({2}, {3})",
-                    s.Count, s.Nodes, F(s.PlayerX), F(s.PlayerY));
+                    "count {0} nodes {1} player ({2}, {3}) zone {4}",
+                    s.Count, s.Nodes, F(s.PlayerX), F(s.PlayerY), s.Zone);
                 Console.WriteLine(
                     "layout layeroff 0x{0:X} listoff {1} listmode {2}",
                     s.LayerOff, s.ListOff, s.ListMode);

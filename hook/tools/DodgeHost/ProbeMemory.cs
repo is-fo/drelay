@@ -359,8 +359,8 @@ namespace Drelay.DodgeHost
         public int Mt;
 
         /// <summary>The node's zone-scoped serial (`+0xD0`): stable for a node's life,
-        /// unique at one tick, and repeated across a zone transition -- reset any map
-        /// keyed on it when the probe reports a new World/layer.</summary>
+        /// unique at one tick, and repeated across a zone transition -- pair it with
+        /// <see cref="ProjMemSnapshot.Zone"/>, which is what says the zone changed.</summary>
         public int Serial;
     }
 
@@ -385,6 +385,14 @@ namespace Drelay.DodgeHost
         public long Votes;
         public float PlayerX;
         public float PlayerY;
+
+        /// <summary>
+        /// The zone generation: it rises when the client replaces the World OR the layer the
+        /// walk reads (runs 6 and 10 changed zone with the same `World` pointer).  The record
+        /// serial is unique only within a zone, so a key built from it must carry this.
+        /// </summary>
+        public int Zone;
+
         public LiveProj[] Records = Array.Empty<LiveProj>();
 
         public bool Valid => Magic == ProjMemBlock.MagicValue;
@@ -426,6 +434,7 @@ namespace Drelay.DodgeHost
         private const int OffVotes = 88;
         private const int OffPlayerX = 96;
         private const int OffPlayerY = 100;
+        private const int OffZone = 104;
 
         private MemoryMappedFile _map;
         private MemoryMappedViewAccessor _view;
@@ -522,6 +531,7 @@ namespace Drelay.DodgeHost
                 s.Votes = _view.ReadInt64(OffVotes);
                 s.PlayerX = StateBlock.ReadF32(_view, OffPlayerX);
                 s.PlayerY = StateBlock.ReadF32(_view, OffPlayerY);
+                s.Zone = _view.ReadInt32(OffZone);
 
                 LiveProj[] recs = new LiveProj[count];
                 for (int i = 0; i < count; i++)

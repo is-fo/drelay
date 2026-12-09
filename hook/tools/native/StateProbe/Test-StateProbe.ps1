@@ -166,6 +166,13 @@ Check 'every published bullet carries its velocity in the snapshot' `
     (($wt | Select-String -Pattern 'projmem state=2 .*count=([1-9]\d*) vel=([1-9]\d*)').Count -gt 0)
 Check 'the walk is armed (state=2) and publishes a non-zero count' `
     (($wt | Select-String -Pattern 'projmem state=2 mt=0x[0-9a-f]+ count=[1-9]').Count -gt 0)
+# The record serial is zone-scoped (run 9 saw 1457/1458 in two consecutive zones),
+# so a consumer keyed on it must know when the zone changed. The walk publishes the
+# generation; zero means it never adopted a layer, which would be a silent identity bug.
+$zoneLine = $wt | Select-String -Pattern 'projmem state=\d+ .*zone=(\d+)' | Select-Object -Last 1
+Check 'the walk publishes a zone generation' `
+    ($zoneLine -and [int]$zoneLine.Matches[0].Groups[1].Value -ge 1) `
+    $(if ($zoneLine) { "zone=$($zoneLine.Matches[0].Groups[1].Value)" } else { '' })
 
 # The fallback: World.Player points at an object that is not in the layer, which
 # is what a wrong player offset looks like. The position witness must find it.
@@ -209,6 +216,15 @@ $after = @()
 if ($wc) { $after = $zst[(($zst.IndexOf($wc.Line)) + 1)..($zst.Count - 1)] }
 $rearmed = $after | Select-String -Pattern 'projmem state=2 mt=0x[0-9a-f]+ count=[1-9] vel=[1-9]' | Select-Object -Last 1
 Check 'the walk re-arms in the new zone with a measured velocity' ($null -ne $rearmed) $(if ($rearmed) { $rearmed.Line.Trim() } else { '' })
+# The same transition must move the zone generation, because that is the only thing
+# that tells a consumer its serial keys are stale. A counter that never rises would
+# leave two zones' bullets sharing keys.
+$zones = @($zst | Select-String -Pattern 'projmem state=\d+ .*zone=(\d+)' |
+           ForEach-Object { [int]$_.Matches[0].Groups[1].Value })
+Check 'the zone generation rises across the zone change (and the line carries it)' `
+    ($zones.Count -ge 2 -and $zones[-1] -gt $zones[0] -and `
+     [bool]($wc -and ($wc.Line -match 'zone=(\d+)'))) `
+    $(if ($zones.Count) { "zone $($zones[0]) -> $($zones[-1])" } else { '' })
 
 # The layer offsets are the default now (they have been 0x728/8 in every live run),
 # so a run must start armed instead of spending tens of seconds scanning: run B

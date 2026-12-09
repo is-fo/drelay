@@ -224,11 +224,18 @@ failing the witness falls back to the scan, and `layeroff=0` forces scan-first. 
 sequence counter — not a ring: the host wants "where are they now". Header 128 bytes:
 `magic`, `version`, `pid`, `seq` (odd = writing), `frames`, `count`, `state`, `mt`, `nodes`,
 `layeroff`, `listoff`, `listmode`, `costUs`, `maxCostUs`, `spawnsSeen`, `votes`,
-`playerX`, `playerY`, then 512 records of 24 bytes: `x, y, vx, vy, mt, serial`. `vx/vy` are
-the measured velocity between two walks (fractional-unit movement only; a larger delta is
-treated as unknown rather than claimed as speed). The same summary is mirrored in
+`playerX`, `playerY`, `zone`, then 512 records of 24 bytes: `x, y, vx, vy, mt, serial`.
+`vx/vy` are the measured velocity between two walks (fractional-unit movement only; a larger
+delta is treated as unknown rather than claimed as speed). The same summary is mirrored in
 `drelayState` at `projState` 284, `projCount` 288, `projMt` 292, `projNodes` 296,
-`projLayerOff` 300, `projListOff` 304, `projCostUs` 312.
+`projLayerOff` 300, `projListOff` 304, `projZone` 308, `projCostUs` 312.
+
+**The zone generation (`+104`).** Starts at 0, becomes 1 on the first layer the walk adopts,
+and rises when the `World` is replaced **or** when the layer object / child `List` the walk is
+reading is replaced. It is the layer's *objects*, not the child array: a `List` reallocates
+its array as the zone fills (run 10 grew 371→786 nodes) and that is not a zone change. The
+periodic `projmem state=... zone=N` line and the `projmem world changed ... zone=N` line carry
+it, and `projmem layer changed (zone=N container=... list=...)` names the same-World form.
 
 **Where it runs.** On the client's own logic tick, from the movement-integrator detour
 (`hook=1`), which always has `World*` in hand; the QPC frame anchor is the fallback for a
@@ -249,11 +256,11 @@ follows it without a hint — `nodes=` and the bullets change, `frames=` keeps r
 across the nodes of one class at one tick (run 6: 1866-1869; run 7: 515/520/524; run 8:
 347/349), stable over a node's life (run 8: the whole node unchanged over 20 walks; run 9: a
 moving bullet kept 1457), and **repeated across a zone transition** (run 9: 1457/1458 in two
-consecutive zones) — so it is a zone-scoped key: a consumer resets its map on a World/layer
-change. `+0x15C` is refuted (`1.0f` in the 03:4x runs, `0x3f3f7a32` in run 6, `0x3f67d101` →
-`0x3f800000` in run 9) and is read only as a tripwire. The dump trio
-(`bullet-first`/`bullet-peer`/`bullet-later`) is what produced these facts and stays in the
-probe for a new build.
+consecutive zones) — so it is a zone-scoped key, and the generation above is what says the
+zone changed: a consumer keys on `(zone, serial)`. `+0x15C` is refuted (`1.0f` in the 03:4x
+runs, `0x3f3f7a32` in run 6, `0x3f67d101` → `0x3f800000` in run 9) and is read only as a
+tripwire. The dump trio (`bullet-first`/`bullet-peer`/`bullet-later`) is what produced these
+facts and stays in the probe for a new build.
 
 | key | default | meaning |
 |---|---|---|
@@ -313,7 +320,7 @@ gate that rejected them (`prevmiss`, `jumps`, `dtzero`, `same`).
 ## Offline test
 
 ```powershell
-.\Test-StateProbe.ps1     # 60 checks: framing, parsers (Move/HealthUpdate/Projectiles),
+.\Test-StateProbe.ps1     # 62 checks: framing, parsers (Move/HealthUpdate/Projectiles),
                           # frame band, four-phase scan, Moving-byte offset, slot restore,
                           # and the projectile memory walk against a fabricated world.
 ```
