@@ -888,18 +888,33 @@ probe has no `RequestEscape`, and a stale snapshot must not read as a clear fram
 **Commands:**
 
 ```powershell
+# the normal live run: launch, inject, position in a dungeon, then hand over to the dodge
+.\hook\tools\agent\Start-DodgeRun.ps1 -Seconds 900
+
+# attach to a client that already has the probe
+.\hook\tools\agent\Start-DodgeRun.ps1 -NoLaunch -Seconds 900
+
 # the host's own checks (13/13 selftest, then 10 harness checks over sim and read)
 .\hook\tools\DodgeHost\Test-DodgeHost.ps1
 
 # against a live injected probe
 .\hook\tools\agent\Dodge-Live.ps1 -Read
-.\hook\tools\agent\Dodge-Live.ps1 -DryRun -Seconds 60      # Nexus, no steering
-.\hook\tools\agent\Dodge-Live.ps1 -Seconds 600             # after the dry run looks sane
 .\hook\tools\agent\Dodge-Live.ps1 -Stop                    # release from any shell
 ```
 
+**The Nexus dry-run stage was dropped by the operator's call, and the reason is sound.** A
+`-DryRun` never writes `cmdSteer`, so it cannot answer the first run's only question -- does
+the movement integrator apply the heading -- and a Nexus frame is not the projectile geometry
+the dodge exists for. `Start-DodgeRun.ps1` therefore goes straight to a dungeon and pauses
+there for the operator, and the write path is proven offline instead: the committed `sim`
+check runs the production loop with writes against an in-process probe, and an uncommitted
+live-path rehearsal (a synthetic seam created by the harness, the host run through
+`dotnet DodgeHost.dll`) decided on 101 frames, moved on 22, and left `cmdSteer=0` after the
+host exited. What remains unproven is the real client: the probe's blocks and the integrator,
+which the first `Start-DodgeRun.ps1` establishes.
+
 **Not done, and the honest next step:** no live dodge run has happened. The host has never
-commanded the real client; the first Nexus run is the evidence that the two blocks are read
+commanded the real client; the first `Start-DodgeRun.ps1` run is the evidence that the two blocks are read
 correctly in place, that `hookState 1` means the integrator applies the heading, and that the
 release leaves nothing held. Then the dungeon A/B (§5.4: `ProjHit` per minute, HP drops) is
 what can judge the straight-line model at all. The next decoders, in value order, are the

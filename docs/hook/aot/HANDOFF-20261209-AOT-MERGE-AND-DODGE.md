@@ -252,12 +252,17 @@ interface; the spawn records are already the snapshot it wants.
 
 ### 5.4 Safety and the operator
 
-- The dodge **steers the character**. It must be started with the operator's agreement, in the
-  Nexus first (other players' shots are enough spawns), then in a dungeon.
-- `focusguard` means the probe takes the foreground while steering; the operator will lose the
-  window. Say so before it starts.
+- The dodge **steers the character**. It must be started with the operator's agreement.
+  **Superseded 2026-12-09, by the operator's decision: no Nexus dry run -- go live first,
+  directly in a dungeon.** A `-DryRun` cannot answer whether the integrator applies the
+  heading, and Nexus geometry is not the geometry the dodge exists for;
+  `hook/tools/agent/Start-DodgeRun.ps1` pauses for the operator to be in position and then
+  hands the heading over. The write path is proven offline by `DodgeHost sim` instead.
+- **The focus bullet below no longer applies to the live seam.** The actuator is the direct
+  movement-integrator call: no key is synthesised and the window is not taken. `focusguard`
+  survives only in discovery/watch mode.
 - The probe releases the key on every exit path; a host crash must still leave `cmdSteer` at 0.
-  Write it in a `finally`.
+  Write it in a `finally`. `Dodge-Live.ps1 -Stop` is the recovery for a host killed outright.
 - Measure: `ProjHit` count per minute and HP drops from the probe log, before vs after. The
   first dodge is a success if it does not increase hits and does move.
 
@@ -323,10 +328,10 @@ header decoded, one spawn becomes one threat, and the decision is
 nothing, and wrote its evidence log and per-reason summary.
 
 **What is not proven, and is the next session's job.** A live dodge has not run. The first
-Nexus run is the evidence that the blocks are read correctly in place, that `hookState 1` means
-the integrator actually applies the heading, and that the release leaves nothing held. Only then
-is the dungeon A/B of §5.4 meaningful. `ProjHit` per minute and HP drops before/after remain the
-judge of the straight-line model.
+live run (`Start-DodgeRun.ps1`) is the evidence that the blocks are read correctly in place,
+that `hookState 1` means the integrator actually applies the heading, and that the release
+leaves nothing held. Only then is the dungeon A/B of §5.4 meaningful. `ProjHit` per minute and
+HP drops before/after remain the judge of the straight-line model.
 
 ## 6. Live-environment facts the next session needs
 

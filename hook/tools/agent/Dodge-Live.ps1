@@ -11,15 +11,22 @@
 # in `bin\drelay-state.ini`; `Start-LiveRun.ps1` writes all three.  `-Read` shows whether they
 # are in force (`hookState 1` on the integrator, a `ring` section with a moving head).
 #
-# READ THIS BEFORE THE FIRST LIVE RUN.  The dodge *steers the character*.  Start it in the
-# Nexus, where other players' projectiles are enough spawns to watch it decide; only then take
-# it into a dungeon.  While it is steering, it owns the heading -- the operator's own hands and
-# the client's keyboard are not consulted -- and `cmdSteer` is held until the threat set
-# empties.  The host releases the command on Ctrl+C, on the probe dying, and on every exit.
+# READ THIS BEFORE THE FIRST LIVE RUN.  The dodge *steers the character*.  The normal way in
+# is `Start-DodgeRun.ps1`: it launches, injects the probe, waits until the operator is in a
+# dungeon, and then hands the heading over.  While it is steering, it owns the heading -- the
+# operator's own hands and the client's keyboard are not consulted -- and `cmdSteer` is held
+# until the threat set empties.  The host releases the command on Ctrl+C, on the probe dying,
+# and on every exit.
 #
+# `-DryRun` is a seam-debugging tool, not a stage of the protocol: it never writes `cmdSteer`,
+# so it cannot answer whether the movement integrator applies the heading -- which is the only
+# question a first live run has.  The write path is exercised offline by
+# `hook/tools/DodgeHost/Test-DodgeHost.ps1` (`sim`), and the first real run is live.
+#
+#   .\Start-DodgeRun.ps1 -Seconds 900      # the normal live run (launch, position, dodge)
 #   .\Dodge-Live.ps1 -Read                 # seam + ring + one decision, no writes
-#   .\Dodge-Live.ps1 -DryRun -Seconds 60   # decide and log, never steer
-#   .\Dodge-Live.ps1 -Seconds 600          # dodge live (Nexus first)
+#   .\Dodge-Live.ps1 -DryRun -Seconds 60   # decide and log, for a seam fault
+#   .\Dodge-Live.ps1 -Seconds 600          # attach: dodge on an already-injected client
 #   .\Dodge-Live.ps1 -Stop                 # release cmdSteer from this shell
 #
 # The decision log lands in `hook\obj\native\dodge-<tag>-<stamp>\dodge.log`; one line per
@@ -132,9 +139,9 @@ Write-Host "  dry run    : $([bool]$DryRun)"
 Write-Host "  seconds    : $Seconds"
 Write-Host "  evidence   : $evidence"
 Write-Host ""
-Write-Host "The dodge steers the character. Start it in the Nexus; a dungeon only after the"
-Write-Host "decisions look sane. While cmdSteer is set the host owns the heading. Ctrl+C"
-Write-Host "releases the command, and so does the host on every exit path."
+Write-Host "The dodge steers the character. Use Start-DodgeRun.ps1 so you are already in"
+Write-Host "position before it starts; while cmdSteer is set the host owns the heading."
+Write-Host "Ctrl+C releases the command, and so does the host on every exit path."
 Write-Host ""
 
 & $program @prefix @hostArgs

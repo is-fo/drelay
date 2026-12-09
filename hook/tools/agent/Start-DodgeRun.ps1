@@ -1,0 +1,152 @@
+# Start-DodgeRun.ps1 -- one command for a live autododge session.
+#
+# WHY THIS EXISTS, AND WHY IT DOES NOT RUN A NEXUS DRY RUN FIRST.
+#
+# The dodge is a reaction to projectiles that are actually flying at the character.  A
+# `-DryRun` in the Nexus exercises the decision on projectiles that are not aimed at the
+# player, and it never writes `cmdSteer` -- so it cannot answer the only two questions a
+# first run has: does the integrator apply the heading, and does the character leave the
+# line.  This runner goes straight to a live session, with one pause for the operator to be
+# in a fight before the dodge takes the wheel.
+#
+# WHAT IT DOES
+#   1. writes the probe's ini (live=1, hook=1, capture=1, spawnlog=1, dumpwire=0)
+#   2. launches the client, reaches a character in a world, injects DrelayState.dll
+#   3. waits until the movement-integrator hook is reported
+#   4. stops and tells the operator to walk into a dungeon with enemies
+#   5. on Enter, starts Dodge-Live.ps1 for `-Seconds`, and releases on exit
+#
+# THE OPERATOR'S PART.  While the dodge is running it owns the heading: pressing WASD does
+# not steer.  Walk into the dungeon BEFORE pressing Enter.  If it goes wrong, Ctrl+C
+# releases; `Dodge-Live.ps1 -Stop` from another shell is the recovery for a killed host.
+#
+#   .\Start-DodgeRun.ps1 -Seconds 900                  # launch, inject, pause, dodge
+#   .\Start-DodgeRun.ps1 -NoLaunch -Seconds 900        # attach to an injected client
+#   .\Start-DodgeRun.ps1 -NoPause -Seconds 120         # start the dodge immediately
+#
+# The client is left running (the probe's own `seconds` keeps it) so the capture and the
+# `ProjHit` join can be read afterwards.
+[CmdletBinding()]
+param(
+    [int] $Seconds = 900,
+    [string] $Tag = 'dodge',
+    [ValidateSet('balanced', 'assist', 'evasive')]
+    [string] $Preset = 'balanced',
+    [switch] $NoLaunch,
+    [switch] $NoPause,
+    [int] $ProbeSeconds = 7200,
+    [string] $SteerKey = 'd',
+    [double] $Speed = 10.0,
+    [double] $PlayerRadius = 0.25,
+    [double] $BulletRadius = 0.16,
+    [switch] $Quiet
+)
+
+$ErrorActionPreference = 'Stop'
+$here = Split-Path -Parent $MyInvocation.MyCommand.Path
+$repo = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $here))
+$probe = Join-Path $repo 'hook\tools\native\StateProbe'
+$dll = Join-Path $probe 'bin\DrelayState.dll'
+$dodge = Join-Path $here 'Dodge-Live.ps1'
+
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$probeEvidence = Join-Path $repo "hook\obj\native\dodgerun-$Tag-$stamp"
+$probeLog = Join-Path $probeEvidence 'state.log'
+$game = $null
+
+if (-not $NoLaunch) {
+    if (-not (Test-Path -LiteralPath $dll)) {
+        Write-Host "the probe DLL is not built; building it..."
+        & (Join-Path $probe 'build.ps1')
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $dll)) {
+            throw "DrelayState.dll is missing at $dll and the build failed"
+        }
+    }
+
+    New-Item -ItemType Directory -Force -Path $probeEvidence | Out-Null
+
+    # `dumpwire=0`: the dodge needs `capture=1` for the recv hook that parses 0x56, but not
+    # the hex dumps of every frame.  `spawnlog=1` keeps the durable spawn lines, which are
+    # the after-run evidence for what the host was reacting to.
+    $ini = @"
+log=$probeLog
+frameriva=0x2c60e5
+window=1
+seconds=$ProbeSeconds
+capture=1
+dumpwire=0
+discover=1
+discoverdelayms=2000
+live=1
+hook=1
+hookrva=0x45b350
+steerkey=$SteerKey
+focusguard=1
+spawnlog=1
+"@
+    Set-Content -LiteralPath (Join-Path $probe 'bin\drelay-state.ini') -Value $ini -Encoding ascii
+
+    Write-Host "launching, reaching a world, injecting the probe..."
+    $game = & (Join-Path $here 'Enter-World.ps1') -DllPath $dll
+    Write-Host "client pid=$($game.Id); waiting for the movement-integrator hook..."
+
+    $deadline = (Get-Date).AddSeconds(90)
+    $found = $false
+    while ((Get-Date) -lt $deadline) {
+        if (Test-Path -LiteralPath $probeLog) {
+            $text = Get-Content -LiteralPath $probeLog -ErrorAction SilentlyContinue
+            if (($text | Select-String -SimpleMatch 'hook: integrator' -Quiet) -or
+                ($text | Select-String -SimpleMatch 'discover FOUND' -Quiet)) {
+                $found = $true
+                break
+            }
+        }
+        Start-Sleep -Seconds 1
+    }
+    if (-not $found) {
+        throw "the probe never reported the integrator hook or a discovery within 90 s; read $probeLog"
+    }
+    $hookLine = Get-Content -LiteralPath $probeLog -ErrorAction SilentlyContinue |
+                Select-String -SimpleMatch 'hook: integrator' | Select-Object -First 1
+    if ($hookLine) { Write-Host $hookLine.Line -ForegroundColor Green }
+} else {
+    Write-Host "attaching to an already-injected client (no launch, no new ini)"
+}
+
+Write-Host ""
+Write-Host "================= DODGE RUN ================="
+Write-Host "probe log : $probeLog"
+Write-Host "preset    : $Preset"
+Write-Host "duration  : $Seconds s"
+Write-Host ""
+Write-Host "Now: walk through a portal into a dungeon with enemies. Stand in the open"
+Write-Host "where shooters can see you. The dodge will take the heading when it starts,"
+Write-Host "so be where you want to be BEFORE pressing Enter."
+Write-Host ""
+Write-Host "While it runs: the dodge owns the heading (WASD will not steer). The relay's"
+Write-Host "auto-nexus can still extract you on low HP -- that is the relay, not a fault."
+Write-Host "============================================"
+Write-Host ""
+
+if (-not $NoPause) {
+    Read-Host "Press Enter to START the dodge (Ctrl+C to cancel)" | Out-Null
+}
+
+$dodgeArgs = @{
+    Seconds      = $Seconds
+    Tag          = $Tag
+    Preset       = $Preset
+    Speed        = $Speed
+    PlayerRadius = $PlayerRadius
+    BulletRadius = $BulletRadius
+}
+if ($Quiet) { $dodgeArgs['Quiet'] = $true }
+
+& $dodge @dodgeArgs
+$code = $LASTEXITCODE
+
+Write-Host ""
+Write-Host "dodge host exit: $code"
+Write-Host "probe log      : $probeLog"
+if ($game) { Write-Host "client pid     : $($game.Id)  (left running)" }
+exit $code
