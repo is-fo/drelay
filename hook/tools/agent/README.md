@@ -14,6 +14,7 @@ it says what is proven, what is missing, and what to build next.
 | `Steer-Live.ps1` | the decision-host seam: read the probe's `drelayState` block, write `cmdAngle`/`cmdSteer`, report where the character actually went | yes: π/2 → +Y residual −0.0000, 3π/2 → −Y residual 0.01 |
 | `Walk-To.ps1` | closed-loop waypoint walk over the same seam: read the wire position, steer at a world point, stop on arrival, and report `STUCK` when a wall is in the way | yes: 17.6 units, `ARRIVED` at 0.85/1.0; the stuck case reported on a blocked line |
 | `Start-LiveRun.ps1` | one command for an operator capture: fresh ini, launch → world → inject, wait for discovery, print instructions, then summarize the evidence paths | scripted, not yet flown end to end by an operator |
+| `Drive-Live.ps1` | **the same seam with no keyboard at all**: `-Read`/`-Drive`/`-Call`/`-Cardinals`/`-Stop` against a probe that hooks the movement integrator (`hook=1`). `-Call` invokes the client's own movement function and reports the displacement it caused | yes, 2026-12-09: four cardinals focused and unfocused (`input gated`), explicit calls residual 0.0000 — [DIRECT-CALL.md](../../../docs/hook/aot/DIRECT-CALL.md) |
 | `Inject-Dll.ps1` | `LoadLibraryW` injection from **this shell's own token** (a thin wrapper over the module) | yes, N1 and Gate 1 harness loaded |
 | `Drelay.Inject.psm1` | the injection as a function (`Invoke-DllInjection`) so the run scripts can use it as `-Injector ps` without spawning anything | yes, both run scripts' self-tests |
 | `Read-Memory.ps1` | `ReadProcessMemory` primitive: dwords/qwords by RVA or VA, non-zero cells by default, loud on an unreadable address | yes, used to read the GC counters (GATE1 §F16) |
@@ -58,3 +59,19 @@ $game = .\Launch-Game.ps1 -KillExisting
   refused while the DSH GUI owns the foreground.
 - The client gates input when a visible window takes the foreground (`[Focus] ... input gated`
   in `darza.log`). Re-focus immediately before sending input.
+
+## What the 2026-12-09 session fixed in these scripts
+
+- **DPI.** At 175 % display scaling a DPI-unaware `pwsh` saw `GetWindowRect` in logical units
+  while `CopyFromScreen`/`SetCursorPos` used physical pixels: the capture showed the window
+  *behind* the game and every click landed ~27 px off. `GamePilot.ps1` now calls
+  `SetProcessDPIAware()` and `Enter-World.ps1` clicks **client-area** coordinates
+  (`-ClickClient`) after asserting the client area is 1280×720.
+- **pwsh 5.1.** `[UIntPtr]$n` throws (`[UIntPtr]::new([uint32]$n)`), `System.IO.MemoryMappedFiles`
+  cannot be `Add-Type`d by name (load `System.Core`), and `BitConverter.Int32BitsToSingle` does not
+  exist (use `ToSingle(GetBytes(...))`). `Drelay.Inject.psm1`, `Read-Memory.ps1` and
+  `Steer-Live.ps1` are fixed.
+- **`Enter-World.ps1`** dismisses the first-run Voice Chat dialog, ignores the two-stage launcher's
+  transient window size, and injects only after `[Client] Connected`.
+- **Movement tests** must try all four cardinal directions: a wall produces zero displacement with
+  a perfectly good write. `Drive-Live.ps1 -Cardinals` does that and marks each direction blocked.

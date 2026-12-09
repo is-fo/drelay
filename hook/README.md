@@ -25,6 +25,17 @@ Branch: `autododge-research`. The proxy stays Java; the hook is C++.
 > ([`docs/hook/aot/GATE1-GC-ROUTE.md`](../docs/hook/aot/GATE1-GC-ROUTE.md) §F16). Everything below this
 > note describes the 5.8.2 build.
 
+> **Status 2026-12-09: the client's movement function is now called, not typed at.** The
+> keyboard dependency is gone. A hardware data breakpoint (Dr0–Dr3 + VEH) on the behaviourally
+> discovered `MoveAngle` field named the movement integrator — RVA **`0x45b350`**, 3 608 bytes,
+> `this = World*` in `rcx` — and its disassembly gives the whole 5.9.0 input layout
+> (`World+0x278 → GameScene+0x2D0 → GameInput`, `MoveSpeed+0x170`, `Moving+0x17B`,
+> `MoveAngle+0x184`). `StateProbe` detours it with MinHook: it can write the input at the
+> integrator's entry (**no key, no focus**: measured with the client logging `input gated`, 3 of 4
+> cardinals moved) and it can **invoke the function itself** (60 calls → 8.322 units, residual
+> 0.0000). Everything is in [`docs/hook/aot/DIRECT-CALL.md`](../docs/hook/aot/DIRECT-CALL.md);
+> host side is `tools/agent/Drive-Live.ps1`.
+
 **The docs are organised by build, not by phase:** [`../docs/hook/jit/`](../docs/hook/jit/) is
 this managed hook, [`../docs/hook/aot/`](../docs/hook/aot/) is the NativeAOT build, and
 [`../docs/hook/general/`](../docs/hook/general/) is the client research and the dodge/pathing

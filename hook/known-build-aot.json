@@ -118,7 +118,33 @@
     "evidence": "hook/obj/native/state-20261208-040705"
    },
    "trap": "the 5.8.2 decomp's relative layout (Moving at MoveAngle-10, MoveSpeed at MoveAngle+4) did NOT verify on 5.9.0: a one-pass layout scan produced hundreds of animation floats and no input object. Derive Moving/MoveSpeed by write-verify beside the behavioural hits instead of assuming them.",
-   "unfocused": "not yet: steering holds a key, and the client gates input on window focus"
+   "unfocused": "YES, measured 2026-12-09: the direct actuator writes the three fields at the movement integrator's entry, so no key is held and the focus gate is never consulted. With the client logging \"input gated\", 3 of 4 cardinals moved (the 4th was a wall) and 60 explicit calls moved 8.322 units at residual 0.0000. Evidence hook/obj/native/direct-20261209-0240",
+   "layout_5_9_0": {
+    "_status": "measured from the movement integrator's own disassembly, 2026-12-09 (hash e2566c0f...). The 5.8.2 relative layout did NOT transfer.",
+    "World_to_GameScene": "0x278",
+    "GameScene_to_GameInput": "0x2D0",
+    "GameInput_MoveSpeed": "0x170 (float)",
+    "GameInput_Moving": "0x17B (bool)",
+    "GameInput_MoveAngle": "0x184 (float)",
+    "World_to_Player": "0x3E8",
+    "Player_position_xy": "0x14C / 0x150",
+    "how": "hardware data breakpoint (Dr0-Dr3 + VEH) on the behaviourally discovered angle copies and on a player-position float; the reported Rips name the read (integrator) and write (input poll) instructions; nmap disasm of the operands yields the displacements"
+   }
+  },
+  "movement_function": {
+   "_status": "found and called live, 2026-12-09; this is the AOT build of the 5.8.2 World.hehe_EB2C_E5A5_EE82_E9C5_EF68 (movementIntegrator)",
+   "rva": "0x45b350",
+   "extent": "0x45b350..0x45c168, 3608 bytes, 693 instructions, 56 basic blocks",
+   "abi": "void fn(World* this /*rcx*/, float /*xmm1*/, float /*xmm2*/)",
+   "call_site_in_frame": "the client calls it once per logic tick (~52/s measured); the probe detours it with MinHook (hook=1, hookrva=0x45b350)",
+   "direct_call": "the frame anchor invokes the trampoline with dt=1/60 while Moving=1, then clears Moving; 60 calls moved 8.322 units, 81 of 90 requested moved 11.765 units, residual 0.0000 -- both with the client unfocused",
+   "evidence": "hook/obj/native/direct-20261209-0240, hook/obj/native/direct-20261209-0210",
+   "documented": "docs/hook/aot/DIRECT-CALL.md"
+  },
+  "frame_anchor_5_9_0_live": {
+   "_status": "2026-12-09: the pinned 0x2c60e5 is NOT called on this machine/build path (4 QPC sites only). The once-per-frame site measured live is 0x6e91a1 at ~90 Hz; 0x1631c20/0x1631c6e tick 5x per frame (runtime clocks).",
+   "rva": "0x6e91a1",
+   "rate_hz": 90.0
   },
   "collision_grid": null,
   "wire_state": {

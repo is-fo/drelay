@@ -2,8 +2,9 @@
 #
 # This is the decision-host seam: the probe publishes the player state and reads
 # `cmdAngle`/`cmdSteer`; this script writes those two cells and reports where the
-# character actually went.  Nothing here knows an address -- the probe discovered
-# MoveAngle itself.
+# character actually went.  The actuator is the probe's movement-integrator hook:
+# the command is written into GameInput on the client's own logic tick, so no key
+# is synthesised and the game does not need the foreground.
 #
 #   .\Steer-Live.ps1 -Angle 0 -Seconds 2        # move along +X
 #   .\Steer-Live.ps1 -Angle 1.5708 -Seconds 2   # +Y
@@ -16,7 +17,9 @@
 #   64 moveSeq, 72 lastMoveQpc, 80 health, 84 maxHealth,
 #   88 moveAngleAddr, 96 movingAddr, 104 candidates, 108 steerAngle,
 #   112 steerWrites, 120 steerState, 124 note[64], 188 cmdAngle, 192 cmdSteer,
-#   196 steerCopies, 200 focus, 204 held.
+#   200 worldPtr, 208 gameInputPtr, 216 hookState, 224 hookHits, 232 cmdCall,
+#   240 callCount, 248 driveWrites, 256 lastAngle, 260 lastMoveSpeed,
+#   264 lastMoving, 268 playerPosOk, 272 steerCopies, 276 focus, 280 held.
 [CmdletBinding()]
 param(
     [double] $Angle = 0,
@@ -26,7 +29,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.IO.MemoryMappedFiles
+# .NET Framework: MemoryMappedFiles lives in System.Core; PS 5.1 cannot Add-Type it by name.
+try { [void][System.Reflection.Assembly]::LoadWithPartialName('System.Core') } catch { }
 
 function Open-State {
     $mmf = [System.IO.MemoryMappedFiles.MemoryMappedFile]::OpenExisting('drelayState')
@@ -68,9 +72,12 @@ function Read-State {
         SteerState     = $View.ReadInt32(120)
         CmdAngle       = Read-F32 $View 188
         CmdSteer       = $View.ReadInt32(192)
-        SteerCopies    = $View.ReadInt32(196)
-        Focus          = $View.ReadInt32(200)
-        Held           = $View.ReadInt32(204)
+        WorldPtr       = $View.ReadUInt64(200)
+        HookState      = $View.ReadInt32(216)
+        DriveWrites    = $View.ReadInt64(248)
+        SteerCopies    = $View.ReadInt32(272)
+        Focus          = $View.ReadInt32(276)
+        Held           = $View.ReadInt32(280)
     }
 }
 
@@ -97,6 +104,9 @@ if ($Stop) {
 
 Write-F32 $s.View 188 $Angle
 $s.View.Write(192, [int]1)
+if ($before.HookState -ne 1) {
+    Write-Warning ("the movement integrator is not hooked (hookState={0}); the command will not move the player -- start the probe with hook=1" -f $before.HookState)
+}
 Write-Host ("cmdAngle={0:N4} cmdSteer=1 for {1:N1}s (from x={2:N2} y={3:N2})" -f $Angle, $Seconds, $before.PlayerX, $before.PlayerY)
 Start-Sleep -Milliseconds ([int]($Seconds * 1000))
 
@@ -117,4 +127,6 @@ $actual = [math]::Atan2($dy, $dx)
     Actual    = if ($dist -gt 0.05) { [math]::Round($actual, 4) } else { $null }
     Residual  = if ($dist -gt 0.05) { [math]::Round(([math]::Atan2([math]::Sin($actual - $Angle), [math]::Cos($actual - $Angle))), 4) } else { $null }
     SteerWrites = $after.SteerWrites
+    DriveWrites = $after.DriveWrites
+    HookState   = $after.HookState
 } | Format-List

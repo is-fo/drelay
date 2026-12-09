@@ -48,15 +48,14 @@ integrator, so a write must land after the poll and before the next integrator. 
 the `QueryPerformanceCounter` frame site does exactly that, and the character follows the
 commanded angle with a residual of 0.01 rad or less. Writing `MoveAngle` alone is enough
 **while a movement key is held** (the poll then keeps `Moving`/`MoveSpeed` alive); the
-probe holds one key for you. Steering therefore needs the game focused. **Correction, fourth session (2026-12-08,
-late):** that requirement is active, not incidental — the client gates keyboard input when
-it loses the foreground, and an agent session loses it to the DSH GUI between tool calls.
-The probe now takes its own window back while `cmdSteer` is set (`focusguard=1`) using
-`AttachThreadInput` + `SetForegroundWindow`, re-asserts the held key on refocus, and
-publishes `focus`/`held` in the shared block so "no movement" has a cause in the log.
-Before that fix a command would silently write the angle every frame and move nothing.
-Making actuation work *without* the foreground is still the bounded follow-up: the
-`Moving` byte and `MoveSpeed` float live within a few bytes of the discovered `MoveAngle`.
+probe holds one key for you. Steering therefore needed the game focused.
+**Superseded, fifth session (2026-12-09):** the live actuator is now the client's own
+movement integrator (`hook=1`), which is detoured at its entry and given
+`MoveAngle`/`Moving`/`MoveSpeed` directly. No key is synthesised, so neither the focus gate
+nor a held key is part of live steering any more. The frame-anchor write survives only as a
+fallback for a run whose hook failed; the `focusguard` key now applies to discovery and
+watch mode, which still press keys to find and calibrate the field. See
+[DIRECT-CALL.md](../../../../docs/hook/aot/DIRECT-CALL.md).
 
 ## Usage
 
@@ -66,9 +65,11 @@ The probe reads `drelay-state.ini` from the directory the DLL is loaded from
 (env `DRELAY_STATE_*` overrides it). A live run is:
 
 ```powershell
-# write a run ini next to the DLL: log=..., frameriva=0x2c60e5, seconds=..., discover=1, live=1
+# write a run ini next to the DLL: log=..., frameriva=0x2c60e5, discover=1, live=1,
+#                                  hook=1, hookrva=0x45b350
 $g = ..\..\agent\Enter-World.ps1 -DllPath .\bin\DrelayState.dll   # launch, reach a world, inject
-# wait for the log's "discover FOUND (delta)"
+# wait for the log's "discover FOUND (delta)" -- discovery is still needed for the
+# MoveAngle copies and for watch mode, not for live steering
 ..\..\agent\Steer-Live.ps1 -Angle 1.5707964 -Seconds 2             # drive it through shared memory
 ..\..\agent\Steer-Live.ps1 -Read                                   # player x/y, addresses, counters
 ..\..\agent\Steer-Live.ps1 -Stop
@@ -79,12 +80,13 @@ The decision-host seam is the shared block `drelayState` (layout documented in
 `Steer-Live.ps1` and in `StateProbe.cpp`'s `Shared`). The probe publishes `playerX`,
 `playerY`, `health`, `moveSeq`, `steerWrites`; the host writes **`cmdAngle`** (float) and
 **`cmdSteer`** (int). That is the whole interface: a solver only has to say where to walk.
+`cmdSteer` is applied by the movement-integrator detour, so it works with the client
+unfocused.
 
-`steerkey` selects which key the probe holds when no `Moving` byte was found (default `w`;
-the agent scripts use `d`, so a commanded north/south/west cannot be confused with the
-key's own direction). The scan keeps up to **64** addresses (`STEER_COPIES`) and writes
-every one it found; the count is published as `steerCopies`. A cap smaller than the
-candidate list is a silent no-op, which is why the count is now visible.
+`steerkey` selects which key discovery/watch hold when no `Moving` byte was found (default
+`w`; the agent scripts use `d`, so a commanded north/south/west cannot be confused with the
+key's own direction). The scan keeps up to **64** addresses (`STEER_COPIES`) and the frame
+fallback writes every one it found; the count is published as `steerCopies`.
 
 ## Modes / ini keys
 
@@ -98,9 +100,13 @@ candidate list is a silent no-op, which is why the count is now visible.
 | `discover` | run the differential scan after `discoverdelayms` |
 | `live` | accept `cmdAngle`/`cmdSteer` from the shared block (skips the one-shot steer test) |
 | `steer`, `steerangle`, `steerseconds` | one-shot steering validation |
-| `steerkey`, `steerspeed`, `movespeedoffset` | held key, speed to write, MoveSpeed offset (only used when the layout was confirmed) |
+| `steerkey`, `steerspeed`, `movespeedoffset` | held key (discovery/watch), speed to write, MoveSpeed offset (only used when the layout was confirmed) |
 | `spawnlog` | write one line per accepted spawn and the reason for each rejected 0x56 frame (default 0; the operator script sets 1) |
-| `focusguard` | while `cmdSteer` is set, take the game's own window back when it is not foreground (default 1). The client gates input on focus, and an agent session loses it between tool calls |
+| `focusguard` | discovery/watch only: take the game's own window back when it is not foreground (default 1). Live `cmdSteer` no longer needs it |
+| `hook`, `hookrva` | detour the movement integrator (default `hook=0`, `hookrva=0x45b350` on 5.9.0) so live steering can write `GameInput` with no key |
+| `sceneoff`, `inputoff`, `angleoff`, `movingoff`, `speedoff`, `playeroff`, `posxoff` | the measured `World → GameScene → GameInput`/`Player` layout the hook reads (5.9.0 defaults) |
+| `calldt` | `dt` used by an explicit `cmdCall` (default 1/60) |
+| `watch`, `watchms`, `watchaddr`, `watchpos`, `watchposonly`, `objdump`, `objoff` | the hardware-watchpoint discoverer and its object dump |
 | `syntheticphaserva`, `scanlo`, `scanhi` | offline host mode: phase cell and scan range |
 
 ## Safety rules this encodes
@@ -112,6 +118,8 @@ candidate list is a silent no-op, which is why the count is now visible.
   is the lesson the code now enforces.
 - Keys are released on every exit path (`ReleaseAllKeys`), and the steer test reports the
   displacement it actually observed rather than assuming the write worked.
+- Live steering writes only the three input fields obtained from the integrator's own
+  disassembly, on the client's own thread, under SEH; a failed write is recorded, not fatal.
 - The wire accumulator is serialised: the synthetic host (and a real client) can call send from more than one thread, and an unsynchronised accumulator underflowed a frame length into a memmove of 0xFFFFFFFFFFFFFFFF. It was intermittent and looked like a probe fault; it is fixed, and the offline host now runs the discovery path 8/8 clean.
 - All IAT slots are restored on unload and the log says so.
 
@@ -149,9 +157,9 @@ average speed — the first calibrated projectile-speed input the wire can give.
 - **Read enemies/projectiles from memory.** The wire carries spawns and updates (see
   `docs/hook/aot/WIRE-STATE-SPEC.md`), but a projectile's trajectory after spawn needs the
   client's own simulation or its `ProjDesc` data, which is not on the wire.
-- **Steer while another window is foreground.** It now takes its own window back while a
-  host is steering (`focusguard`), but it still needs the *game* to be the foreground
-  process when the key is read; see §"two discoveries" for the unfocused follow-up.
+- **Steer while another window is foreground.** Done by the direct actuator: live
+  `cmdSteer` writes `GameInput` at the integrator's entry, so no key is held and the focus
+  gate is never consulted. The keyboard path survives only in discovery/watch.
 - **Run the dodge solver.** That is the decision host, which this probe's shared block is
   the seam for.
 
@@ -161,3 +169,32 @@ average speed — the first calibrated projectile-speed input the wire can give.
 .\Test-StateProbe.ps1     # 22 checks: framing, parsers (Move/HealthUpdate/Projectiles),
                           # frame band, four-phase scan, Moving-byte offset, slot restore.
 ```
+
+## Direct call (2026-12-09)
+
+The probe can **call the client's own movement function** instead of synthesising keyboard
+input -- and, after the `feat/aot-direct-call` merge, that is how live steering works. The
+method and the measured addresses are in
+[docs/hook/aot/DIRECT-CALL.md](../../../../docs/hook/aot/DIRECT-CALL.md); what is here is
+the instrument.
+
+| piece | what it does |
+|---|---|
+| **watchpoint** (`watch=1`) | arms Dr0-Dr3 on the discovered angle copies (and, with `watchpos`, on player-position hits), catches `EXCEPTION_SINGLE_STEP` in a VEH, and logs every distinct `Rip` with its register file -- the read is the movement integrator, the write is the input poll |
+| **object dump** (`objdump=1`) | dumps the object around the discovered field, held vs idle, so the layout can be read offline |
+| **integrator detour** (`hook=1`, `hookrva=0x45b350`) | MinHook detour; `this = World*` is captured at entry and `GameInput` is resolved through `World+0x278` -> `GameScene+0x2D0` |
+| **drive** (`cmdSteer=1`, `cmdAngle=A`) | every logic tick writes `MoveAngle +0x184`, `Moving +0x17B`, `MoveSpeed +0x170`, then lets the client's own call run. This is the live actuator: no key, no focus |
+| **call** (`cmdCall=N`) | at the frame anchor: set the input, invoke the trampoline with `calldt` (default 1/60), clear `Moving`. N explicit calls; the displacement is measured from the client's own Move packets |
+| **wall picker** | before a watch, tries W/A/S/D and keeps the direction that actually moves (a wall looks exactly like a broken write) |
+
+The shared block gained the direct-call fields after the older ones: `worldPtr` (200),
+`gameInputPtr` (208), `hookState` (216), `hookHits` (224), `cmdCall` (232), `callCount` (240),
+`driveWrites` (248), `lastAngle`/`lastMoveSpeed`/`lastMoving` (256/260/264), `playerPosOk` (268);
+the steering diagnostics `steerCopies`/`focus`/`held` moved to 272/276/280. Hosts:
+`hook/tools/agent/Drive-Live.ps1` (`-Read|-Drive|-Call|-Cardinals|-Stop`) and the unchanged
+`Steer-Live.ps1`, whose `cmdSteer` now reaches the same keyboard-free actuator.
+
+Three operational facts learned the hard way: keep a watch window short (2 s) and never write
+while watching; do not trust a stale address (a collection moves the objects, and an
+out-of-process read of the old address fails with `error 299`); and a movement test must try all
+four cardinal directions before believing anything.

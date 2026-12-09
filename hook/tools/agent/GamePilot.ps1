@@ -16,6 +16,7 @@ param(
     [switch] $Click,
     [int] $ClickX = 0,
     [int] $ClickY = 0,
+    [switch] $ClickClient,      # ClickX/Y are client-area coords (1296x759 at the default window size)
     [switch] $Virtual,
     [int] $MoveX = 0,
     [int] $MoveY = 0,
@@ -41,6 +42,8 @@ public class GamePilot {
   [DllImport("user32.dll")] public static extern uint MapVirtualKey(uint code, uint type);
   [DllImport("user32.dll")] public static extern int GetSystemMetrics(int i);
   [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+  [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref POINT p);
   [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left,Top,Right,Bottom; }
   [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X,Y; }
   [StructLayout(LayoutKind.Sequential)] public struct KEYBDINPUT { public ushort wVk; public ushort wScan; public uint dwFlags; public uint time; public IntPtr dwExtraInfo; }
@@ -72,6 +75,14 @@ public class GamePilot {
 }
 "@
 
+# Physical pixels throughout.  At 200 % display scaling a DPI-unaware pwsh sees
+# GetWindowRect in logical units while CopyFromScreen/SetCursorPos use the desktop
+# ones, so a capture of the game window silently showed the window *behind* it and
+# clicks landed in the wrong place.  Measured on the 2026-12-08 machine (2880x1800,
+# 1304x784 window).  Declaring awareness makes every coordinate physical and
+# consistent; the game's client area is 1296x759 at this window size.
+[void][GamePilot]::SetProcessDPIAware()
+
 $p = Get-Process $ProcessName -ErrorAction Stop | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
 if (-not $p) { throw "no $ProcessName with a window" }
 $h = $p.MainWindowHandle
@@ -94,10 +105,17 @@ if ($MoveX -ne 0 -or $MoveY -ne 0) {
 }
 
 if ($Click) {
+    $cx = $ClickX; $cy = $ClickY
+    if ($ClickClient) {
+        $q0 = New-Object GamePilot+POINT
+        $q0.X = $ClickX; $q0.Y = $ClickY
+        [GamePilot]::ClientToScreen($h, [ref]$q0) | Out-Null
+        $cx = $q0.X; $cy = $q0.Y
+    }
     if ($Virtual) {
-        [GamePilot]::MouseAbsVirtual($ClickX, $ClickY)
+        [GamePilot]::MouseAbsVirtual($cx, $cy)
     } else {
-        [GamePilot]::SetCursorPos($ClickX, $ClickY) | Out-Null
+        [GamePilot]::SetCursorPos($cx, $cy) | Out-Null
     }
     Start-Sleep -Milliseconds 200
     $q = New-Object GamePilot+POINT

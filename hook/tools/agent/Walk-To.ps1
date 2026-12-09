@@ -10,9 +10,10 @@
 #   .\Walk-To.ps1 -X 125 -Y 123                 # walk to (125, 123) in the current world
 #   .\Walk-To.ps1 -X 125 -Y 123 -Tolerance 0.5  # tighter arrival
 #
-# Requires DrelayState.dll injected with live=1 and discovery finished
-# (DiscoverState = 2).  Every command is a command angle in radians; the probe
-# holds a movement key while it is not moving on its own.
+# Requires DrelayState.dll injected with live=1 and, on a run that has the
+# keyboard-free actuator, hook=1.  Every command is a command angle in radians;
+# the movement-integrator detour applies it, so no key is held and the window
+# does not need the foreground.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][double] $X,
@@ -24,7 +25,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.IO.MemoryMappedFiles
+# .NET Framework: MemoryMappedFiles lives in System.Core; PS 5.1 cannot Add-Type it by name.
+try { [void][System.Reflection.Assembly]::LoadWithPartialName('System.Core') } catch { }
 
 function Read-F32 {
     param($View, [int] $Offset)
@@ -47,9 +49,10 @@ try {
 }
 
 $state = $v.ReadInt32(12)           # discoverState
-if ($state -ne 2) {
+$hook = $v.ReadInt32(216)           # hookState: 1 = direct actuator available
+if ($state -ne 2 -and $hook -ne 1) {
     $v.Dispose(); $mmf.Dispose()
-    throw "discovery is not finished (discoverState=$state); steering would write nothing"
+    throw "no actuator: discovery is not finished (discoverState=$state) and the movement integrator is not hooked (hookState=$hook)"
 }
 
 $startX = Read-F32 $v 56
@@ -81,8 +84,8 @@ try {
         Start-Sleep -Milliseconds $PollMilliseconds
 
         # Progress watchdog: if the observed position has not changed for N ms,
-        # the target is behind a wall (or the client gated input).  Report it
-        # instead of walking into the wall for the whole timeout.
+        # the target is behind a wall (or the command is not reaching the
+        # movement law).  Report it instead of walking into the wall forever.
         if ($commands % 8 -eq 0) {
             $moved = [Math]::Sqrt(($px - $lastX) * ($px - $lastX) + ($py - $lastY) * ($py - $lastY))
             if ($moved -gt 0.2) {
@@ -93,7 +96,7 @@ try {
         }
     }
 } finally {
-    $v.Write(192, [int]0)           # always release the key, even on error
+    $v.Write(192, [int]0)           # always stop steering, even on error
     $sw.Stop()
     $v.Dispose(); $mmf.Dispose()
 }

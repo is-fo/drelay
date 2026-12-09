@@ -19,24 +19,25 @@
 //  A decision host can decode that stream with the relay's already-validated
 //  packet readers, with no memory offsets at all.
 //
-//  The third thing -- steering -- does need a memory write, and this probe finds
-//  the address of it with a differential scan instead of a decompiler:
+//  The third thing -- steering -- used to need a memory write at a frame anchor
+//  and a held key.  It now calls the client's own movement function instead:
+//  the integrator (RVA 0x45b350 on 5.9.0) is detoured with MinHook, and while a
+//  host has `cmdSteer` set the detour writes GameInput.MoveAngle/Moving/MoveSpeed
+//  at the integrator's entry and then runs the original.  No key is synthesised,
+//  so neither the window focus nor a chat box can gate it.  The old
+//  frame-anchor MoveAngle write survives only as a fallback for a run whose hook
+//  failed, and the behavioural scan below still presses W/A/S/D to *find* the
+//  field (discovery and watch mode are measurement tools, not actuators).
 //
-//    GameInput.MoveAngle is an `Angle`, i.e. one float Radians.  DesktopInput
-//    writes it from the WASD key vector, and only while a movement key is held.
-//    Holding W, then A, then S, then D makes that one address take four distinct
-//    values, three of which are non-zero and belong to {+pi/2, pi, -pi/2} in some
-//    key order (the mapping is not assumed).  A byte within a few hops of it,
-//    `Moving`, is 1 while a key is held and 0 when none is.  Intersecting a full
-//    RW scan across the four phases leaves a handful of candidates, and the
-//    moving bool picks the input struct out of them.
-//
-//  MODES (ini `discover` / `steer`)
+//  MODES (ini `discover` / `steer` / `live` / `hook`)
 //
 //    capture   wire ring -> log, always on.
 //    discover  autonomous: press W/A/S/D, scan, intersect, find MoveAngle+Moving.
-//    steer     after discover, write MoveAngle (and Moving) at the frame anchor
-//              every frame and *verify* with the client's own Move packets.
+//    steer     one-shot: command `steerangle` for `steerseconds`, then verify
+//              with the client's own Move packets.  Direct drive when hook=1.
+//    live      a decision host writes cmdAngle/cmdSteer in `drelayState`; the
+//              integrator detour applies it.  `cmdCall=N` invokes the integrator
+//              itself at the frame anchor (desktop-free proof of the direct call).
 //
 //  The probe is defensive by rule: every read of game memory is under SEH, every
 //  key is released on every exit path, and the IAT slots are restored on unload.
@@ -47,11 +48,14 @@
 #define NOMINMAX
 #include <winsock2.h>
 #include <windows.h>
+#include <tlhelp32.h>
+#include "MinHook.h"
 #include <intrin.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <math.h>
 
 #define SITE_BUCKETS     512
@@ -208,6 +212,7 @@ static long long g_dumpLimit = 40000;
 static int  g_wantDiscover = 0;
 static int  g_wantSteer = 0;
 static int  g_wantLive = 0;        // accept cmdAngle/cmdSteer from the shared block
+static int  g_useLayout = 1;       // the 5.8.2 relative-layout fast path (off on 5.9.0)
 static double g_steerAngle = 0.0;
 static double g_steerSeconds = 1.5;
 static unsigned long long g_discoverDelayMs = 3000;
@@ -244,19 +249,50 @@ typedef struct
     volatile int steerState;           // 0 off, 1 active, 2 done, 3 failed
     char note[64];
     // Control channel for a decision host: write cmdAngle and set cmdSteer when
-    // live=1.  The probe applies the angle at the frame anchor every frame, and
-    // holds a movement key when the layout did not yield a Moving byte, so the
-    // host only has to say where to go.  These two fields are the only ones the
-    // host writes; everything above is the probe's report.
+    // live=1.  The movement-integrator detour applies the angle on the client's
+    // own logic tick (no key, no foreground), so the host only has to say where
+    // to go.  These two fields are the only ones the host writes; everything
+    // above is the probe's report.
     volatile float cmdAngle;
     volatile int   cmdSteer;
-    // How many addresses the frame writer is steering (0 = the single
-    // g_moveAngleAddr path).  A run that finds more copies than the writer
-    // covers silently steers nothing, so the count is published for the host.
-    volatile int   steerCopies;
-    volatile int   focus;              // the game had the foreground at publish
-    volatile int   held;               // the probe holds a movement key
+    // --- direct-call block (appended; every field above keeps its offset) ---
+    // `cmdSteer` is applied by the movement-integrator detour, which writes
+    // GameInput.MoveAngle/Moving/MoveSpeed on the client's own tick; `cmdCall`
+    // is serviced at the frame anchor.  Neither needs a key or the foreground.
+    volatile unsigned long long worldPtr;      // 200: World* from the integrator detour
+    volatile unsigned long long gameInputPtr;  // 208: World+0x278 -> GameScene+0x2D0
+    volatile int   hookState;                  // 216: 0 off, 1 hooked, 2 failed
+    volatile int   pad220;
+    volatile long long hookHits;               // 224
+    volatile long long cmdCall;                // 232: host writes N; N explicit calls are made
+    volatile long long callCount;              // 240: probe increments per explicit call
+    volatile long long driveWrites;            // 248: per-tick input writes (keyboard-free)
+    volatile float lastAngle;                  // 256
+    volatile float lastMoveSpeed;              // 260
+    volatile int   lastMoving;                 // 264
+    volatile int   playerPosOk;                // 268
+    // Steering diagnostics.  `steerCopies` is how many behaviourally discovered
+    // MoveAngle copies the legacy frame writer would touch; `focus`/`held`
+    // describe the *keyboard* actuator, which now survives only in discovery and
+    // watch mode.  Live `cmdSteer` is keyboard-free and does not consult them.
+    volatile int   steerCopies;                // 272
+    volatile int   focus;                      // 276: game had the foreground
+    volatile int   held;                       // 280: the probe holds a key
 } Shared;
+
+// The hosts read the block by offset (Steer-Live.ps1, Walk-To.ps1,
+// Drive-Live.ps1, Read-Projectiles.ps1), so an accidental field move is a
+// silent wrong read, not a compile error.  Pin the offsets the scripts use.
+static_assert(offsetof(Shared, cmdAngle)  == 188, "cmdAngle offset is read by Steer-Live.ps1");
+static_assert(offsetof(Shared, cmdSteer)  == 192, "cmdSteer offset is read by Steer-Live.ps1");
+static_assert(offsetof(Shared, worldPtr)  == 200, "worldPtr offset is read by Drive-Live.ps1");
+static_assert(offsetof(Shared, hookState) == 216, "hookState offset is read by Drive-Live.ps1");
+static_assert(offsetof(Shared, cmdCall)   == 232, "cmdCall offset is read by Drive-Live.ps1");
+static_assert(offsetof(Shared, driveWrites) == 248, "driveWrites offset is read by Drive-Live.ps1");
+static_assert(offsetof(Shared, playerPosOk) == 268, "playerPosOk offset is read by Drive-Live.ps1");
+static_assert(offsetof(Shared, steerCopies) == 272, "steerCopies offset is read by Steer-Live.ps1");
+static_assert(offsetof(Shared, focus)     == 276, "focus offset is read by Steer-Live.ps1");
+static_assert(offsetof(Shared, held)      == 280, "held offset is read by Steer-Live.ps1");
 
 #define SHARED_MAGIC 0x44525354u   // "DRST"
 #define SHARED_NAME  "drelayState"
@@ -274,10 +310,44 @@ static volatile LONG   g_maxHealth = 0;
 static volatile LONG64 g_steerWrites = 0;
 static volatile LONG   g_steerState = 0;
 static volatile LONG   g_discoverState = 0;
+static volatile LONG   g_discoverStep = 0;
 static volatile float  g_steerAngleLive = 0.0f;
 static unsigned long long g_moveAngleAddr = 0;
 static unsigned long long g_movingAddr = 0;
 static volatile LONG   g_candidateCount = 0;
+
+// --- direct-call state (declared here: Publish and the log report it) ---
+typedef void (*FnIntegrator)(void* world, float logicDt, float frameDt);
+
+static FnIntegrator g_integratorOrig = NULL;
+static volatile LONG g_hookState = 0;         // 0 not tried, 1 hooked, 2 failed
+static volatile LONG64 g_hookHits = 0;
+static volatile LONG64 g_driveWrites = 0;
+static volatile LONG64 g_callCount = 0;
+static volatile float g_lastAngle = 0.0f;
+static volatile float g_lastSpeed = 0.0f;
+static volatile LONG  g_lastMoving = -1;
+
+static int  g_wantHook = 0;
+static unsigned long long g_hookRva = 0x45b350;
+static unsigned long long g_sceneOff = 0x278;   // World -> GameScene
+static unsigned long long g_inputOff = 0x2D0;   // GameScene -> GameInput
+static unsigned long long g_angleOff = 0x184;
+static unsigned long long g_movingOff = 0x17B;
+static unsigned long long g_speedOff = 0x170;
+static unsigned long long g_playerOff = 0x3E8;
+static unsigned long long g_posXOff = 0x14C;
+static float g_callDt = 1.0f / 60.0f;
+
+static unsigned long long g_worldPtr = 0;
+static unsigned long long g_gameInputPtr = 0;
+
+// One-shot `steer=1` validation drives through the same keyboard-free path as a
+// live host: the integrator detour writes the input fields.  It is separate from
+// the shared block so the test works with live=0.
+static volatile LONG  g_runSteerActive = 0;
+static volatile float g_runSteerAngle = 0.0f;
+static volatile LONG  g_warnedNoHook = 0;
 
 static Site g_sites[MAX_SITES];
 static volatile LONG g_used = 0;
@@ -300,6 +370,7 @@ static void Log(const char* s)
     WriteFile(g_log, s, (DWORD)strlen(s), &written, NULL);
 }
 
+
 static void LogFmt(const char* fmt, ...)
 {
     char line[1024];
@@ -309,6 +380,20 @@ static void LogFmt(const char* fmt, ...)
     va_end(ap);
     Log(line);
 }
+// A named step, so a stalled discovery says *where* it stopped instead of just
+// going quiet (two live runs ended with no line and no way to tell why).
+static void Step(int n, const char* what)
+{
+    g_discoverStep = n;
+    LogFmt("discover step %d %s\n", n, what);
+}
+
+// Threads the probe created; the watchpoint never arms these (it would fire on the
+// probe's own reads and writes).
+static void RegisterSelfTid(void);
+
+// Defined with the direct-call instrument at the end, used by the frame anchor.
+static void DirectCallsFromFrame(void);
 
 // ---------------------------------------------------------------------------
 //  QPC site table (same shape as the N1/Gate1 probes: the frame site is chosen,
@@ -433,7 +518,11 @@ extern "C" BOOL WINAPI State_Qpc(LARGE_INTEGER* out)
     {
         ok = orig(out);
         InterlockedIncrement64(&g_frames);
-        if (g_steerState == 1) WriteSteer();
+        // The legacy write-at-frame-anchor path is only a fallback for a run whose
+        // integrator hook is not installed.  With the hook, the integrator detour
+        // is the actuator and a second write here would be redundant.
+        if (g_steerState == 1 && g_hookState != 1) WriteSteer();
+        DirectCallsFromFrame();
         return ok;
     }
     NoteSite(rva);
@@ -1004,6 +1093,12 @@ static void Snapshot(double elapsed, double interval)
            (long)g_candidateCount, (long)g_steerState,
            (long long)g_steerWrites, (long)g_steerAddrCount,
            (long)g_hasFocus, (long)g_heldKey, (double)g_steerAngleLive);
+    LogFmt("direct hook=%ld hits=%lld world=0x%llx input=0x%llx drivewrites=%lld "
+           "calls=%lld cmdCall=%lld angle=%.5f speed=%.4f moving=%ld\n",
+           (long)g_hookState, (long long)g_hookHits, g_worldPtr, g_gameInputPtr,
+           (long long)g_driveWrites, (long long)g_callCount,
+           g_shared ? g_shared->cmdCall : 0LL,
+           (double)g_lastAngle, (double)g_lastSpeed, (long)g_lastMoving);
 
     // top packet ids, so the log says what the client is actually seeing
     {
@@ -1070,6 +1165,18 @@ static void Snapshot(double elapsed, double interval)
 // Publish the hot state for a harness that wants to watch it live.
 static void Publish(void)
 {
+    if (g_shared && g_shared->magic == SHARED_MAGIC)
+    {
+        g_shared->worldPtr = g_worldPtr;
+        g_shared->gameInputPtr = g_gameInputPtr;
+        g_shared->hookState = (int)g_hookState;
+        g_shared->hookHits = g_hookHits;
+        g_shared->callCount = g_callCount;
+        g_shared->driveWrites = g_driveWrites;
+        g_shared->lastAngle = g_lastAngle;
+        g_shared->lastMoveSpeed = g_lastSpeed;
+        g_shared->lastMoving = (int)g_lastMoving;
+    }
     if (!g_shared) return;
     g_shared->frames        = g_frames;
     g_shared->sendFrames    = g_send.frames;
@@ -1113,6 +1220,32 @@ static int ReadBytes(unsigned long long addr, void* out, unsigned int n)
 {
     __try { memcpy(out, (const void*)addr, n); return 1; }
     __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+}
+
+// A read that is *checked* before it is attempted.  ReadBytes alone turned a
+// scan survivor into a stall: one candidate address lived in a committed private
+// region that a plain load does not return from quickly, and the discovery thread
+// sat in it with no further log line (2026-12-08, the first direct-call run).
+// VirtualQuery costs one syscall and answers "committed and readable" first.
+static volatile unsigned long long g_readingAddr = 0;
+
+static int ReadField(unsigned long long addr, void* out, unsigned int n)
+{
+    MEMORY_BASIC_INFORMATION mbi;
+    DWORD prot;
+    g_readingAddr = addr;
+    if (!VirtualQuery((LPCVOID)addr, &mbi, sizeof mbi)) return 0;
+    if (mbi.State != MEM_COMMIT) return 0;
+    prot = mbi.Protect;
+    if (prot & (PAGE_GUARD | PAGE_NOACCESS)) return 0;
+    if (!(prot & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+                  PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)))
+        return 0;
+    {
+        int ok = ReadBytes(addr, out, n);
+        g_readingAddr = 0;
+        return ok;
+    }
 }
 
 // The radian values the WASD key vectors produce.  Angle.Normalize wraps into
@@ -1407,7 +1540,7 @@ static void PhaseScan(int phase)
             float f;
             unsigned int bits;
             int idx;
-            if (!ReadF32(g_cands[i].addr, &f)) continue;
+            if (!ReadField(g_cands[i].addr, &f, 4)) continue;
             memcpy(&bits, &f, 4);
             idx = AngleIndex(bits);
             if (idx < 0) continue;
@@ -1440,6 +1573,48 @@ static void PhaseFinal(void)
 // ---------------------------------------------------------------------------
 typedef UINT (WINAPI *FnSendInput)(UINT, LPINPUT, int);
 static FnSendInput g_SendInput = NULL;
+
+// The probe can put its own game window in the foreground.  Everything else in
+// the session (a browser, the harness) can steal it between steps, and unfocused
+// input is silently dropped: that is why a steering test can move the character
+// and the run immediately after it cannot.  Doing it in-process removes the race.
+static HWND g_ownWindow = NULL;
+
+static BOOL CALLBACK FindOwnWindowProc(HWND h, LPARAM lp)
+{
+    DWORD pid = 0;
+    RECT r;
+    (void)lp;
+    GetWindowThreadProcessId(h, &pid);
+    if (pid != GetCurrentProcessId()) return TRUE;
+    if (!IsWindowVisible(h)) return TRUE;
+    if (GetWindow(h, GW_OWNER) != NULL) return TRUE;
+    if (!GetWindowRect(h, &r)) return TRUE;
+    if (r.right - r.left < 200 || r.bottom - r.top < 200) return TRUE;
+    g_ownWindow = h;
+    return FALSE;
+}
+
+static void EnsureFocus(void)
+{
+    HWND fg = GetForegroundWindow();
+    DWORD pid = 0;
+    DWORD otherTid;
+    if (fg)
+    {
+        GetWindowThreadProcessId(fg, &pid);
+        if (pid == GetCurrentProcessId()) return;
+    }
+    g_ownWindow = NULL;
+    EnumWindows(FindOwnWindowProc, 0);
+    if (!g_ownWindow) return;
+    otherTid = fg ? GetWindowThreadProcessId(fg, NULL) : 0;
+    if (otherTid) AttachThreadInput(GetCurrentThreadId(), otherTid, TRUE);
+    BringWindowToTop(g_ownWindow);
+    SetForegroundWindow(g_ownWindow);
+    if (otherTid) AttachThreadInput(GetCurrentThreadId(), otherTid, FALSE);
+    Sleep(200);
+}
 
 static int GameHasFocus(void)
 {
@@ -1517,8 +1692,7 @@ static int ReadPhaseCell(void)
 }
 
 static void LogCandidateDump(void)
-{
-    unsigned int i;
+{    unsigned int i;
     LogFmt("discover candidates after phase 4: %u\n", g_candUsed);
     for (i = 0; i < g_candUsed && i < 24; i++)
     {
@@ -1554,6 +1728,50 @@ static void FindMovingByte(const unsigned char* before, const unsigned char* dur
         }
     }
 }
+// The rest of the input struct (Moving, MoveSpeed, the aim floats) is not in the
+// trimmed metadata, and the 5.8.2 relative layout did not verify on 5.9.0.  So the
+// probe does not guess an offset: it dumps the object around the field it DID
+// identify -- in two states, a movement key held and idle -- and the layout is read
+// offline.  A Movement bool is a byte that is 1 in the first dump and 0 in the
+// second; MoveSpeed is the 1.0f that survives both.
+static void DumpAround(const char* tag)
+{
+    LONG i, n = g_steerAddrCount;
+    int k, used;
+    if (n <= 0 && g_moveAngleAddr) { g_steerAddrs[0] = g_moveAngleAddr; n = 1; }
+    for (i = 0; i < n && i < STEER_COPIES; i++)
+    {
+        unsigned long long a = g_steerAddrs[i];
+        unsigned char buf[128];
+        char hex[3 * 128 + 1];
+        char words[1000];
+        unsigned long long lo = (a > 64) ? (a - 64) : 0;
+        if (!ReadBytes(lo, buf, sizeof buf))
+        {
+            LogFmt("dump %s copy=%ld addr=0x%llx unreadable\n", tag, i, a);
+            continue;
+        }
+        Hex(hex, sizeof hex, buf, sizeof buf);
+        words[0] = 0;
+        used = 0;
+        for (k = 0; k + 4 <= (int)sizeof buf && used < (int)sizeof words - 48; k += 4)
+        {
+            unsigned int u;
+            float f;
+            long long off = (long long)(lo + (unsigned long long)k) - (long long)a;
+            int wrote;
+            memcpy(&u, buf + k, 4);
+            memcpy(&f, buf + k, 4);
+            wrote = _snprintf_s(words + used, sizeof words - (size_t)used, _TRUNCATE,
+                                "%+lld=%u/%.4g ", off, u, (double)f);
+            if (wrote <= 0) break;
+            used += wrote;
+        }
+        LogFmt("dump %s copy=%ld addr=0x%llx lo=0x%llx hex=%s\n", tag, i, a, lo, hex);
+        LogFmt("dwords %s copy=%ld %s\n", tag, i, words);
+    }
+}
+
 static void RunDiscovery(void)
 {
     if (g_synthPhaseRva)
@@ -1589,6 +1807,8 @@ static void RunDiscovery(void)
         unsigned int i;
 
         g_discoverState = 1;
+        Step(1, "live start");
+        EnsureFocus();
         if (!g_SendInput)
         {
             g_discoverState = 3;
@@ -1617,6 +1837,7 @@ static void RunDiscovery(void)
         ScanForPositionPair();
         LogFmt("position scan: (%f, %f) hits=%ld\n",
                (double)g_playerX, (double)g_playerY, (long)g_pairHits);
+        Step(2, "position scan done");
         for (i = 0; i < (unsigned int)g_pairHits && i < 8; i++)
             LogFmt("position hit addr=0x%llx rva=0x%llx\n",
                    g_pairAddrs[i],
@@ -1661,6 +1882,7 @@ static void RunDiscovery(void)
                 SendKey(keys[phase - 1], 0);
                 Sleep(450);
             }
+            g_discoverStep = 10 + phase;
             PhaseScan(phase);
             if (phase == 4) PhaseFinal();
             LogFmt("discover phase %d key=%c candidates=%u\n",
@@ -1671,7 +1893,7 @@ static void RunDiscovery(void)
                        (long)g_layoutHits, (long)g_bigSkippedRegions, g_bigSkippedBytes);
                 for (i = 0; i < (unsigned int)g_layoutUsed && i < 16; i++)
                     LogFmt("layout hit addr=0x%llx\n", g_layoutAddrs[i]);
-                if (g_layoutHits > 0 && g_layoutUsed > 0)
+                if (g_useLayout && g_layoutHits > 0 && g_layoutUsed > 0)
                 {
                     // The one-pass layout probe found candidates while W was
                     // held.  Do not trust the first one: a different key must
@@ -1691,7 +1913,7 @@ static void RunDiscovery(void)
                     {
                         float aValue = 0.0f, speed = 0.0f;
                         double d;
-                        if (!ReadF32(g_layoutAddrs[k], &aValue)) continue;
+                        if (!ReadField(g_layoutAddrs[k], &aValue, 4)) continue;
                         if (aValue == wValues[k]) continue;
                         // The four keys are orthogonal, so a genuine MoveAngle
                         // changes by exactly +/-pi/2 between W and A.  That, plus
@@ -1700,7 +1922,7 @@ static void RunDiscovery(void)
                         d = (double)aValue - (double)wValues[k];
                         while (d > 3.14159265358979) d -= 2 * 3.14159265358979;
                         while (d < -3.14159265358979) d += 2 * 3.14159265358979;
-                        ReadF32(g_layoutAddrs[k] + 4, &speed);
+                        ReadField(g_layoutAddrs[k] + 4, &speed, 4);
                         LogFmt("layout candidate addr=0x%llx w=%.5f a=%.5f d=%.5f speed=%.3f\n",
                                g_layoutAddrs[k], (double)wValues[k], (double)aValue, d, (double)speed);
                         if (fabs(fabs(d) - 1.57079632679490) < 0.05 &&
@@ -1750,24 +1972,26 @@ static void RunDiscovery(void)
                     // the W state again before recording the baseline: MoveAngle
                     // keeps its last value while idle, and comparing against that
                     // stale value is what made the first delta run find zero.
+                    Step(20, "delta baseline");
                     SendKey(keys[0], 0);   // W
                     Sleep(400);
                     for (k = 0; k < n; k++)
                     {
                         float v = 0.0f;
-                        if (!ReadF32(g_cands[k].addr, &v)) v = 0.0f;
+                        if (!ReadField(g_cands[k].addr, &v, 4)) v = 0.0f;
                         g_deltaA[k] = v;
                     }
                     SendKey(keys[0], 1);
                     Sleep(150);
                     SendKey(keys[1], 0);   // A
                     Sleep(400);
+                    Step(21, "delta A read");
                     keep = 0;
                     for (k = 0; k < n; k++)
                     {
                         float v = 0.0f;
                         double d;
-                        if (!ReadF32(g_cands[k].addr, &v)) continue;
+                        if (!ReadField(g_cands[k].addr, &v, 4)) continue;
                         d = (double)v - (double)g_deltaA[k];
                         while (d > 3.14159265358979) d -= 2 * 3.14159265358979;
                         while (d < -3.14159265358979) d += 2 * 3.14159265358979;
@@ -1783,12 +2007,13 @@ static void RunDiscovery(void)
                     SendKey(keys[2], 0);   // S
                     Sleep(400);
                     {
+                        Step(22, "delta S read");
                         unsigned int keep2 = 0;
                         for (k = 0; k < keep; k++)
                         {
                             float v = 0.0f;
                             double d;
-                            if (!ReadF32(g_deltaAddrs[k], &v)) continue;
+                            if (!ReadField(g_deltaAddrs[k], &v, 4)) continue;
                             d = (double)v - (double)g_deltaA[k];
                             while (d > 3.14159265358979) d -= 2 * 3.14159265358979;
                             while (d < -3.14159265358979) d += 2 * 3.14159265358979;
@@ -1803,6 +2028,7 @@ static void RunDiscovery(void)
                     }
                     SendKey(keys[2], 1);
                     ReleaseAllKeys();
+                    Step(23, "delta done");
                     g_deltaN = (LONG)keep;
                     LogFmt("delta: %u phase-1 candidates, %u pass the W-A-S pi/2 test\n", n, keep);
                     for (k = 0; k < keep && k < 16; k++)
@@ -1820,6 +2046,15 @@ static void RunDiscovery(void)
                         LogFmt("discover FOUND (delta) moveangle=0x%llx rva=0x%llx copies=%u\n",
                                g_moveAngleAddr,
                                g_moveAngleAddr > g_base ? g_moveAngleAddr - g_base : 0, keep);
+                        // The layout dump is the input to the next derivation: which
+                        // byte beside the angle is Moving, where MoveSpeed lives.
+                        Step(24, "dump held");
+                        SendKey((unsigned short)g_steerKey, 0);
+                        Sleep(300);
+                        DumpAround("held");
+                        SendKey((unsigned short)g_steerKey, 1);
+                        Sleep(300);
+                        DumpAround("idle");
                         return;
                     }
                 }
@@ -1894,12 +2129,14 @@ static void RunDiscovery(void)
             unsigned long long a = g_cands[i].addr;
             float angle = 0.0f, speed = 0.0f;
             unsigned int movingWord = 0;
+            unsigned int movingWordRaw = 0;
             int score = 0;
             unsigned int bits;
 
-            if (!ReadF32(a, &angle)) continue;
-            if (!ReadF32(a + g_moveSpeedOffset, &speed)) continue;
-            if (!ReadU32(a - 10, &movingWord)) continue;
+            if (!ReadField(a, &angle, 4)) continue;
+            if (!ReadField(a + g_moveSpeedOffset, &speed, 4)) continue;
+            if (!ReadField(a - 10, &movingWordRaw, 4)) movingWord = 0xFFFFFFFFu;
+            else movingWord = movingWordRaw;
             considered++;
             if (fabs((double)speed - 1.0) < 1e-6) score += 2;
             if ((movingWord & 0xFFu) == 1) score += 3;
@@ -1964,8 +2201,10 @@ static void RunDiscovery(void)
 }
 
 // ---------------------------------------------------------------------------
-//  Steering.  Write the heading each frame for N seconds, then verify from the
-//  client's own Move packets: displacement direction vs the commanded angle.
+//  Steering.  Command the heading for N seconds, then verify from the client's
+//  own Move packets: displacement direction vs the commanded angle.  The
+//  actuator is the movement integrator's own entry (a direct call); the legacy
+//  MoveAngle write at the frame anchor is only used when the hook is absent.
 // ---------------------------------------------------------------------------
 static double g_steerStartX, g_steerStartY;
 
@@ -1976,10 +2215,10 @@ static void RunSteer(void)
     double dx, dy, moved;
     double actual;
 
-    if (!g_moveAngleAddr)
+    if (!g_moveAngleAddr && g_hookState != 1)
     {
         g_steerState = 3;
-        Log("steer skipped: no moveangle address\n");
+        Log("steer skipped: no moveangle address and no integrator hook\n");
         return;
     }
 
@@ -1991,25 +2230,29 @@ static void RunSteer(void)
     g_steerAngleLive = (float)g_steerAngle;
     InterlockedExchange64(&g_steerWrites, 0);
 
-    LogFmt("steer start angle=%.5f rad addr=0x%llx moving=0x%llx seconds=%.1f\n",
-           g_steerAngle, g_moveAngleAddr, g_movingAddr, g_steerSeconds);
+    LogFmt("steer start angle=%.5f rad hook=%ld addr=0x%llx moving=0x%llx seconds=%.1f\n",
+           g_steerAngle, (long)g_hookState, g_moveAngleAddr, g_movingAddr, g_steerSeconds);
 
-    // With no confirmed Moving byte, hold a movement key so the poll keeps
-    // Moving=1; the frame detour overwrites the angle it computed.
-    if (!g_movingAddr)
+    if (g_hookState == 1)
     {
-        if (!GameHasFocus() && g_focusGuard)
-        {
-            FocusGameWindow();
-            Sleep(200);
-        }
-        if (!GameHasFocus())
+        // Keyboard-free: the integrator detour writes MoveAngle/Moving/MoveSpeed
+        // on the client's own logic tick.  No key, no focus.
+        g_runSteerAngle = (float)g_steerAngle;
+        InterlockedExchange(&g_runSteerActive, 1);
+        Log("steer actuator: direct drive (movement integrator hook)\n");
+    }
+    else
+    {
+        // Fallback for a run whose hook failed: the frame anchor writes the
+        // discovered MoveAngle copies.  This still needs a confirmed Moving byte,
+        // because without one the client's input poll overrides the angle.
+        if (!g_movingAddr)
         {
             g_steerState = 3;
-            Log("steer skipped: no moving byte and the game is not focused\n");
+            Log("steer skipped: no integrator hook and no confirmed Moving byte\n");
             return;
         }
-        SendKey((unsigned short)g_steerKey, 0);
+        Log("steer actuator: frame-anchor write (fallback; no hook)\n");
     }
 
     g_steerState = 1;
@@ -2023,7 +2266,7 @@ static void RunSteer(void)
         Sleep(100);
     }
     g_steerState = 2;
-    if (!g_movingAddr) { SendKey((unsigned short)g_steerKey, 1); }
+    InterlockedExchange(&g_runSteerActive, 0);
     ReleaseAllKeys();
 
     dx = (double)g_playerX - g_steerStartX;
@@ -2056,69 +2299,619 @@ static void RunSteer(void)
 }
 
 // ---------------------------------------------------------------------------
-//  Live control: a decision host writes cmdAngle/cmdSteer in the shared block
-//  and this thread applies it.  It is deliberately separate from RunSteer (the
-//  one-shot validation) and only runs with live=1.
+//  Live control: a decision host writes cmdAngle/cmdSteer in the shared block.
+//  This thread is only the bookkeeping half -- the actuator is the movement
+//  integrator detour (IntegratorDetour), which writes GameInput.MoveAngle/
+//  Moving/MoveSpeed immediately before the client's own movement law runs.
+//  No key is synthesised and the window does not need the foreground.
+//  It is deliberately separate from RunSteer (the one-shot validation) and only
+//  runs with live=1.
 // ---------------------------------------------------------------------------
 static DWORD WINAPI ControlThread(LPVOID param)
 {
-    int held = 0;
-    int wasFocused = 0;
     (void)param;
+    RegisterSelfTid();
     while (g_running)
     {
         if (g_shared && g_shared->magic == SHARED_MAGIC)
         {
-            if (g_shared->cmdSteer && g_moveAngleAddr)
+            if (g_shared->cmdSteer)
             {
-                int focused;
+                // Say it once, loudly, if there is no actuator: a host that sets
+                // cmdSteer and sees nothing move should find the reason in the log.
+                if (g_hookState != 1 && !g_warnedNoHook)
+                {
+                    Log("live: cmdSteer set but the movement integrator is not hooked "
+                        "(hook=0 or hook failed); the command will not move the player\n");
+                    g_warnedNoHook = 1;
+                }
                 g_steerAngleLive = g_shared->cmdAngle;
-                if (!g_movingAddr)
-                {
-                    // The client only reads keys while it owns the foreground.
-                    // An agent session loses it to the GUI between tool calls,
-                    // so take it back while (and only while) a host is steering.
-                    if (g_focusGuard && !GameHasFocus()) FocusGameWindow();
-                    focused = GameHasFocus();
-                    g_hasFocus = focused;
-                    if (focused && !wasFocused)
-                    {
-                        // A fresh press on refocus: the client may have gated
-                        // the old keydown while it was in the background.
-                        SendKey((unsigned short)g_steerKey, 1);
-                        SendKey((unsigned short)g_steerKey, 0);
-                        held = 1;
-                    }
-                    else if (focused && !held)
-                    {
-                        SendKey((unsigned short)g_steerKey, 0);
-                        held = 1;
-                    }
-                    wasFocused = focused;
-                }
-                else
-                {
-                    g_hasFocus = GameHasFocus();
-                }
-                g_heldKey = held;
                 g_steerState = 1;
                 g_shared->steerAngle = g_steerAngleLive;
             }
             else if (g_steerState == 1)
             {
-                if (held) { SendKey((unsigned short)g_steerKey, 1); held = 0; }
-                g_heldKey = 0;
-                g_hasFocus = GameHasFocus();
-                wasFocused = 0;
                 g_steerState = 2;
             }
         }
         Sleep(8);
     }
-    if (held) SendKey((unsigned short)g_steerKey, 1);
-    g_heldKey = 0;
+    g_steerState = 0;
     return 0;
 }
+// ===========================================================================
+//  The watchpoint: known data -> the code that touches it.
+//
+//  The behavioural scan names one address (MoveAngle).  Everything else about the
+//  input struct -- the Moving bool, the MoveSpeed float, the offsets the movement
+//  law reads -- is code knowledge, not data knowledge, so this instrument asks the
+//  CPU: set a hardware data breakpoint (Dr0..Dr3) on the discovered angle field and
+//  record the instruction pointer of every read and write.
+//
+//  A read is the movement integrator (it consumes MoveAngle once per logic tick);
+//  a write is the input poll (DesktopInput.Update, once per frame).  Each hit is an
+//  instruction whose displacement operand *is* the field's offset in the object, so
+//  an offline disassembly of the two addresses yields the layout with no guessing
+//  and no write to the game at all.
+//
+//  Rules encoded here:
+//    * DR breakpoints are per-thread; every thread is armed, and re-armed while the
+//      window is open (a new thread is not born with its parent's DRs).
+//    * The resume flag (EFlags.RF) is set on the way out or the same instruction
+//      would fault forever.
+//    * Our own threads are never armed, and steering is off while watching: a
+//      breakpoint on a field the probe itself writes would be self-inflicted noise.
+// ===========================================================================
+typedef struct
+{
+    unsigned long long rip;
+    long long          hits;
+    unsigned long long rax, rbx, rcx, rdx, rsi, rdi;
+    unsigned long long r8, r9, r12, r13, r14, r15;
+    unsigned char      code[24];
+    int                codeOk;
+} WatchSite;
+
+#define WATCH_SITES 64
+static WatchSite g_watchSites[WATCH_SITES];
+static volatile LONG g_watchUsed = 0;
+static volatile LONG g_watchActive = 0;
+static volatile LONG64 g_watchTotal = 0;
+static unsigned long long g_watchAddr[4];
+static volatile LONG g_watchN = 0;
+static unsigned long long g_watchMs = 1500;
+static int  g_wantWatch = 0;
+static unsigned long long g_watchExplicit = 0;
+static int  g_watchPos = 0;          // also watch the first N player-position hits (find the integrator)
+static unsigned long long g_objOff = 0xC0; // object base = angle - this, once the watch named the offset
+static int  g_wantObjDump = 0;
+static int  g_watchPosOnly = 0;
+static unsigned short g_activeKey = 0;
+static volatile LONG g_watchSelf = 0;          // count of armed threads in the last pass
+static DWORD g_selfTids[8];
+static volatile LONG g_selfTidCount = 0;
+
+static void WatchSitePush(EXCEPTION_POINTERS* ep)
+{
+    CONTEXT* c = ep->ContextRecord;
+    LONG n = g_watchUsed;
+    LONG i;
+    InterlockedIncrement64(&g_watchTotal);
+    for (i = 0; i < n; i++)
+    {
+        if (g_watchSites[i].rip == c->Rip)
+        {
+            InterlockedIncrement64(&g_watchSites[i].hits);
+            return;
+        }
+    }
+    if (n >= WATCH_SITES) return;
+    {
+        LONG slot = InterlockedIncrement(&g_watchUsed) - 1;
+        WatchSite* s;
+        if (slot < 0 || slot >= WATCH_SITES) return;
+        s = &g_watchSites[slot];
+        ZeroMemory(s, sizeof *s);
+        s->rip = c->Rip;
+        s->hits = 1;
+        s->rax = c->Rax; s->rbx = c->Rbx; s->rcx = c->Rcx; s->rdx = c->Rdx;
+        s->rsi = c->Rsi; s->rdi = c->Rdi;
+        s->r8 = c->R8; s->r9 = c->R9; s->r12 = c->R12;
+        s->r13 = c->R13; s->r14 = c->R14; s->r15 = c->R15;
+        s->codeOk = ReadBytes(c->Rip, s->code, sizeof s->code);
+    }
+}
+
+static LONG CALLBACK ProbeVeh(EXCEPTION_POINTERS* ep)
+{
+    DWORD code = ep->ExceptionRecord->ExceptionCode;
+    if (code == (DWORD)EXCEPTION_SINGLE_STEP && g_watchActive)
+    {
+        CONTEXT* c = ep->ContextRecord;
+        if (c->Dr6 & 0x0F)
+        {
+            WatchSitePush(ep);
+            c->Dr6 = 0;
+            c->EFlags |= 0x10000;   // RF: do not fault on this instruction again
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static void RegisterSelfTid(void)
+{
+    LONG n = g_selfTidCount;
+    if (n >= 0 && n < (LONG)(sizeof g_selfTids / sizeof g_selfTids[0]))
+    {
+        g_selfTids[n] = GetCurrentThreadId();
+        InterlockedIncrement(&g_selfTidCount);
+    }
+}
+
+static int IsSelfTid(DWORD tid)
+{
+    LONG i, n = g_selfTidCount;
+    for (i = 0; i < n; i++)
+        if (g_selfTids[i] == tid) return 1;
+    return 0;
+}
+
+// Arm one thread.  `slot->armed` is the DR slot index, so the caller can tell which
+// address was hit from Dr6 -- but the *instruction* is what we log, and the offline
+// disassembly of it names the offset, so the slot mapping is only a cross-check.
+static void ArmThread(DWORD tid)
+{
+    HANDLE th;
+    CONTEXT ctx;
+    if (tid == GetCurrentThreadId()) return;
+    if (IsSelfTid(tid)) return;
+    th = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT,
+                    FALSE, tid);
+    if (!th) return;
+    if (SuspendThread(th) == (DWORD)-1) { CloseHandle(th); return; }
+    ZeroMemory(&ctx, sizeof ctx);
+    ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+    if (GetThreadContext(th, &ctx))
+    {
+        DWORD dr7 = 0x00000001u | (0xFu << 16);    // L0, RW0=RW, LEN0=4
+        LONG n = g_watchN;
+        ctx.Dr0 = g_watchAddr[0];
+        ctx.Dr1 = (n > 1) ? g_watchAddr[1] : 0;
+        ctx.Dr2 = (n > 2) ? g_watchAddr[2] : 0;
+        ctx.Dr3 = (n > 3) ? g_watchAddr[3] : 0;
+        if (n > 1) dr7 |= 0x00000004u | (0xFu << 20);
+        if (n > 2) dr7 |= 0x00000010u | (0xFu << 24);
+        if (n > 3) dr7 |= 0x00000040u | (0xFu << 28);
+        ctx.Dr7 = dr7;
+        ctx.Dr6 = 0;
+        if (SetThreadContext(th, &ctx)) InterlockedIncrement(&g_watchSelf);
+    }
+    ResumeThread(th);
+    CloseHandle(th);
+}
+
+static void ArmAllThreads(void)
+{
+    HANDLE snap;
+    THREADENTRY32 te;
+    InterlockedExchange(&g_watchSelf, 0);
+    snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) return;
+    te.dwSize = sizeof te;
+    if (Thread32First(snap, &te))
+    {
+        do
+        {
+            if (te.dwSize >= FIELD_OFFSET(THREADENTRY32, th32OwnerProcessID) + sizeof te.th32OwnerProcessID &&
+                te.th32OwnerProcessID == GetCurrentProcessId())
+                ArmThread(te.th32ThreadID);
+        } while (Thread32Next(snap, &te));
+    }
+    CloseHandle(snap);
+}
+
+static void DisarmAllThreads(void)
+{
+    HANDLE snap;
+    THREADENTRY32 te;
+    snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) return;
+    te.dwSize = sizeof te;
+    if (Thread32First(snap, &te))
+    {
+        do
+        {
+            HANDLE th;
+            CONTEXT ctx;
+            if (te.th32OwnerProcessID != GetCurrentProcessId()) continue;
+            if (te.th32ThreadID == GetCurrentThreadId()) continue;
+            if (IsSelfTid(te.th32ThreadID)) continue;
+            th = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT,
+                            FALSE, te.th32ThreadID);
+            if (!th) continue;
+            if (SuspendThread(th) != (DWORD)-1)
+            {
+                ZeroMemory(&ctx, sizeof ctx);
+                ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+                if (GetThreadContext(th, &ctx))
+                {
+                    ctx.Dr0 = ctx.Dr1 = ctx.Dr2 = ctx.Dr3 = 0;
+                    ctx.Dr6 = 0;
+                    ctx.Dr7 = 0;
+                    SetThreadContext(th, &ctx);
+                }
+                ResumeThread(th);
+            }
+            CloseHandle(th);
+        } while (Thread32Next(snap, &te));
+    }
+    CloseHandle(snap);
+}
+
+// The object the input field belongs to, dumped from its start.  The watchpoint
+// named the field's offset inside the object (an operand displacement), so the base
+// is `angle - offset` -- but the object is only there for as long as no collection
+// moves it, which is why this dump happens *now*, live, and not in a later process.
+static void DumpObject(const char* tag)
+{
+    unsigned long long a = (g_steerAddrCount > 0) ? g_steerAddrs[0] : g_moveAngleAddr;
+    unsigned long long base = a - g_objOff;
+    unsigned char buf[0x160];
+    char hex[3 * 64 + 1];
+    unsigned int off;
+
+    if (!a) return;
+    if (!ReadBytes(base, buf, sizeof buf))
+    {
+        LogFmt("objdump %s base=0x%llx unreadable\n", tag, base);
+        return;
+    }
+    LogFmt("objdump %s base=0x%llx angleoff=0x%llx size=0x%x\n",
+           tag, base, g_objOff, (unsigned)sizeof buf);
+    for (off = 0; off + 64 <= sizeof buf; off += 64)
+    {
+        Hex(hex, sizeof hex, buf + off, 64);
+        LogFmt("objhex %s +0x%03x %s\n", tag, off, hex);
+    }
+    for (off = 0; off + 4 <= sizeof buf; off += 4)
+    {
+        unsigned int u;
+        float f;
+        memcpy(&u, buf + off, 4);
+        if (!u) continue;
+        memcpy(&f, buf + off, 4);
+        LogFmt("objdw %s +0x%03x u=0x%08x i=%d f=%.7g\n", tag, off, u, (int)u, (double)f);
+    }
+}
+
+// Walls are the common false negative in every movement test here: a key held while
+// the character is against a wall produces Moving=1 on every frame and zero
+// displacement, which looks exactly like a broken actuator.  So try all four
+// cardinal directions and keep the first that actually moves the character -- the
+// displacement is read from the client's own Move packets, not from our write.
+static void PickMovingKey(void)
+{
+    static const unsigned short keys[4] = { 'W', 'A', 'S', 'D' };
+    int i;
+    g_activeKey = 0;
+    for (i = 0; i < 4; i++)
+    {
+        double x0 = (double)g_playerX;
+        double y0 = (double)g_playerY;
+        double dx, dy;
+        SendKey(keys[i], 0);
+        Sleep(700);
+        SendKey(keys[i], 1);
+        dx = (double)g_playerX - x0;
+        dy = (double)g_playerY - y0;
+        LogFmt("watch key %c moved (%.3f, %.3f) |d|=%.3f\n",
+               (char)keys[i], dx, dy, sqrt(dx * dx + dy * dy));
+        if (dx * dx + dy * dy > 0.09)
+        {
+            g_activeKey = keys[i];
+            return;
+        }
+        Sleep(150);
+    }
+    Log("watch: no cardinal direction moved the character (a wall on all four?); "
+        "holding W anyway\n");
+}
+
+static void RunWatch(void)
+{
+    LARGE_INTEGER t0, t1, freq;
+    LONG i;
+    int rearm = 0;
+
+    if (!g_moveAngleAddr) { Log("watch skipped: no moveangle address\n"); return; }
+    EnsureFocus();
+    g_steerState = 0;                       // never write while watching
+    g_watchN = 0;
+    if (g_watchExplicit)
+    {
+        g_watchAddr[0] = g_watchExplicit;
+        g_watchN = 1;
+    }
+    else
+    {
+        LONG n = g_steerAddrCount > 0 ? g_steerAddrCount : 1;
+        for (i = 0; i < n && g_watchN < 4; i++)
+        {
+            unsigned long long a = (g_steerAddrCount > 0) ? g_steerAddrs[i] : g_moveAngleAddr;
+            LONG k;
+            int dup = 0;
+            for (k = 0; k < g_watchN; k++)
+                if (g_watchAddr[k] == a) dup = 1;
+            if (!dup) g_watchAddr[g_watchN++] = a;
+        }
+    }
+    if (g_watchPosOnly)
+    {
+        LONG want = g_watchPos > 0 ? g_watchPos : 3;
+        LONG k;
+        g_watchN = 0;
+        for (k = 0; k < want && k < (LONG)g_pairHits && g_watchN < 4; k++)
+        {
+            g_watchAddr[g_watchN++] = g_pairAddrs[k];
+            LogFmt("watch position-only addr=0x%llx\n", g_pairAddrs[k]);
+        }
+    }
+    else if (g_watchPos > 0)
+    {
+        LONG k;
+        for (k = 0; k < g_watchPos && k < (LONG)g_pairHits && g_watchN < 4; k++)
+        {
+            LONG m;
+            int dup = 0;
+            for (m = 0; m < g_watchN; m++)
+                if (g_watchAddr[m] == g_pairAddrs[k]) dup = 1;
+            if (!dup)
+            {
+                g_watchAddr[g_watchN++] = g_pairAddrs[k];
+                LogFmt("watch position addr=0x%llx\n", g_pairAddrs[k]);
+            }
+        }
+    }
+    if (g_watchN <= 0) { Log("watch skipped: no addresses\n"); return; }
+
+    for (i = 0; i < WATCH_SITES; i++) ZeroMemory(&g_watchSites[i], sizeof g_watchSites[i]);
+    g_watchUsed = 0;
+    g_watchTotal = 0;
+    // Hold a movement key: then the poll writes the field every frame and the
+    // integrator reads it every logic tick, so one window catches both.
+    PickMovingKey();
+    if (!g_activeKey) g_activeKey = (unsigned short)g_steerKey;
+    SendKey(g_activeKey, 0);
+    Sleep(250);
+    if (g_wantObjDump) DumpObject("held");
+    InterlockedExchange(&g_watchActive, 1);
+
+    LogFmt("watch start: %ld address(es) for %llu ms\n", (long)g_watchN, g_watchMs);
+    for (i = 0; i < g_watchN; i++)
+        LogFmt("watch addr slot=%ld 0x%llx\n", i, g_watchAddr[i]);
+
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&t0);
+    for (;;)
+    {
+        QueryPerformanceCounter(&t1);
+        if ((double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)freq.QuadPart >= (double)g_watchMs)
+            break;
+        if (!g_running) break;
+        ArmAllThreads();
+        Sleep(120);
+    }
+    InterlockedExchange(&g_watchActive, 0);
+    DisarmAllThreads();
+    SendKey(g_activeKey, 1);
+    ReleaseAllKeys();
+    Sleep(250);
+    if (g_wantObjDump) DumpObject("idle");
+    (void)rearm;
+    LogFmt("watch done: %lld hit(s), %ld distinct site(s), %ld thread-arms last pass\n",
+           (long long)g_watchTotal, (long)g_watchUsed, (long)g_watchSelf);
+
+    for (i = 0; i < g_watchUsed && i < WATCH_SITES; i++)
+    {
+        WatchSite* s = &g_watchSites[i];
+        char hex[3 * 24 + 1];
+        hex[0] = 0;
+        if (s->codeOk) Hex(hex, sizeof hex, s->code, sizeof s->code);
+        LogFmt("watch site addr=0x%llx hits=%lld code=%s\n",
+               s->rip, (long long)s->hits, hex);
+        LogFmt("watch regs addr=0x%llx rax=0x%llx rbx=0x%llx rcx=0x%llx rdx=0x%llx "
+               "rsi=0x%llx rdi=0x%llx r8=0x%llx r9=0x%llx r12=0x%llx r13=0x%llx "
+               "r14=0x%llx r15=0x%llx\n",
+               s->rip, s->rax, s->rbx, s->rcx, s->rdx, s->rsi, s->rdi,
+               s->r8, s->r9, s->r12, s->r13, s->r14, s->r15);
+    }
+}
+
+// ===========================================================================
+//  The direct call: invoking the client's own movement function.
+//
+//  The watchpoint on the player position named one function that runs once per
+//  logic tick and both reads and writes the player position -- the movement
+//  integrator (RVA 0x45b350 on 5.9.0, 3608 bytes, 693 instructions).  Its
+//  prologue is `mov rbx,rcx` (this == World* in rcx) and it reaches the input
+//  struct through two fixed hops:
+//
+//      World + 0x278            -> GameScene
+//      GameScene + 0x2D0        -> GameInput
+//      GameInput + 0x170        -> MoveSpeed  (float)
+//      GameInput + 0x17B        -> Moving     (bool)
+//      GameInput + 0x184        -> MoveAngle  (float)
+//      World + 0x3E8            -> Player, position at +0x14C/+0x150
+//
+//  Those offsets are read out of the disassembly of that function (the exact
+//  instructions are `movss xmm0,[rdx+8B8h]`-style operands at 0045b4d8..0045b52b
+//  and the position store at 0045bb78), not guessed from the 5.8.2 layout -- the
+//  5.8.2 layout did NOT transfer.
+//
+//  Two capabilities, and they answer two different questions:
+//
+//    drive  -- at the integrator's entry, write MoveAngle/Moving/MoveSpeed for the
+//              commanded heading and let the client's own call run.  This is
+//              keyboard-free and focus-free steering: no SendInput anywhere, and
+//              the movement itself is still the client's, on the client's thread.
+//
+//    call   -- no per-tick write at all.  The frame anchor sets the input, invokes
+//              the integrator *itself* (through the trampoline) with a chosen dt,
+//              then clears Moving.  Any displacement in that window is produced by
+//              that call, not by the client's tick -- the proof that the function
+//              can be called directly.
+// ===========================================================================
+
+
+static int SafeWriteFloat(unsigned long long addr, float v)
+{
+    MEMORY_BASIC_INFORMATION mbi;
+    if (!VirtualQuery((LPCVOID)addr, &mbi, sizeof mbi)) return 0;
+    if (mbi.State != MEM_COMMIT) return 0;
+    if (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) return 0;
+    if (!(mbi.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)))
+        return 0;
+    __try { *(volatile float*)addr = v; return 1; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+}
+
+static int SafeWriteByte(unsigned long long addr, unsigned char v)
+{
+    MEMORY_BASIC_INFORMATION mbi;
+    if (!VirtualQuery((LPCVOID)addr, &mbi, sizeof mbi)) return 0;
+    if (mbi.State != MEM_COMMIT) return 0;
+    if (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) return 0;
+    if (!(mbi.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)))
+        return 0;
+    __try { *(volatile unsigned char*)addr = v; return 1; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+}
+
+// World -> GameScene -> GameInput, both hops read (never assumed dereferenceable).
+static unsigned long long ResolveGameInput(unsigned long long world)
+{
+    unsigned long long scene = 0, input = 0;
+    if (!world) return 0;
+    if (!ReadField(world + g_sceneOff, &scene, 8) || !scene) return 0;
+    if (!ReadField(scene + g_inputOff, &input, 8) || !input) return 0;
+    return input;
+}
+
+// The whole point: the fields the movement law reads, written where only the
+// client's own tick can read them -- no key, no focus, no synthetic input.
+static void WriteInput(unsigned long long gameInput, float angle, int moving, float speed)
+{
+    if (!gameInput) return;
+    if (SafeWriteFloat(gameInput + g_angleOff, angle)) g_lastAngle = angle;
+    if (SafeWriteFloat(gameInput + g_speedOff, speed)) g_lastSpeed = speed;
+    if (SafeWriteByte(gameInput + g_movingOff, moving ? 1 : 0)) g_lastMoving = moving ? 1 : 0;
+}
+
+static void IntegratorDetour(void* world, float logicDt, float frameDt)
+{
+    InterlockedIncrement64(&g_hookHits);
+    if (!g_worldPtr) g_worldPtr = (unsigned long long)world;
+    if (world)
+    {
+        // Resolve the input object on every tick, not only while driving: call
+        // mode needs it before the first drive, and re-resolving is also the
+        // correct answer if a collection ever moves the world.
+        unsigned long long gi = ResolveGameInput((unsigned long long)world);
+        if (gi) g_gameInputPtr = gi;
+        if (gi)
+        {
+            // Two requesters, one actuator: a live host's cmdSteer, or the
+            // one-shot steer=1 validation.  Both are keyboard-free.
+            float angle = 0.0f;
+            int drive = 0;
+            if (g_shared && g_shared->cmdSteer)
+            {
+                angle = g_shared->cmdAngle;
+                drive = 1;
+            }
+            else if (g_runSteerActive)
+            {
+                angle = g_runSteerAngle;
+                drive = 1;
+            }
+            if (drive)
+            {
+                WriteInput(gi, angle, 1, 1.0f);
+                g_steerAngleLive = angle;
+                g_steerState = 1;
+                InterlockedIncrement64(&g_steerWrites);
+                InterlockedIncrement64(&g_driveWrites);
+            }
+        }
+    }
+    if (g_integratorOrig) g_integratorOrig(world, logicDt, frameDt);
+}
+
+// Called at the frame anchor.  While cmdCall is positive, one explicit integrator
+// call per frame: Moving is set only for the duration of our call, so the client's
+// own tick (which runs later in the frame) reads Moving=0 and does not move.
+static void DirectCallsFromFrame(void)
+{
+    LONG64 remaining;
+    if (!g_shared) return;
+    remaining = g_shared->cmdCall;
+    if (remaining <= 0) return;
+    if (!g_worldPtr || !g_gameInputPtr || !g_integratorOrig) return;
+    {
+        unsigned long long gi = g_gameInputPtr;
+        WriteInput(gi, g_shared->cmdAngle, 1, 1.0f);
+        g_integratorOrig((void*)g_worldPtr, g_callDt, g_callDt);
+        WriteInput(gi, g_shared->cmdAngle, 0, 1.0f);
+        InterlockedDecrement64(&g_shared->cmdCall);
+        InterlockedIncrement64(&g_callCount);
+    }
+}
+
+static void InstallIntegratorHook(void)
+{
+    MH_STATUS st;
+    if (!g_wantHook) return;
+    if (!g_base) { g_hookState = 2; Log("hook skipped: no module base\n"); return; }
+    st = MH_Initialize();
+    if (st != MH_OK && st != MH_ERROR_ALREADY_INITIALIZED)
+    {
+        g_hookState = 2;
+        LogFmt("hook: MH_Initialize failed %d\n", (int)st);
+        return;
+    }
+    st = MH_CreateHook((LPVOID)(g_base + g_hookRva), (LPVOID)&IntegratorDetour,
+                       (LPVOID*)&g_integratorOrig);
+    if (st != MH_OK)
+    {
+        g_hookState = 2;
+        LogFmt("hook: MH_CreateHook(0x%llx) failed %d\n", g_hookRva, (int)st);
+        return;
+    }
+    st = MH_EnableHook((LPVOID)(g_base + g_hookRva));
+    if (st != MH_OK)
+    {
+        g_hookState = 2;
+        LogFmt("hook: MH_EnableHook failed %d\n", (int)st);
+        return;
+    }
+    g_hookState = 1;
+    LogFmt("hook: integrator 0x%llx hooked, trampoline=0x%llx\n",
+           g_hookRva, (unsigned long long)g_integratorOrig);
+}
+
+static DWORD WINAPI DiscoveryThread(LPVOID param)
+{
+    (void)param;
+    RegisterSelfTid();
+    Sleep((DWORD)g_discoverDelayMs);
+    if (!g_running) return 0;
+    RunDiscovery();
+    if (g_wantWatch && g_moveAngleAddr && g_running) RunWatch();
+    if (g_wantSteer && !g_wantLive && g_running) RunSteer();
+    return 0;
+}
+
 // ---------------------------------------------------------------------------
 //  Writer thread: drain the rings, snapshot, then drive discovery/steering.
 // ---------------------------------------------------------------------------
@@ -2129,6 +2922,7 @@ static DWORD WINAPI WriterThread(LPVOID param)
     char header[1024];
 
     (void)param;
+    RegisterSelfTid();
     QueryPerformanceFrequency(&freq);
     g_qpf = (double)freq.QuadPart;
 
@@ -2136,13 +2930,14 @@ static DWORD WINAPI WriterThread(LPVOID param)
     g_base = (unsigned long long)g_main;
 
     HookModuleIat(g_main);
+    InstallIntegratorHook();
 
     _snprintf_s(header, sizeof header, _TRUNCATE,
                 "drelay state probe\n"
                 "  pid=%lu base=0x%llx clock=%.0f Hz\n"
                 "  frame=0x%llx frame2=0x%llx fnsize=%llu capture=%d dump=%d hexbytes=%u\n"
                 "  anchors: qpc=%s send=%s recv=%s wsasend=%s wsarecv=%s\n"
-                "  discover=%d steer=%d steerangle=%.5f steerseconds=%.1f live=%d focusguard=%d spawnlog=%d\n"
+                "  discover=%d steer=%d steerangle=%.5f steerseconds=%.1f watch=%d watchms=%llu live=%d focusguard=%d spawnlog=%d\n"
                 "  window=%.1fs limit=%llus\n\n",
                 (unsigned long)GetCurrentProcessId(), g_base, g_qpf,
                 g_frameRva, g_frameRva2, g_frameFnSize, g_captureWire, g_dumpWire,
@@ -2153,6 +2948,7 @@ static DWORD WINAPI WriterThread(LPVOID param)
                 g_anchors[A_WSASEND].slot ? "yes" : "NO",
                 g_anchors[A_WSARECV].slot ? "yes" : "NO",
                 g_wantDiscover, g_wantSteer, g_steerAngle, g_steerSeconds,
+                g_wantWatch, g_watchMs,
                 g_wantLive, g_focusGuard, g_logSpawns,
                 (double)g_windowMs / 1000.0, g_seconds);
     Log(header);
@@ -2172,9 +2968,8 @@ static DWORD WINAPI WriterThread(LPVOID param)
 
     if (g_wantDiscover)
     {
-        Sleep((DWORD)g_discoverDelayMs);
-        if (g_running) RunDiscovery();
-        if (g_wantSteer && !g_wantLive) RunSteer();
+        HANDLE d = CreateThread(NULL, 0, DiscoveryThread, NULL, 0, NULL);
+        if (d) SetThreadPriority(d, THREAD_PRIORITY_NORMAL);
     }
 
     for (;;)
@@ -2193,6 +2988,24 @@ static DWORD WINAPI WriterThread(LPVOID param)
         }
         Snapshot(elapsed, interval);
         Publish();
+
+        // Stall watchdog: a discovery whose step stops changing names itself.
+        {
+            static LONG lastStep = -1;
+            static int stalledWindows = 0;
+            LONG s = g_discoverStep;
+            if (g_discoverState == 1 && s == lastStep)
+            {
+                if (++stalledWindows >= 3)
+                {
+                    LogFmt("discover STALLED at step %ld reading=0x%llx copies=%ld\n",
+                           s, g_readingAddr, (long)g_candidateCount);
+                    stalledWindows = 0;
+                }
+            }
+            else stalledWindows = 0;
+            lastStep = s;
+        }
 
         if (g_seconds && elapsed >= (double)g_seconds) break;
         if (!g_running) break;
@@ -2329,6 +3142,24 @@ static void Start(void)
     g_wantDiscover   = (int)CfgU64(ini, "discover", "DRELAY_STATE_DISCOVER", 0);
     g_wantSteer      = (int)CfgU64(ini, "steer", "DRELAY_STATE_STEER", 0);
     g_wantLive       = (int)CfgU64(ini, "live", "DRELAY_STATE_LIVE", 0);
+    g_wantWatch      = (int)CfgU64(ini, "watch", "DRELAY_STATE_WATCH", 0);
+    g_watchMs        = CfgU64(ini, "watchms", "DRELAY_STATE_WATCHMS", 1500);
+    g_watchExplicit  = CfgU64(ini, "watchaddr", "DRELAY_STATE_WATCHADDR", 0);
+    g_watchPos       = (int)CfgU64(ini, "watchpos", "DRELAY_STATE_WATCHPOS", 0);
+    g_objOff         = CfgU64(ini, "objoff", "DRELAY_STATE_OBJOFF", 0xC0);
+    g_wantObjDump    = (int)CfgU64(ini, "objdump", "DRELAY_STATE_OBJDUMP", 0);
+    g_watchPosOnly   = (int)CfgU64(ini, "watchposonly", "DRELAY_STATE_WATCHPOSONLY", 0);
+    g_wantHook       = (int)CfgU64(ini, "hook", "DRELAY_STATE_HOOK", 0);
+    g_hookRva        = CfgU64(ini, "hookrva", "DRELAY_STATE_HOOKRVA", 0x45b350);
+    g_sceneOff       = CfgU64(ini, "sceneoff", "DRELAY_STATE_SCENEOFF", 0x278);
+    g_inputOff       = CfgU64(ini, "inputoff", "DRELAY_STATE_INPUTOFF", 0x2D0);
+    g_angleOff       = CfgU64(ini, "angleoff", "DRELAY_STATE_ANGLEOFF", 0x184);
+    g_movingOff      = CfgU64(ini, "movingoff", "DRELAY_STATE_MOVINGOFF", 0x17B);
+    g_speedOff       = CfgU64(ini, "speedoff", "DRELAY_STATE_SPEEDOFF", 0x170);
+    g_playerOff      = CfgU64(ini, "playeroff", "DRELAY_STATE_PLAYEROFF", 0x3E8);
+    g_posXOff        = CfgU64(ini, "posxoff", "DRELAY_STATE_POSXOFF", 0x14C);
+    g_callDt         = (float)CfgDouble(ini, "calldt", "DRELAY_STATE_CALLDT", 1.0 / 60.0);
+    g_useLayout      = (int)CfgU64(ini, "layout", "DRELAY_STATE_LAYOUT", 1);
     g_steerAngle     = CfgDouble(ini, "steerangle", "DRELAY_STATE_STEERANGLE", 0.0);
     g_steerSeconds   = CfgDouble(ini, "steerseconds", "DRELAY_STATE_STEERSECONDS", 1.5);
     g_steerSpeed     = CfgDouble(ini, "steerspeed", "DRELAY_STATE_STEERSPEED", 1.0);
@@ -2389,6 +3220,9 @@ static void Start(void)
         g_proj->version = 1;
         g_proj->pid = (unsigned int)GetCurrentProcessId();
     }
+
+    RegisterSelfTid();
+    AddVectoredExceptionHandler(1, ProbeVeh);
 
     InitializeCriticalSection(&g_wireLock);
     InterlockedExchange(&g_wireLockReady, 1);

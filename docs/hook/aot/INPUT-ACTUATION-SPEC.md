@@ -12,6 +12,17 @@ client-side (walls are enforced by a swept tile test, `World.cs:13546`); the ser
 
 ---
 
+**Status 2026-12-09 — the 5.9.0 layout is measured now, and it is not this one.** The relative
+layout in §1 did **not** transfer to the NativeAOT build; the live offsets were read out of the
+movement integrator's own disassembly and are `MoveSpeed +0x170`, `Moving +0x17B`,
+`MoveAngle +0x184` in `GameInput`, reached as `World+0x278 → GameScene+0x2D0 → GameInput`. The
+write is delivered at the **integrator's entry** (a detour), which needs no key and no focus, and
+the function can also be **called directly**; both are measured, with the method and the current
+addresses in [DIRECT-CALL.md](DIRECT-CALL.md). Everything below stays as the 5.8.2 analysis and
+as the procedure to re-derive the facts on a new build.
+
+---
+
 ## 1. `GameInput` — field declaration order, types, offsets
 
 `DarzasDominion.Darza.Game.UI/GameInput.cs:8-29` — the whole class, unobfuscated:

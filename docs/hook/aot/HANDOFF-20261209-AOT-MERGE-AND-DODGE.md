@@ -25,8 +25,8 @@ the enemy positions.
 
 The immediate work order:
 
-1. **Fetch and merge `feat/aot-direct-call`** — see §4. It is not in this checkout; the merge
-   has not been attempted.
+1. ~~**Fetch and merge `feat/aot-direct-call`**~~ — **done 2026-12-09**, see §4. The live seam is
+   now the direct actuator (no `SendInput`); `hook=1` is written by `Start-LiveRun.ps1`.
 2. **Prove the merge** — `Test-StateProbe.ps1` (22 checks), `Test-NativeTools.ps1`, then a
    Nexus smoke run (`Start-LiveRun.ps1`) and check `spawn`, `projectiles frames=`, and a
    steering command still behave.
@@ -113,8 +113,45 @@ pick a default (10 u/s) and a slow-family exception.
 
 ## 4. Merging `feat/aot-direct-call` (`fd734d9`)
 
-**State:** the commit is not in this checkout and no `feat/aot-direct-call` ref exists locally or
-under `origin/` as fetched. Nothing has been merged. Start by looking at it:
+**Done, 2026-12-09.** The branch was one commit (`fd734d9`) on top of merge-base `a8c4c4d`, with
+`master` eight commits ahead of that base. It is a real 3-way merge, not a fast-forward.
+Resolution decisions worth keeping:
+
+- **`StateProbe.cpp` keeps both halves.** The projectile ring (`ProjShared`, `ParseProjectiles`,
+  `PushProjectile`, `spawn` log) is untouched and still frame-source agnostic. The direct-call
+  block (`worldPtr`/`gameInputPtr`/`hookState`/`hookHits`/`cmdCall`/`callCount`/`driveWrites`/
+  `last*`/`playerPosOk`) sits at its authored offsets **200–268**; this side's steering
+  diagnostics (`steerCopies`/`focus`/`held`) were moved to **272/276/280**, and `static_assert`s
+  now pin every offset the PowerShell hosts read. `Drive-Live.ps1` therefore needed no offset
+  change; `Steer-Live.ps1` (and its layout comment) did.
+- **The live actuator is the direct call.** `ControlThread` no longer sends keys and no longer
+  fights for the foreground: it is bookkeeping only, and the integrator detour applies
+  `cmdAngle`/`cmdSteer` by writing `GameInput` on the client's own tick. The one-shot `steer=1`
+  validation drives through the same path. `SendInput` remains only in discovery and watch mode,
+  which use the keys to *find and calibrate* `MoveAngle` — they are measurement tools, not the
+  live seam. The frame-anchor `MoveAngle` write is now a fallback for `hook=0`/hook failure.
+- **PowerShell 5.1 wins where the two sides differ.** `Drelay.Inject.psm1` keeps the `IntPtr`
+  P/Invoke signatures (the operator's shell); `Launch-Game.ps1` keeps the `E:` client path (the
+  branch's `C:\Program Files (x86)\Steam` default is that machine's, not the operator's).
+  `Read-Memory.ps1` keeps the branch's `[UIntPtr]::new([uint32]…)` casts, which are also 5.1-safe.
+- **`StateProbe/README.md` was a binary conflict** because the base file had a stray NUL; it was
+  resolved as text (ours plus the branch's direct-call section).
+- **`HANDOFF-AGENT-HOOK-DEV.md`** keeps both appended sessions: this side's is §16, the
+  direct-call session's is renumbered §17.
+- **Docs that must not regress:** `WIRE-STATE-SPEC.md`'s `AngleGap`-as-float and `ProjHit`
+  corrections are untouched (the branch did not edit that file).
+
+Post-merge acceptance run here: `build.ps1` clean, `Test-StateProbe.ps1` **22/22 PASS**,
+`Test-NativeTools.ps1` **all PASS**, and every agent script parses under both Windows PowerShell
+5.1 and pwsh 7. The live Nexus smoke (`Start-LiveRun.ps1`, `Read-Projectiles.ps1`,
+`Steer-Live.ps1`) is still an operator step — `Start-LiveRun.ps1` now writes `hook=1` and
+`hookrva=0x45b350`, and `Steer-Live.ps1` prints `driveWrites`/`hookState` so a run can tell
+"the hook is missing" from "the write did nothing".
+
+### 4.1 The original work order (kept for the record)
+
+**State at handoff:** the commit is not in this checkout and no `feat/aot-direct-call` ref exists
+locally or under `origin/` as fetched. Nothing has been merged. Start by looking at it:
 
 ```powershell
 git fetch --all

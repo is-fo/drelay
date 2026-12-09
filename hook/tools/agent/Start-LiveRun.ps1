@@ -45,6 +45,8 @@ dumpwirelimit=200
 discover=1
 discoverdelayms=2000
 live=1
+hook=1
+hookrva=0x45b350
 steerkey=$SteerKey
 focusguard=1
 spawnlog=1
@@ -53,24 +55,33 @@ Set-Content -LiteralPath (Join-Path $probe 'bin\drelay-state.ini') -Value $ini -
 
 Write-Host "launching, reaching a world, injecting the probe..."
 $game = & (Join-Path $here 'Enter-World.ps1') -DllPath $dll
-Write-Host "client pid=$($game.Id); waiting for MoveAngle discovery..."
+Write-Host "client pid=$($game.Id); waiting for the movement integrator hook / discovery..."
 
+# Live steering needs the integrator hook (hook=1), not discovery.  Discovery is
+# still logged because it names the MoveAngle copies and is what watch mode uses.
 $deadline = (Get-Date).AddSeconds(90)
 $found = $false
 while ((Get-Date) -lt $deadline) {
-    if ((Test-Path -LiteralPath $log) -and
-        (Select-String -Path $log -Pattern 'discover FOUND' -Quiet -ErrorAction SilentlyContinue)) {
-        $found = $true
-        break
+    if (Test-Path -LiteralPath $log) {
+        $text = Get-Content -LiteralPath $log -ErrorAction SilentlyContinue
+        if (($text | Select-String -SimpleMatch 'hook: integrator' -Quiet) -or
+            ($text | Select-String -SimpleMatch 'discover FOUND' -Quiet)) {
+            $found = $true
+            break
+        }
     }
     Start-Sleep -Seconds 1
 }
 if (-not $found) {
-    throw "no 'discover FOUND' within 90 s; read $log (the discovery phase needs the client focused)"
+    throw "neither 'hook: integrator ... hooked' nor 'discover FOUND' within 90 s; read $log"
 }
 
-$findLine = Select-String -Path $log -Pattern 'discover FOUND' | Select-Object -First 1
-Write-Host $findLine.Line -ForegroundColor Green
+$hookLine = Get-Content -LiteralPath $log -ErrorAction SilentlyContinue |
+            Select-String -SimpleMatch 'hook: integrator' | Select-Object -First 1
+if ($hookLine) { Write-Host $hookLine.Line -ForegroundColor Green }
+$findLine = Get-Content -LiteralPath $log -ErrorAction SilentlyContinue |
+            Select-String -SimpleMatch 'discover FOUND' | Select-Object -First 1
+if ($findLine) { Write-Host $findLine.Line -ForegroundColor Green }
 
 Write-Host ""
 Write-Host "================= LIVE RUN ================="
