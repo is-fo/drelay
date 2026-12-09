@@ -191,12 +191,14 @@ try {
     Write-F32 $pm ($o + 8) 1.5
     Write-F32 $pm ($o + 12) -2.0
     $pm.Write($o + 16, [int]12345)       # mt
+    $pm.Write($o + 20, [int]0x1457)      # flags: the zone-scoped node serial
     $o = 128 + 24
     Write-F32 $pm ($o + 0) 21.0
     Write-F32 $pm ($o + 4) 4.5
     Write-F32 $pm ($o + 8) 0.0
     Write-F32 $pm ($o + 12) 0.0
     $pm.Write($o + 16, [int]12345)
+    $pm.Write($o + 20, [int]0x1458)
     $pm.Write(16, [long]2)              # seq even: the frame is complete
 
     $pr = Invoke-Host @('projread')
@@ -209,9 +211,11 @@ try {
         ($pr.Text -match 'count 2 nodes 700 player \(12\.500, -3\.250\)' -and `
          $pr.Text -match 'layeroff 0x728 listoff 8 listmode 0') ''
     Check 'projread reads the first live position and velocity' `
-        ($pr.Text -match 'rec 0 \(17\.500, -3\.250\) vel \(1\.500, -2\.000\)') ''
+        ($pr.Text -match 'rec 0 id 0x[0-9A-F]{8} \(17\.500, -3\.250\) vel \(1\.500, -2\.000\)') ''
     Check 'projread reads every record, not just the first' `
-        ($pr.Text -match 'rec 1 \(21\.000, 4\.500\) vel \(0\.000, 0\.000\)') ''
+        ($pr.Text -match 'rec 1 id 0x[0-9A-F]{8} \(21\.000, 4\.500\) vel \(0\.000, 0\.000\)') ''
+    Check 'projread reads the per-node id the record carries' `
+        ($pr.Text -match 'rec 0 id 0x00001457' -and $pr.Text -match 'rec 1 id 0x00001458') ''
 } finally {
     if ($pmMap) { $pmMap.Dispose() }
 }

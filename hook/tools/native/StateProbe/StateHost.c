@@ -155,11 +155,14 @@ static FakeMt g_mtDecoy      = { 0x50000000u, 0x190u, 0 };
 
 typedef struct
 {
-    unsigned long long mt;                 // +0: the MethodTable pointer
-    unsigned char pad[FAKE_NODEOFF - 8];   // +8 .. +0x14B
-    float x, y;                            // +0x14C: Node.Position
+    unsigned long long mt;                      // +0: the MethodTable pointer
+    unsigned char pad0[0xD0 - 8];               // +8 .. +0xCF
+    unsigned int serial;                        // +0xD0: read as the record id
+    unsigned int serialPad;                     // +0xD4
+    unsigned char pad1[FAKE_NODEOFF - 0xD8];    // +0xD8 .. +0x147
+    float x, y;                                 // +0x148: Node.Position
     unsigned char tail[64];
-    float vx, vy;                          // the host moves it, the probe only reads
+    float vx, vy;                               // the host moves it, the probe only reads
 } FakeNode;
 
 typedef struct
@@ -287,11 +290,13 @@ static void InitFakeWorld(void)
     for (i = 0; i < FAKE_MAXBULLETS; i++)
     {
         g_bullets[i].mt = (unsigned long long)(ULONG_PTR)&g_mtProjectile;
+        g_bullets[i].serial = 0x1000u + (unsigned int)i;
         g_bullets[i].x = -1000.0f;
         g_bullets[i].y = -1000.0f;
         g_bullets[i].vx = 0.0f;
         g_bullets[i].vy = 0.0f;
         g_decoys[i].mt = (unsigned long long)(ULONG_PTR)&g_mtDecoy;
+        g_decoys[i].serial = 0x2000u + (unsigned int)i;
         g_decoys[i].x = -1000.0f;
         g_decoys[i].y = -1000.0f;
     }
@@ -381,6 +386,7 @@ static void FakeInitWorld2(void)
     for (i = 0; i < 2; i++)
     {
         g_bullets2[i].mt = (unsigned long long)(ULONG_PTR)&g_mtProjectile;
+        g_bullets2[i].serial = 0x3000u + (unsigned int)i;
         g_bullets2[i].x = 120.0f + (float)i * 3.0f;
         g_bullets2[i].y = 100.0f + (float)i * 2.0f;
         g_bullets2[i].vx = 8.0f;

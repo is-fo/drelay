@@ -144,8 +144,15 @@ Check 'the spawn window names the nodes around the announcement' `
 
 $bul = $wt | Select-String -Pattern 'projmem bullets n=(\d+) first=\(([-0-9.]+),([-0-9.]+)\) vel=\(([-0-9.]+),([-0-9.]+)\)'
 Check 'a live bullet is published with its position' ($null -ne $bul) $(if ($bul) { $bul.Line.Trim() } else { '' })
-Check 'the first-bullet line reports the candidate node id (+0x15C)' `
-    (($wt | Select-String -Pattern 'projmem bullets n=\d+ .*ids=0x[0-9a-f,]+').Count -gt 0)
+# `flags` in the record is the node's serial at +0xD0 -- the key a consumer uses to
+# say "still the same bullet". It must be present and, with two bullets published,
+# distinct (that is the property the identity dumps measured live).
+$serLine = $wt | Select-String -Pattern 'projmem bullets n=\d+ .* ser=0x([0-9a-f,]+)' | Select-Object -First 1
+$sers = if ($serLine) { $serLine.Matches[0].Groups[1].Value.Split(',') } else { @() }
+Check 'the first-bullet line carries the node serial (the consumer key)' `
+    ($serLine -and ($sers | Where-Object { $_ -ne '00000000' }).Count -gt 0 -and `
+              ($sers | Select-Object -Unique).Count -eq $sers.Count) `
+    $(if ($serLine) { "ser=$($serLine.Matches[0].Groups[1].Value)" } else { '' })
 # The first bullet of the first frame has no previous position yet, so the
 # measured velocity comes from the `vel ok` line (a real sample, not rec[0]).
 $vel = $wt | Select-String -Pattern 'projmem vel ok n=(\d+) at=\(([-0-9.]+),([-0-9.]+)\) vel=\(([-0-9.]+),([-0-9.]+)\)'

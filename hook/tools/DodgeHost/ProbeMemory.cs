@@ -357,7 +357,11 @@ namespace Drelay.DodgeHost
         public float Vx;
         public float Vy;
         public int Mt;
-        public int Flags;
+
+        /// <summary>The node's zone-scoped serial (`+0xD0`): stable for a node's life,
+        /// unique at one tick, and repeated across a zone transition -- reset any map
+        /// keyed on it when the probe reports a new World/layer.</summary>
+        public int Serial;
     }
 
     /// <summary>A consistent read of `drelayProjMem` (header + the records `count` names).</summary>
@@ -528,7 +532,7 @@ namespace Drelay.DodgeHost
                     recs[i].Vx = StateBlock.ReadF32(_view, o + 8);
                     recs[i].Vy = StateBlock.ReadF32(_view, o + 12);
                     recs[i].Mt = _view.ReadInt32(o + 16);
-                    recs[i].Flags = _view.ReadInt32(o + 20);
+                    recs[i].Serial = _view.ReadInt32(o + 20);
                 }
 
                 long after = _view.ReadInt64(OffSeq);

@@ -1483,13 +1483,18 @@ static long long g_pmPrevJump = 0;      // bullets whose previous entry was >4 u
 static long long g_pmDtZero = 0;        // bullets skipped because dt was unusable
 static long long g_pmSame = 0;          // bullets whose position did not change at all
 
-// A candidate per-object serial, for the consumer's "same bullet across ticks"
-// identity (the pointer is stable within a zone but the wire ring has no node
-// pointer at all).  Run 3's bullet dumps carry sequential values at +0x15C
-// (0x2ce, 0x2d1, 0x2d2, 0x2d3; the player's node 0x36) -- a lead, not a fact, so
-// this only *reports* the field; nothing filters or matches on it yet.
+// The node's per-object serial at `+0xD0`, MEASURED over runs 6-9: unique across
+// the nodes of one class at one tick (run 6: 1866-1869; run 7: 515/520/524; run 8:
+// 347/349), stable over 20 walks (run 8: the whole node unchanged; run 9: a moving
+// bullet kept 1457), and repeated across a zone change (run 9: 1457/1458 in two
+// consecutive zones) -- so it is a ZONE-scoped key, not a process id.  It is
+// published in `PmRec.flags` for the consumer; the pointer remains the fallback
+// within a zone.  `+0x15C`, the previous candidate, is refuted (1.0f / per-zone
+// float) and is still read only as a tripwire.
+static unsigned long long g_pmSerialOff = 0xD0;
 static unsigned long long g_pmIdOff = 0x15C;
-static unsigned int g_pmBulletId[8];    // read inside the walk's SEH block
+static unsigned int g_pmBulletSer[8];   // read inside the walk's SEH block
+static unsigned int g_pmBulletId[8];    // the +0x15C tripwire, same block
 
 // Vote tally for the MethodTable, so one odd node cannot define the filter.
 // `moved` counts the frames in which a node of that table was seen to move: a
@@ -2812,13 +2817,20 @@ static void PmWalk(unsigned long long nowQpc)
                 g_pmRecs[bullets].vx = vx;
                 g_pmRecs[bullets].vy = vy;
                 g_pmRecs[bullets].mt = (int)(mt & 0xFFFFFFFFull);
-                g_pmRecs[bullets].flags = 0;
-                // Read inside the SEH block: the node is live right now.
-                if (bullets < 8)
+                // Read inside the SEH block: the node is live right now.  `flags`
+                // carries the zone-scoped object serial the consumer keys on; the
+                // `+0x15C` value stays as the refuted tripwire.
                 {
+                    unsigned int ser = 0;
                     unsigned int id = 0;
+                    if (!ReadU32(node + g_pmSerialOff, &ser)) ser = 0;
                     if (!ReadU32(node + g_pmIdOff, &id)) id = 0;
-                    g_pmBulletId[bullets] = id;
+                    g_pmRecs[bullets].flags = (int)ser;
+                    if (bullets < 8)
+                    {
+                        g_pmBulletSer[bullets] = ser;
+                        g_pmBulletId[bullets] = id;
+                    }
                 }
                 // The first bullet of the zone is also the node of the identity
                 // dump pair (first and +20 walks), which is how the next live run
@@ -3025,12 +3037,12 @@ static void PmWalk(unsigned long long nowQpc)
         idbuf[0] = 0;
         for (k = 0; k < bullets && k < 4; k++)
         {
-            _snprintf_s(one, sizeof one, _TRUNCATE, "%s%08x", k ? "," : "", g_pmBulletId[k]);
+            _snprintf_s(one, sizeof one, _TRUNCATE, "%s%08x", k ? "," : "", g_pmBulletSer[k]);
             strcat_s(idbuf, sizeof idbuf, one);
         }
         g_pmBulletsLogged = 1;
         LogFmt("projmem bullets n=%d first=(%.3f,%.3f) vel=(%.2f,%.2f) mt=0x%llx dt=%.4f "
-               "ids=0x%s\n",
+               "ser=0x%s\n",
                bullets, (double)g_pmRecs[0].x, (double)g_pmRecs[0].y,
                (double)g_pmRecs[0].vx, (double)g_pmRecs[0].vy,
                g_pmMt, (double)g_pmWalkDtSec, idbuf);
@@ -5132,6 +5144,7 @@ static void Start(void)
     g_pmWorldAddr     = CfgU64(ini, "worldaddr", "DRELAY_STATE_WORLDADDR", 0);
     g_pmNodeXOff      = CfgU64(ini, "nodexoff", "DRELAY_STATE_NODEXOFF", 0);
     g_pmIdOff         = CfgU64(ini, "projidoff", "DRELAY_STATE_PROJIDOFF", 0x15C);
+    g_pmSerialOff     = CfgU64(ini, "projserialoff", "DRELAY_STATE_PROJSERIALOFF", 0xD0);
     g_pmMax           = (int)CfgU64(ini, "projmax", "DRELAY_STATE_PROJMAX", PM_MAX_REC);
     g_pmStride        = CfgU64(ini, "projstride", "DRELAY_STATE_PROJSTRIDE", 1);
     g_pmDump          = (int)CfgU64(ini, "projdump", "DRELAY_STATE_PROJDUMP", 0);

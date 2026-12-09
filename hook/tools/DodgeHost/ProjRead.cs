@@ -69,8 +69,8 @@ namespace Drelay.DodgeHost
                 {
                     LiveProj r = s.Records[i];
                     Console.WriteLine(
-                        "rec {0} ({1}, {2}) vel ({3}, {4}) mt 0x{5:X8}",
-                        i, F(r.X), F(r.Y), F(r.Vx), F(r.Vy), r.Mt);
+                        "rec {0} id 0x{1:X8} ({2}, {3}) vel ({4}, {5}) mt 0x{6:X8}",
+                        i, (uint)r.Serial, F(r.X), F(r.Y), F(r.Vx), F(r.Vy), r.Mt);
                 }
             }
             return 0;

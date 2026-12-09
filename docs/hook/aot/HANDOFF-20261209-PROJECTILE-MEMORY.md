@@ -6,18 +6,17 @@ replaced World), `0c9d894`/`c39f3ee` (learn the moving class, vote ordering + su
 three-probe-fixes that follow this page (fallback window, three-vote rule + `projgate`,
 `projnear`).
 
-**Where this stands:** the reader **works live**, the filter still does not. Run `projmem6`
-(04:34) learned the right class: the pin armed in the first frame, a 12-vote burst defined the
-filter, **49 live bullets were published, every one with a measured velocity**, and the survey
-showed the learned class moving (`41/47`). Runs `projmem7` (05:06) and `projmem8` (05:27) then
-each learned a class that moves but is not projectiles — 178 "bullets" with only 26 velocities
-in the first, a class whose first node did not change one byte in 20 walks in the second
-(`same=107145`). The vote gate is reachable (`projgate new=389 near=15`) but the class that
-moves most never collects a vote, so the next step is **diagnosis from data**: the new
-`projnear` line prints every new node within 15 u of the first announcement windows (class,
-distance, direction), and the next run is read, not guessed. Identity is measured: `+0xD0` is
-unique per node and stable over time (run 8: 347 vs 349 across peers, zero change over 20
-walks). Offline: 60 checks, 0 failed.
+**Where this stands:** the reader **works live**, and run `projmem9` (05:42) is the acceptance
+pass under the three-vote rule. In its first zone the announcements sat 3.75-15 u from every new
+node, the walk **refused to learn** from the two stray votes (`projnear` shows the static class
+at 10-15 u), then the zone change put the announcements exactly on the bullet nodes (six votes
+at `dist=0.00`) and it learned `0x7ff63c3b0db0` — the run-6 projectile class — and published
+`count=21 vel=21`, `23/23`, `15/15`, `22/22`. Runs `projmem6` (first acceptance) and
+`projmem7`/`projmem8` (two wrong learns, now explained by crowded muzzles) remain the
+counter-examples. The record now carries the node's **zone-scoped serial** (`+0xD0`, published
+in `flags`; run 9 shows it repeats across a zone transition, so the consumer resets its map
+when the World/layer changes). The decision path in `DodgeHost` (`ThreatBook`, still ring-only)
+is the remaining integration. Offline: 60 checks, 0 failed.
 
 Read with: [`PROJECTILE-MEMORY.md`](PROJECTILE-MEMORY.md) (design, algorithm and log-reading
 instructions), [`DIRECT-CALL.md`](DIRECT-CALL.md) §3 (the measured
@@ -43,8 +42,9 @@ instructions), [`DIRECT-CALL.md`](DIRECT-CALL.md) §3 (the measured
 | **One vote is not enough** | live run 7: a ~50-node character class got one coincidental vote near a spawn, passed `moved>=3`, and was published as 178 "bullets" (vel at most 26); the movement rule now needs three votes |
 | The vote gate reports whether it fires | offline: `projgate new=2 near=2 spawns=1032 votes=2 min=0.00` while learning; run 7 had 880 spawns and 3 votes, and could not have said which failed |
 | **Three votes can still pick a class that is not projectiles** | live run 8: 29 votes, the gate reachable (`near=15`), 22 ballots on the static anchor class, and the movement rule learned a mostly static class (`same=107145`, zero change over 20 walks) while the class that moved most never voted |
-| The announcement windows can be read, not guessed | offline: `projnear spawn=(117.85,116.11) ang=0.984 n=2 \| …`; live run 9 is the first with it |
-| `+0xD0` is the per-node identity | live runs 6/7/8: unique within a class at one tick (1866-1869; 515/520/524; 347/349) and stable over 20 walks (run 8: zero bytes changed) |
+| The announcement windows can be read, not guessed | offline: `projnear spawn=(117.85,116.11) ang=0.984 n=2 \| …`; run 9 used it to explain a refused zone (3.75-15 u) and a learned one (`dist=0.00`) |
+| **The filter is right when the zone is right** | live run 9: two stray votes refused, six votes at `dist=0.00` after the zone change, `count==vel` (21/21, 23/23, 22/22) for the rest of the run |
+| `+0xD0` is the per-node identity, published in the record | live runs 6/7/8: unique within a class at one tick (1866-1869; 515/520/524; 347/349) and stable over 20 walks; run 9: 1457/1458 stable for a moving bullet, and **repeated across a zone transition** (zone-scoped, reset the consumer map on a World/layer change) |
 | The vote fallback cannot decide before it has seen movement | run 6 exposed exactly that (`LEARNED … moved=0` in the vote walk); offline: the frozen world now must log `moved=0 watched=≥0.7s` |
 | A node created before its spawn packet still votes | offline: `SH_LATESPAWN=1` → `projvote … delay=0.14`, and the moving class is still learned |
 | The once-a-second `projmove` survey names the moving classes | offline: `projmove moved/seen 0x…:9/11 … 0x…:0/11`; it always includes the learned table |
@@ -248,20 +248,51 @@ differed in pointers, `+0x0CC`, `+0xD0` (347 vs 349), `+0x0F0/+0x0F4`, `+0x124/+
 position. `+0xD0` is therefore unique per node and stable over time — the identity key (run 7:
 515/520/524, run 6: 1866-1869 monotonic). `ids=0x3f800000` again: `+0x15C` is dead.
 
-## 3. The next run (read `projnear`)
+## 2.5 The 05:42 run (`projmem9-20261209-054231`) — acceptance under three votes
+
+The run the three-vote rule and `projnear` were for:
+
+```
+projgate new=13 near=0 spawns=654 votes=1 min=3.75
+projnear spawn=(117.78,124.46) ang=4.158 n=1 | 0x7ff63c3b8100@3.75 dir=(0.00,1.00)
+projnear spawn=(119.68,126.37) ang=4.162 n=1 | 0x7ff63c3ab1b0@14.97 dir=(0.00,1.00)   (10-15 u in 10 more)
+projvote mt=0x7ff63c3b8100 … dist=3.75 delay=0.178 vote=1     (stray)
+projvote mt=0x7ff63c3b7df0 … dist=4.24 delay=0.022 vote=2     (stray)
+      … world changed …
+projvote mt=0x7ff63c3b0db0 … dist=0.00 age=0.028 vote=3 .. 6  (four at dist=0.00)
+projfind mt=0x7ff63c3b0db0 LEARNED from 4/6 votes moved=4 after 2442 frames
+projmem state=2 mt=0x7ff63c3b0db0 count=7 vel=7 … then count=21 vel=21, 23/23, 15/15, 22/22
+```
+
+1. **The three-vote bar is the safety net.** Two stray votes (3.75 and 4.24 u, both matched
+   late by the pending pass) could not reach three, so the walk kept watching instead of
+   poisoning the filter. Runs 7/8 are the same situation with stray votes reaching the bar.
+2. **`projnear` distinguishes the zones in one line**: in the refused zone every announcement
+   was 3.75-15 u from any new node; in the learned zone they sat on the nodes (`dist=0.00`).
+3. **The published data are right**: `count == vel` in every later snapshot, `costus` 0.7-2.3 ms,
+   one 69 ms cold walk, no faults.
+
+**Identity caveat.** The first zone's two bullets carry `+0xD0` = 1457/1458; after `world
+changed`, the next zone's first two bullets carry 1457/1458 again. The serial is unique at one
+tick and stable over a node's life, but **zone-scoped** — reset the consumer's map on a
+World/layer change (which is when the walk already drops its node set). It is published in the
+record's `flags` word now. `+0x15C` moved from `0x3f67d101` to `0x3f800000` between the zones.
+
+## 3. The next run (consumer, then zone coverage)
 
 ```powershell
 cd C:\Users\isvac\drelaysuite\src
 .\hook\tools\native\StateProbe\build.ps1
-.\hook\tools\native\StateProbe\Test-StateProbe.ps1 -NoBuild   # expect 0 failed (59)
-.\hook\tools\agent\Start-LiveRun.ps1 -Tag projmem8 -Seconds 900
+.\hook\tools\native\StateProbe\Test-StateProbe.ps1 -NoBuild   # expect 0 failed (60)
+.\hook\tools\agent\Start-LiveRun.ps1 -Tag projmem10 -Seconds 900
 ```
 
 Same in-game script as before: dungeon → take hits → stand still 20-30 s → change zone at
-least once → repeat → Enter. Read-only. The first thing to read afterwards is `projnear`; if
-its candidates do not include a moving class at a few units, repeat the same session with
-`listoff=392` (`_dynamicList`) in `hook/tools/native/StateProbe/bin/drelay-state.ini` — that is
-the one open layout question.
+least once → repeat → Enter. Read-only. What to check afterwards, in order: did it learn
+(and is `count == vel`), what `projnear` says about the zone where it did (or refused to), and
+the `ser=` values in the first-bullet line. If a fighting zone refuses to learn and `projnear`
+shows no moving class near the announcements, repeat that session with `listoff=392`
+(`_dynamicList`) in `hook/tools/native/StateProbe/bin/drelay-state.ini`.
 
 **Success, in order:**
 
@@ -271,8 +302,9 @@ projmove moved/seen 0x...:N/M ...             # some class must move: N > 0
 projgate new=N near=M spawns=S votes=V min=D  # M > 0 and V > 0: the gate is reachable
 projnear spawn=(x,y) ang=A n=K | 0xMT@D dir=(x,y) …   # who is around the announcement
 projfind mt=0x... LEARNED from 3+/T votes moved=N watched=...  # V >= 3, moved >= 3
+projmem bullets n=N … ser=0x...               # the zone-scoped node serial
 projmem vel ok n=... at=(...) vel=(...) max=... dt=0.0...
-projmem state=2 mt=0x... count=N vel=M nodes=... costus=...    # M close to N, N in the dozens
+projmem state=2 mt=0x... count=N vel=M nodes=... costus=...    # M == N for live bullets
 objdump bullet-first node=0x... bytes=384 posxoff=0x148
 objdump bullet-peer  node=0x... bytes=384 posxoff=0x148       # a second node, same class
 objdump bullet-later node=0x... bytes=384 posxoff=0x148       # the first node, 20 walks on
@@ -321,30 +353,25 @@ integrator) and `Test-StateProbe.ps1` pins all of it.
 
 ## 5. Open work, in priority order
 
-1. **Read `projnear` and pick the matching rule from it** (runs 7 and 8 both learned a class
-   the gate could reach instead of the one that moves). The line says whether the moving class
-   is 3-10 u from the announcement (widen the gate or match by direction), whether it is absent
-   from the window (the live bullets are in another child list — `listoff=392`), or whether the
-   muzzle is crowded (the vote needs distance **and** direction, not distance alone).
-2. **Identity is measured**: `+0xD0` (unique per node: 347/349 in run 8, 515/520/524 in run 7,
-   1866-1869 monotonic in run 6; stable: zero change over 20 walks in run 8). Not published
-   yet — the record's `flags` word is the place for it once the filter is right. `+0x15C` is
-   refuted for good.
-3. **`DodgeHost` consumes `drelayProjMem`** and builds threats from observed position +
+1. **`DodgeHost` consumes `drelayProjMem`** and builds threats from observed position +
    velocity, re-anchored every tick — the old adapter's anchor rule without `ProjDesc`.
    Removal becomes "not in the live set", which retires the ghost class outright. The read
-   layer already exists (`ProjMemBlock` in `hook/tools/DodgeHost/ProbeMemory.cs`, printed by
-   `DodgeHost projread`, checked offline by `Test-DodgeHost.ps1`); what is missing is the
-   decision path: `ThreatBook` still builds every threat from the spawn ring. Matching a live
-   record across ticks can start from the pointer (stable within a zone) and switch to the
-   identity field once (2) lands.
-4. **Cost.** Steady state 1.5-2.1 ms/tick for 660-735 nodes; the remaining outlier is one
-   149-200 ms walk per new layer (cold reads), which should be sliced like the discovery scan.
+   layer exists (`ProjMemBlock`, `DodgeHost projread`, checked offline); the record carries
+   the zone-scoped `serial`, so the decision path (`ThreatBook`, still ring-only) can key a
+   threat by `serial` and reset the map on a World/layer change (the serial repeats across
+   zones).
+2. **Zone coverage.** Run 9 shows the rule refusing to learn where announcements are 3.75-15 u
+   from any new node, then learning cleanly where they sit on the nodes. If a fighting zone is
+   the refusing one, the lever is the vote geometry (distance **and** direction) or
+   `listoff=392`; `projnear` is the input. Runs 7/8 are the mirror failure (stray votes in a
+   crowded muzzle) and the three-vote bar is what keeps them rare.
+3. **Cost.** Steady state 1.5-2.1 ms/tick for 660-735 nodes; the remaining outlier is one
+   44-200 ms walk per new layer (cold reads), which should be sliced like the discovery scan.
    The cheap steady-state improvement is `listoff=392` (the `_dynamicList`, ~340 nodes, and it
    holds the moving ones).
-5. **Ownership.** The live read can carry the node's `HitsPlayer`/`LocalSeedDerived` booleans
+4. **Ownership.** The live read can carry the node's `HitsPlayer`/`LocalSeedDerived` booleans
    once their offsets are derived the same way; the same `0x180`-byte dump is the input.
-6. **`ProjDesc`** (speed/lifetime/family) — a curvature improvement, not a correctness need.
+5. **`ProjDesc`** (speed/lifetime/family) — a curvature improvement, not a correctness need.
 
 ## 6. Evidence
 
@@ -359,6 +386,7 @@ integrator) and `Test-StateProbe.ps1` pins all of it.
 | `hook/obj/native/projmem6-20261209-043434/state.log` | **run 6: acceptance under the new rules — 12/12 votes, `count=49 vel=49`, the learned class moves `41/47`, a same-World zone swap, the fallback `moved=0` defect, and the identity dumps** |
 | `hook/obj/native/projmem7-20261209-050601/state.log` | **run 7: one vote learned a character class (`count` up to 178, `vel` at most 26), the real class moving and unvoted, `+0xD0` named as the identity candidate, a replaced `World` survived** |
 | `hook/obj/native/projmem8-20261209-052752/state.log` | **run 8: 29 votes, three-vote rule still learned a mostly static class (`count` ~20, `same=107145`); `projgate` reachable (`near=15`); `+0xD0` proven unique per node and stable over 20 walks** |
+| `hook/obj/native/projmem9-20261209-054231/state.log` | **run 9: the acceptance pass under three votes — two stray votes refused, then six at `dist=0.00` after the zone change, `count==vel` (21/21, 23/23, 22/22); `projnear` shows the refused zone at 3.75-15 u; the `+0xD0` serial is zone-scoped (1457/1458 twice)** |
 | `hook/obj/native/state-selftest/world.log` | offline: the decoy static class loses to the moving one, and the survey names the learned table |
 | `hook/obj/native/state-selftest/world-pinned.log` | offline: a good pin verifies with no scan |
 | `hook/obj/native/state-selftest/world-pin-bad.log` | offline: a wrong pin falls back to the scan |

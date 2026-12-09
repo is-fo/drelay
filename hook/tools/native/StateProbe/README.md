@@ -202,7 +202,10 @@ bullets left this list" looks like (run 6 lost it from the top three this way).
 announcement's tolerance on first sight, announcements seen, votes cast, and the smallest
 new-node-to-spawn distance. It separates "no spawns" (`spawns=0`) from "nodes are never near an
 announcement" (`near=0`, large `min`) from "votes cast but too few" (`votes=near`), which is
-what run 7 (880 spawns, 3 votes) could not answer.
+what run 7 (880 spawns, 3 votes) could not answer. Run 9 is the positive case end to end: two
+stray votes at 3.75 and 4.24 u were refused (below the three-vote bar), the zone change then
+put six votes at `dist=0.00` and the walk learned the projectile class, publishing
+`count == vel` for the rest of the run.
 
 **The first announcement windows are spelled out.** The first twelve walks that see new nodes
 within 15 u of a young announcement print
@@ -221,7 +224,7 @@ failing the witness falls back to the scan, and `layeroff=0` forces scan-first. 
 sequence counter — not a ring: the host wants "where are they now". Header 128 bytes:
 `magic`, `version`, `pid`, `seq` (odd = writing), `frames`, `count`, `state`, `mt`, `nodes`,
 `layeroff`, `listoff`, `listmode`, `costUs`, `maxCostUs`, `spawnsSeen`, `votes`,
-`playerX`, `playerY`, then 512 records of 24 bytes: `x, y, vx, vy, mt, flags`. `vx/vy` are
+`playerX`, `playerY`, then 512 records of 24 bytes: `x, y, vx, vy, mt, serial`. `vx/vy` are
 the measured velocity between two walks (fractional-unit movement only; a larger delta is
 treated as unknown rather than claimed as speed). The same summary is mirrored in
 `drelayState` at `projState` 284, `projCount` 288, `projMt` 292, `projNodes` 296,
@@ -242,17 +245,15 @@ A zone change does **not** always replace `World` (run 6 returned to the Nexus w
 pointer); the layer at the same offset then simply holds the new zone's nodes and the walk
 follows it without a hint — `nodes=` and the bullets change, `frames=` keeps rising.
 
-**Identity across ticks is still open.** The published record has no node identity: the
-pointer is stable within a zone but is not a key (a recycled node would inherit a position),
-and `+0x15C` is refuted (`1.0f` in the 03:4x runs, `0x3f3f7a32` in run 6, `0x3f800000` on every
-bullet in run 7 — per-zone, never per-node). With `projdump=1` the walk dumps the first
-published bullet of a zone (`objdump bullet-first`), a **second** node of the same class
-(`bullet-peer`) and the first node again twenty walks later (`bullet-later`): peer-vs-first
-proves uniqueness at one tick, first-vs-later proves stability over time. Run 7 nominates
-`+0xD0` — it differs between two static-class nodes at the same tick (515 vs 520) and stayed
-constant over 20 walks of the character class, and run 6 saw it increment per node
-(1866-1869). `+0x124/+0x128` change with the position, and `+0xB8/+0xBC` is a unit direction;
-neither is an id.
+**Identity across ticks is published.** `serial` is the node's `+0xD0` value: measured unique
+across the nodes of one class at one tick (run 6: 1866-1869; run 7: 515/520/524; run 8:
+347/349), stable over a node's life (run 8: the whole node unchanged over 20 walks; run 9: a
+moving bullet kept 1457), and **repeated across a zone transition** (run 9: 1457/1458 in two
+consecutive zones) — so it is a zone-scoped key: a consumer resets its map on a World/layer
+change. `+0x15C` is refuted (`1.0f` in the 03:4x runs, `0x3f3f7a32` in run 6, `0x3f67d101` →
+`0x3f800000` in run 9) and is read only as a tripwire. The dump trio
+(`bullet-first`/`bullet-peer`/`bullet-later`) is what produced these facts and stays in the
+probe for a new build.
 
 | key | default | meaning |
 |---|---|---|
@@ -262,7 +263,8 @@ neither is an id.
 | `listmode` | 0 | 0 `List` field, 1 `Node[]` field, 2 `List` at `World+layeroff` |
 | `projmt` | 0 | pin the Projectile MethodTable instead of learning it |
 | `nodexoff` | 0 | the node position offset (0 = `posxoff`, `0x148`; auto-calibrated against the client's `Move` sample) |
-| `projidoff` | `0x15C` | where the first-bullet line reads a candidate serial from — refuted (per-zone, not per-node), kept as a tripwire |
+| `projidoff` | `0x15C` | the first-bullet line's tripwire offset — refuted (per-zone float, not an id) |
+| `projserialoff` | `0xD0` | the node's zone-scoped serial, published in the record (`ser=` in the evidence line) |
 | `projmax` / `projstride` | 512 / 1 | record cap, walk every Nth tick |
 | `projdump` | 0 | hex-dump the player object, the first bullets, and the zone's first bullet at three points (peer, and +20 walks) for the identity diff |
 | `worldaddr` | 0 | absolute `World*` (the offline host's seam) |

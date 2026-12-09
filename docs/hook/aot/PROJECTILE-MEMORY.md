@@ -1,16 +1,15 @@
 # PROJECTILE-MEMORY — reading live projectiles from the 5.9.0 client
 
-**Date:** 2026-12-09. **Branch:** `feat/autododge`. **Status:** the reader **works live**, the
-filter still does not. Run `projmem6` (04:34) learned the right class and published **49 live
-bullets, every one with a measured velocity**. Runs `projmem7` (05:06) and `projmem8` (05:27)
-then each learned a class that moves but is **not projectiles**: the first published 178
-"bullets" of which only 26 ever carried a velocity, and the second learned a class whose first
-node did not move a single byte in 20 walks (`count` ~20, `same=107145`). The vote gate is
-reachable (`projgate new=389 near=15`) but the class that moves most never collects a vote; the
-new `projnear` line prints the nodes around the first announcement windows (class, distance,
-direction) so the next run can choose the matching rule from data instead of guessing. Identity
-is measured: `+0xD0` is unique per node and stable over time. Everything offline is green
-(60 checks).
+**Date:** 2026-12-09. **Branch:** `feat/autododge`. **Status:** the reader and the filter
+**work live**, and the record now carries a node identity. Run `projmem6` (04:34) was the first
+acceptance pass (49 bullets, all with velocity); runs `projmem7`/`projmem8` (05:06, 05:27) each
+learned a class that moves but is not projectiles; run `projmem9` (05:42) is the acceptance
+pass under the three-vote rule — in its first zone the announcements were 3.75-15 u from any
+new node and the walk **refused to learn** from the two stray votes, then the zone change put
+the announcements exactly on the bullet nodes (six votes at `dist=0.00`) and it learned
+`0x7ff63c3b0db0`, publishing `count=21 vel=21`, `23/23`, `15/15`, `22/22`. `+0xD0` is the
+node's **zone-scoped serial** and is now published in the record's `flags` word. Everything
+offline is green (60 checks).
 
 Read with: [`HANDOFF-20261209-AUTODODGE-LIVE.md`](HANDOFF-20261209-AUTODODGE-LIVE.md) §4 (why
 the wire cannot answer "where is the bullet"), [`DIRECT-CALL.md`](DIRECT-CALL.md) (the
@@ -179,7 +178,10 @@ that see new nodes within 15 u of a young announcement print
 `projnear spawn=(x,y) ang=A n=K | 0xMT@D dir=(x,y) | …`: the class, distance and unit
 direction (`+0xB8/+0xBC`) of each candidate. Runs 7 and 8 learned a class the gate could reach
 while the class that moved most never voted; the only honest way to pick the next rule is to
-see which class sits where a projectile is announced, and at what distance.
+see which class sits where a projectile is announced, and at what distance. Run 9's own
+`projnear` is the clearest it has been: in the zone where the walk refused to learn, the
+announcements sat 3.75-15 u from every new node (the static class at 10-15 u, `dir=(0,1)`); in
+the zone where it learned, the votes came at `dist=0.00`.
 
 **Which classes move at all** is reported too: once every 2 s the walk surveys the layer and
 prints `projmove moved/seen <mt>:<moved>/<seen> …` for the three busiest MethodTables **plus
@@ -195,9 +197,12 @@ the first walked tick (every node is "new" then).
 
 ### 2.4 Publishing
 
-`drelayProjMem`, 128-byte header + 512 × 24-byte records `{x, y, vx, vy, mt, flags}`,
-double-written under an odd/even `seq`. Velocity is `Δposition / Δtick`, and a delta larger
-than 4 u in one tick (a teleport, an anchored re-parent, a recycled previous entry) is
+`drelayProjMem`, 128-byte header + 512 × 24-byte records `{x, y, vx, vy, mt, serial}`, where
+`serial` (the old `flags` word) is the node's `+0xD0` value: unique within a zone at one tick,
+stable for a node's life, and repeated across zone transitions — a zone-scoped identity key.
+The header's `version` stays 1: the field was reserved and read as 0 by earlier consumers. The
+block is double-written under an odd/even `seq`. Velocity is `Δposition / Δtick`, and a delta
+larger than 4 u in one tick (a teleport, an anchored re-parent, a recycled previous entry) is
 reported as **unknown** rather than as 9000 u/s.
 
 ---
@@ -479,6 +484,46 @@ and it is the identity key. `+0x124/+0x128` are per-node values that change with
 `+0x0CC` differs inside one class (2 vs 3) and is not an id. `ids=0x3f800000` again — `+0x15C`
 is dead.
 
+### 3.0.6 The eighth run (2026-12-09 05:42, `projmem9`) — the acceptance pass under three votes
+
+Run 9 is the run the three-vote rule and `projnear` were for. It spent its first zone in a
+place where the announcements do not sit on the bullet nodes, **refused to learn**, and then
+learned the right class the moment the announcement geometry was right:
+
+```
+projgate new=13 near=0 spawns=654 votes=1 min=3.75
+projnear spawn=(117.78,124.46) ang=4.158 n=1 | 0x7ff63c3b8100@3.75 dir=(0.00,1.00)
+projnear spawn=(119.68,126.37) ang=4.162 n=1 | 0x7ff63c3ab1b0@14.97 dir=(0.00,1.00)   (and 10-15 u in 10 more windows)
+projvote mt=0x7ff63c3b8100 … dist=3.75 delay=0.178 vote=1        (stray, one of two)
+projvote mt=0x7ff63c3b7df0 … dist=4.24 delay=0.022 vote=2        (stray)
+      … 28 s later, after the world changed …
+projvote mt=0x7ff63c3b0db0 … dist=0.00 age=0.028 vote=3 .. 6     (all four at dist=0.00)
+projfind mt=0x7ff63c3b0db0 LEARNED from 4/6 votes moved=4 after 2442 frames watched=0.02s
+projmem state=2 mt=0x7ff63c3b0db0 count=7 vel=7  nodes=771 costus=705
+projmem state=2 … count=21 vel=21 nodes=662 … count=23 vel=23 … count=15 vel=15 … count=22 vel=22
+```
+
+Three conclusions:
+
+1. **The three-vote bar is the safety net.** The first zone produced two votes on two classes
+   (3.75 u and 4.24 u from the nearest announcement, both matched late by the pending pass);
+   neither could reach three, so the walk kept watching instead of poisoning the filter. Runs
+   7 and 8 are what happens when stray votes *do* reach the bar in a crowded muzzle.
+2. **`projnear` says which zone is which.** In the refused zone every announcement was
+   3.75-15 u from any new node (the static class `0x3ab1b0` at 10-15 u, `dir=(0,1)`); in the
+   learned zone the announcements sat exactly on the new nodes (`dist=0.00`). That is the
+   difference between runs 8 and 9 in one line.
+3. **The published data are right.** `count == vel` in every snapshot afterwards (7/7, 21/21,
+   23/23, 15/15, 22/22), `costus` 0.7-2.3 ms, `maxus=69047` (one 69 ms cold walk), no faults.
+
+**Identity, and its one caveat.** The two bullets dumped in the first zone carry `+0xD0` =
+1457 and 1458; in the *second* zone (after `world changed`) the first two bullets carry 1457
+and 1458 again. So the serial is **unique across the nodes of a class at one tick and stable
+for a node's life, but it is zone-scoped**: re-entering a zone re-creates objects with the same
+serial values. The record now publishes it (`flags`), and the consumer must reset its id map
+when the World/layer changes — which is exactly when it already drops the previous node set.
+`+0x15C` changed from `0x3f67d101` to `0x3f800000` between the two zones: still not an id.
+
 ### 3.1 Reading the log
 
 The evidence directory is printed; the log is `<evidence>\state.log`. In order of what a run
@@ -499,7 +544,7 @@ proves:
 | `projmove moved/seen <mt>:<moved>/<seen> … (learned=0x…)` | once every 2 s: the three MethodTables with the most moving nodes **plus the learned one**. A class whose `moved` is 0 over many seconds does not move in this list; a learned entry going to `0/N` means the bullets left the list (or the zone changed) |
 | `objdump bullet-first` / `objdump bullet-later` | with `projdump=1`: the first published bullet of a zone and the same node twenty walks later — the pair that separates "changes with the position" from "constant" (`+0xD0`, `+0xB8/+0xBC` candidate fields) |
 | `objdump bullet-peer` | a second node of the learned class — with `bullet-first`, the same-tick pair that proves a candidate is unique per node, not per class |
-| `projmem bullets n=... first=(..) vel=(..) mt=0x.. dt=.. ids=0x..` | the first published bullet. Its `vel` may legitimately be `(0,0)` on the first observed frame; `dt` is the walk's tick interval (~0.011 s live). `ids` is a refuted candidate serial (`1.0f`), kept only as a tripwire |
+| `projmem bullets n=... first=(..) vel=(..) mt=0x.. dt=.. ser=0x..` | the first published bullet(s). Its `vel` may legitimately be `(0,0)` on the first observed frame; `dt` is the walk's tick interval (~0.011 s live). `ser` is the `+0xD0` node serial, published in the record's `flags` for the consumer |
 | `projmem vel ok n=... at=(..) vel=(..) max=.. dt=..` | the first **measured** velocity: `n` bullets had one that walk, `max` is the fastest (5-15 u/s for most families) |
 | `projmem vel NONE: ... (prevmiss= jumps= dtzero= same=)` | after ~2 s of bullets with no velocity: which gate rejected them — no previous-frame entry, a previous entry more than 4 u away, an unusable `dt`, or a position that did not change at all (`same=`, the signature of a static class) |
 | `projmem world changed 0x.. -> 0x.. (state=2 layeroff=0x728 mt=0x..)` | a zone change: the World object was replaced and the walk re-read the layer in the new one |
@@ -565,29 +610,26 @@ own `FOUND`. `projmt` is only useful within one process; the layer offsets are b
 
 ## 4. Next, after the live run
 
-1. **Read `projnear` and pick the matching rule from it** (runs 7 and 8 both learned a class
-   the gate could reach instead of the one that moves). Three outcomes decide the next change:
-   the moving class **is** in the list at 3-10 u from the announcement (widen the tolerance or
-   match by direction); it is **only** present far out or not at all (the live bullets are in
-   another child list — pin `listoff=392`); or several classes populate the muzzle (the vote
-   needs a geometric test, e.g. distance + the spawn angle, not distance alone).
-2. **Identity is measured**: `+0xD0` is unique per node (347 vs 349 in run 8; 515/520/524 in
-   run 7; monotonic 1866-1869 in run 6) and stable over 20 walks (run 8: the dumped node did
-   not change one byte). It is not published yet — the record's `flags` word is the place for
-   it once the filter is right. `+0x15C` is refuted for good.
-3. **`DodgeHost` reads `drelayProjMem`** and builds each threat's samples from the observed
+1. **`DodgeHost` reads `drelayProjMem`** and builds each threat's samples from the observed
    position and velocity, re-anchored every tick — the old adapter's anchor rule, without the
-   `ProjDesc` model. The wire ring stays for spawn events and for the learning pass. The read
-   side is done (`ProjMemBlock`, `DodgeHost projread`, checked offline); the decision path
-   (`ThreatBook`, still ring-only) is the remaining integration, and it needs (2).
-4. **Removal stops being a timer**: a bullet that is no longer in the live set is gone,
-   which retires the ghost class (`HANDOFF §4.4` hypothesis 1) outright.
-5. **Families**: with live positions, a curved or homing bullet is *observed* to curve; the
+   `ProjDesc` model. The wire ring stays for spawn events. The read side is done
+   (`ProjMemBlock`, `DodgeHost projread`, checked offline) and the record now carries the
+   zone-scoped serial, so the decision path (`ThreatBook`, still ring-only) is the remaining
+   integration: key a threat by `serial`, drop the map on a World/layer change and on any
+   `serial` that stops appearing.
+2. **Watch the zones where the walk refuses to learn.** Run 9 shows the healthy outcome
+   (announcements 3.75-15 u from every new node, no filter, then a good zone and 6 votes at
+   `dist=0.00`), while runs 7/8 show the unhealthy one (stray votes reaching the bar in a
+   crowded muzzle). If a refused zone is where the fight is happening, the lever is the vote
+   geometry: distance **and** direction, or `listoff=392`. `projnear` is the input.
+3. **Removal stops being a timer**: a bullet whose `serial` is no longer in the live set is
+   gone, which retires the ghost class (`HANDOFF §4.4` hypothesis 1) outright.
+4. **Families**: with live positions, a curved or homing bullet is *observed* to curve; the
    velocity estimate lags by one tick but the position never lags. `ProjDesc` (for a
    curvature prediction) becomes an accuracy improvement, not a correctness requirement.
-6. **Ownership**: the live read can carry the node's `HitsPlayer`/`LocalSeedDerived` booleans
+5. **Ownership**: the live read can carry the node's `HitsPlayer`/`LocalSeedDerived` booleans
    once their offsets are derived the same way (a hex dump of a bullet, plus the wire's own
    owner/anchor behaviour, is the input to that derivation).
-7. **The cold-start walk.** A new layer costs one 150-200 ms walk (run 6: `maxus=200024`;
-   run 7: 44.5 ms). Spreading the first walk over a few ticks would remove the only frame the
-   reader can visibly drop.
+6. **The cold-start walk.** A new layer costs one 44-200 ms walk (run 6: `maxus=200024`; run 7:
+   44.5 ms; run 9: 69 ms). Spreading the first walk over a few ticks would remove the only
+   frame the reader can visibly drop.
