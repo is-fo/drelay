@@ -158,6 +158,7 @@ namespace Drelay.DodgeHost
 @"DodgeHost -- the NativeAOT probe's decision host.
 
   DodgeHost read                    print the live seam, the ring and one decision
+  DodgeHost projread                print the live projectile snapshot (drelayProjMem)
   DodgeHost live [options]          decide at --hz and write cmdAngle/cmdSteer
   DodgeHost sim [options]           the same loop against a synthetic probe, in process
   DodgeHost selftest                offline checks; exit 0 on green

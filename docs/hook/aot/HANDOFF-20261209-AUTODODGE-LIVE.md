@@ -41,9 +41,10 @@ are the ranked hypotheses in §4.
 > live bullets, every one with a velocity, learned on the client's own object graph. See
 > [`PROJECTILE-MEMORY.md`](PROJECTILE-MEMORY.md) and
 > [`HANDOFF-20261209-PROJECTILE-MEMORY.md`](HANDOFF-20261209-PROJECTILE-MEMORY.md). The remaining
-> gap is on this side of the seam: **`DodgeHost` does not read `drelayProjMem` yet** — it still
-> predicts from the wire ring, which is the operator's complaint above. Items 1-3 below remain
-> useful, but the accurate fix is now an integration, not a research task.
+> gap is on this side of the seam: the host has the **read layer** (`ProjMemBlock` in
+> `ProbeMemory.cs`, printed by `DodgeHost projread`) but its **decision path still predicts from
+> the wire ring** — that is the operator's complaint above. Items 1-3 below remain useful, but
+> the accurate fix is now an integration, not a research task.
 
 The immediate work order:
 
@@ -291,7 +292,8 @@ being hit by things the host never saw.
 | file | role |
 |---|---|
 | `hook/tools/DodgeHost/DodgeHost.csproj` | net8 host; compiles the three solver sources by path |
-| `ProbeMemory.cs` | the two shared blocks by offset; `IStateChannel`/`ISpawnChannel` |
+| `ProbeMemory.cs` | the three shared blocks by offset; `IStateChannel`/`ISpawnChannel`, plus `ProjMemBlock` (the live projectile snapshot) |
+| `ProjRead.cs` | `projread`: print `drelayProjMem` (state, count, layout, positions/velocities) — the read layer only, no decisions |
 | `ThreatBook.cs` | spawn ring cursor, age, fan expansion, straight-line fill, speed law |
 | `DodgeLoop.cs` | 50 Hz loop, snapshot, publish/release, logs, `read`/`live`/`sim` |
 | `Liveness.cs` | monotonic-counter staleness; the fix for run 1 |
@@ -322,6 +324,10 @@ dotnet build -c Release .\hook\tools\DodgeHost
 # seam inspection / emergency release
 .\hook\tools\agent\Dodge-Live.ps1 -Read
 .\hook\tools\agent\Dodge-Live.ps1 -Stop
+
+# the live projectile snapshot (needs projmem=1 in the probe)
+dotnet run --project .\hook\tools\DodgeHost -c Release -- projread
+.\hook\tools\DodgeHost\bin\Release\DodgeHost.exe projread
 
 # model check on a capture that has a probe log and a relay log
 python .\hook\tools\native\hit_angle.py --probe <state.log> --relay <relay-*.log>

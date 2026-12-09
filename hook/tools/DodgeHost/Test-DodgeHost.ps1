@@ -156,6 +156,66 @@ try {
     if ($stateMap) { $stateMap.Dispose() }
 }
 
+# ------------------------------------------------------------------------- projread
+Write-Host ""
+Write-Host "projread -- the live projectile snapshot's offsets"
+
+# drelayProjMem: 128-byte header, then 512 records of 24 bytes.  Written here in the
+# probe's order -- seq odd, payload, seq even -- because that double-write is the
+# contract the reader depends on and a torn read must never be accepted.
+$pmMap = $null
+try {
+    $pmMap = [System.IO.MemoryMappedFiles.MemoryMappedFile]::CreateNew('drelayProjMem', 12416)
+    $pm = $pmMap.CreateViewAccessor()
+    $pm.Write(0, [uint32]0x4D525044)    # DRPM
+    $pm.Write(4, [uint32]1)             # version
+    $pm.Write(8, [uint32]$PID)
+    $pm.Write(16, [long]1)              # seq odd: a frame is being written
+    $pm.Write(24, [long]321)            # frames
+    $pm.Write(32, [int]2)               # count
+    $pm.Write(36, [int]2)               # state: armed
+    $pm.Write(40, [int]12345)           # learned MethodTable, low 32 bits
+    $pm.Write(44, [int]700)             # nodes walked
+    $pm.Write(48, [int]0x728)           # layeroff
+    $pm.Write(52, [int]8)               # listoff
+    $pm.Write(56, [int]0)               # listmode
+    $pm.Write(64, [long]1600)           # costUs
+    $pm.Write(72, [long]200024)         # maxCostUs
+    $pm.Write(80, [long]4)              # spawnsSeen
+    $pm.Write(88, [long]12)             # votes
+    Write-F32 $pm 96 12.5               # playerX
+    Write-F32 $pm 100 -3.25             # playerY
+    $o = 128
+    Write-F32 $pm ($o + 0) 17.5
+    Write-F32 $pm ($o + 4) -3.25
+    Write-F32 $pm ($o + 8) 1.5
+    Write-F32 $pm ($o + 12) -2.0
+    $pm.Write($o + 16, [int]12345)       # mt
+    $o = 128 + 24
+    Write-F32 $pm ($o + 0) 21.0
+    Write-F32 $pm ($o + 4) 4.5
+    Write-F32 $pm ($o + 8) 0.0
+    Write-F32 $pm ($o + 12) 0.0
+    $pm.Write($o + 16, [int]12345)
+    $pm.Write(16, [long]2)              # seq even: the frame is complete
+
+    $pr = Invoke-Host @('projread')
+    $prFile = Join-Path $ev 'projread.txt'
+    Set-Content -LiteralPath $prFile -Value $pr.Text
+    Write-Host $pr.Text
+    Check 'projread exits 0' ($pr.Code -eq 0) "exit=$($pr.Code)"
+    Check 'projread finds the block and its version' ($pr.Text -match 'magic 0x4D525044 version 1') ''
+    Check 'projread decodes the header' `
+        ($pr.Text -match 'count 2 nodes 700 player \(12\.500, -3\.250\)' -and `
+         $pr.Text -match 'layeroff 0x728 listoff 8 listmode 0') ''
+    Check 'projread reads the first live position and velocity' `
+        ($pr.Text -match 'rec 0 \(17\.500, -3\.250\) vel \(1\.500, -2\.000\)') ''
+    Check 'projread reads every record, not just the first' `
+        ($pr.Text -match 'rec 1 \(21\.000, 4\.500\) vel \(0\.000, 0\.000\)') ''
+} finally {
+    if ($pmMap) { $pmMap.Dispose() }
+}
+
 if ($failed -eq 0) {
     Write-Host ""
     Write-Host "all DodgeHost checks PASS" -ForegroundColor Green

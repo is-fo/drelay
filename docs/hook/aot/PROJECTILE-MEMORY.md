@@ -445,9 +445,11 @@ own `FOUND`. `projmt` is only useful within one process; the layer offsets are b
    (unit direction), `+0xC0`/`+0xE0` (equal scalars) and `+0xD0` (small monotonic int).
 2. **`DodgeHost` reads `drelayProjMem`** and builds each threat's samples from the observed
    position and velocity, re-anchored every tick — the old adapter's anchor rule, without the
-   `ProjDesc` model. The wire ring stays for spawn events and for the learning pass. Matching a
-   live record to its previous sample can start from the pointer (stable within a zone) and
-   switch to the identity field once (1) lands.
+   `ProjDesc` model. The wire ring stays for spawn events and for the learning pass. The read
+   side is done (`ProjMemBlock`, `DodgeHost projread`, checked offline); the decision path
+   (`ThreatBook`, still ring-only) is the remaining integration. Matching a live record to its
+   previous sample can start from the pointer (stable within a zone) and switch to the identity
+   field once (1) lands.
 3. **Removal stops being a timer**: a bullet that is no longer in the live set is gone,
    which retires the ghost class (`HANDOFF §4.4` hypothesis 1) outright.
 4. **Families**: with live positions, a curved or homing bullet is *observed* to curve; the

@@ -1,4 +1,4 @@
-// ProbeMemory.cs -- the read side of the native probe's two shared blocks.
+// ProbeMemory.cs -- the read side of the native probe's shared blocks.
 //
 // THE OFFSETS HERE ARE THE CONTRACT.  `hook/tools/native/StateProbe/StateProbe.cpp`
 // pins every field this file reads with a `static_assert` (or an explicit static_assert
@@ -7,7 +7,7 @@
 // read, not a compile error -- which is why the numbers are named constants here rather
 // than buried in expressions.
 //
-// The two blocks:
+// The three blocks:
 //
 //   drelayState        the live state seam: player position, health, the command cells
 //                      `cmdAngle` (188) / `cmdSteer` (192), and the actuator's own
@@ -15,6 +15,10 @@
 //   drelayProjectiles  a ring of `Projectiles` (0x56) spawn records: header 48 bytes,
 //                      then 256 records of 80 bytes.  `head` is the total ever written,
 //                      so a consumer keeps a cursor and reads the new entries.
+//   drelayProjMem      a live snapshot of the client's own projectile objects: header
+//                      128 bytes, then `count` records of 24 bytes.  Doubly written
+//                      under an odd/even `seq`.  This is the *positions*, which the
+//                      wire cannot carry after the spawn (PROJECTILE-MEMORY.md).
 //
 // WHY `Stopwatch.GetTimestamp()` IS THE RIGHT CLOCK FOR `ProjRec.qpc`.
 // On Windows the probe fills that field from `QueryPerformanceCounter`, and .NET's
@@ -332,6 +336,211 @@ namespace Drelay.DodgeHost
             rec.TextureIndex = _view.ReadByte(o + 75);
             rec.SpriteIndex = _view.ReadByte(o + 76);
             return true;
+        }
+
+        public void Dispose()
+        {
+            if (_view != null) { _view.Dispose(); _view = null; }
+            if (_map != null) { _map.Dispose(); _map = null; }
+        }
+    }
+
+    /// <summary>
+    /// One live record from `drelayProjMem`, in the DLL's field order (`PmRec`).
+    /// `Vx`/`Vy` are measured from two consecutive walks, so they are zero on a bullet's
+    /// first frame and on a jump the walk refuses to call motion.
+    /// </summary>
+    public struct LiveProj
+    {
+        public float X;
+        public float Y;
+        public float Vx;
+        public float Vy;
+        public int Mt;
+        public int Flags;
+    }
+
+    /// <summary>A consistent read of `drelayProjMem` (header + the records `count` names).</summary>
+    public sealed class ProjMemSnapshot
+    {
+        public uint Magic;
+        public uint Version;
+        public uint Pid;
+        public long Seq;
+        public long Frames;
+        public int Count;
+        public int State;          // 0 off, 1 discovering, 2 armed, 3 failed
+        public int Mt;             // learned Projectile MethodTable, low 32 bits
+        public int Nodes;
+        public int LayerOff;
+        public int ListOff;
+        public int ListMode;
+        public long CostUs;
+        public long MaxCostUs;
+        public long SpawnsSeen;
+        public long Votes;
+        public float PlayerX;
+        public float PlayerY;
+        public LiveProj[] Records = Array.Empty<LiveProj>();
+
+        public bool Valid => Magic == ProjMemBlock.MagicValue;
+        public bool Writing => (Seq & 1) != 0;
+    }
+
+    /// <summary>
+    /// `drelayProjMem`, the live projectile snapshot, opened by name.
+    ///
+    /// The producer increments `seq` (odd while writing), fills the records and the fields
+    /// that describe them, then increments it again.  A consumer therefore reads `seq`, the
+    /// payload and `seq` again and accepts the value only when both reads are equal and
+    /// even; a torn snapshot is retried, never half-used.
+    /// </summary>
+    public sealed class ProjMemBlock : IDisposable
+    {
+        public const string Name = "drelayProjMem";
+        public const uint MagicValue = 0x4D525044u;   // "DRPM"
+        public const uint VersionValue = 1u;
+        public const int HeaderBytes = 128;
+        public const int RecordBytes = 24;
+        public const int Capacity = 512;
+
+        private const int OffMagic = 0;
+        private const int OffVersion = 4;
+        private const int OffPid = 8;
+        private const int OffSeq = 16;
+        private const int OffFrames = 24;
+        private const int OffCount = 32;
+        private const int OffState = 36;
+        private const int OffMt = 40;
+        private const int OffNodes = 44;
+        private const int OffLayerOff = 48;
+        private const int OffListOff = 52;
+        private const int OffListMode = 56;
+        private const int OffCostUs = 64;
+        private const int OffMaxCostUs = 72;
+        private const int OffSpawnsSeen = 80;
+        private const int OffVotes = 88;
+        private const int OffPlayerX = 96;
+        private const int OffPlayerY = 100;
+
+        private MemoryMappedFile _map;
+        private MemoryMappedViewAccessor _view;
+
+        private ProjMemBlock(MemoryMappedFile map, MemoryMappedViewAccessor view)
+        {
+            _map = map;
+            _view = view;
+        }
+
+        public static ProjMemBlock Open()
+        {
+            string attempts = "";
+            foreach (MemoryMappedFileRights rights in new[]
+                     {
+                         MemoryMappedFileRights.ReadWrite,
+                         MemoryMappedFileRights.FullControl,
+                         MemoryMappedFileRights.Read,
+                     })
+            {
+                try
+                {
+                    MemoryMappedFile map = MemoryMappedFile.OpenExisting(Name, rights);
+                    try
+                    {
+                        MemoryMappedViewAccessor view = rights == MemoryMappedFileRights.Read
+                            ? map.CreateViewAccessor(0, 0, MemoryMappedFileAccess.Read)
+                            : map.CreateViewAccessor();
+                        return new ProjMemBlock(map, view);
+                    }
+                    catch
+                    {
+                        map.Dispose();
+                        throw;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    attempts += " [" + rights + ": " + ex.GetType().Name + "]";
+                }
+            }
+            throw new UnauthorizedAccessException("drelayProjMem could not be opened." + attempts);
+        }
+
+        /// <summary>
+        /// Reads one consistent snapshot.  A block whose magic is not `DRPM`, whose records
+        /// run past the view, or whose `seq` never settles is rejected rather than reported
+        /// as zero bullets -- "the probe is not armed" and "there are no bullets" must not
+        /// look the same to the caller (the same rule as the ring's magic check).
+        /// </summary>
+        public bool TryRead(out ProjMemSnapshot snapshot, out string error)
+        {
+            snapshot = null;
+            error = null;
+            for (int attempt = 0; attempt < 8; attempt++)
+            {
+                long before = _view.ReadInt64(OffSeq);
+                if ((before & 1) != 0) continue;
+
+                uint magic = _view.ReadUInt32(OffMagic);
+                if (magic != MagicValue)
+                {
+                    error = string.Format("not the probe's block (magic 0x{0:X8})", magic);
+                    return false;
+                }
+                int count = _view.ReadInt32(OffCount);
+                if (count < 0 || count > Capacity)
+                {
+                    error = "count " + count + " is outside 0.." + Capacity;
+                    return false;
+                }
+                long need = HeaderBytes + (long)count * RecordBytes;
+                if (need > _view.Capacity)
+                {
+                    error = "the view is " + _view.Capacity + " bytes, " + need + " needed for "
+                            + count + " records";
+                    return false;
+                }
+
+                ProjMemSnapshot s = new ProjMemSnapshot();
+                s.Magic = magic;
+                s.Version = _view.ReadUInt32(OffVersion);
+                s.Pid = _view.ReadUInt32(OffPid);
+                s.Frames = _view.ReadInt64(OffFrames);
+                s.State = _view.ReadInt32(OffState);
+                s.Mt = _view.ReadInt32(OffMt);
+                s.Nodes = _view.ReadInt32(OffNodes);
+                s.LayerOff = _view.ReadInt32(OffLayerOff);
+                s.ListOff = _view.ReadInt32(OffListOff);
+                s.ListMode = _view.ReadInt32(OffListMode);
+                s.CostUs = _view.ReadInt64(OffCostUs);
+                s.MaxCostUs = _view.ReadInt64(OffMaxCostUs);
+                s.SpawnsSeen = _view.ReadInt64(OffSpawnsSeen);
+                s.Votes = _view.ReadInt64(OffVotes);
+                s.PlayerX = StateBlock.ReadF32(_view, OffPlayerX);
+                s.PlayerY = StateBlock.ReadF32(_view, OffPlayerY);
+
+                LiveProj[] recs = new LiveProj[count];
+                for (int i = 0; i < count; i++)
+                {
+                    int o = HeaderBytes + i * RecordBytes;
+                    recs[i].X = StateBlock.ReadF32(_view, o + 0);
+                    recs[i].Y = StateBlock.ReadF32(_view, o + 4);
+                    recs[i].Vx = StateBlock.ReadF32(_view, o + 8);
+                    recs[i].Vy = StateBlock.ReadF32(_view, o + 12);
+                    recs[i].Mt = _view.ReadInt32(o + 16);
+                    recs[i].Flags = _view.ReadInt32(o + 20);
+                }
+
+                long after = _view.ReadInt64(OffSeq);
+                if (after != before) continue;      // a frame was written during the read
+                s.Seq = before;
+                s.Count = count;
+                s.Records = recs;
+                snapshot = s;
+                return true;
+            }
+            error = "seq never settled (the probe writes every tick)";
+            return false;
         }
 
         public void Dispose()

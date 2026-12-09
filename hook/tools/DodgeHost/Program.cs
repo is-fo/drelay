@@ -44,6 +44,8 @@ namespace Drelay.DodgeHost
                     return 0;
                 case "read":
                     return new DodgeLoop(options).RunRead();
+                case "projread":
+                    return ProjRead.Run(options);
                 case "live":
                     return new DodgeLoop(options).RunLive();
                 case "sim":
@@ -51,7 +53,8 @@ namespace Drelay.DodgeHost
                 case "selftest":
                     return Selftest.Run();
                 default:
-                    Console.Error.WriteLine("unknown mode '{0}' (read | live | sim | selftest)", options.Mode);
+                    Console.Error.WriteLine(
+                        "unknown mode '{0}' (read | projread | live | sim | selftest)", options.Mode);
                     Console.Error.Write(HostOptions.Usage);
                     return 1;
             }

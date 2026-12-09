@@ -232,8 +232,11 @@ integrator) and `Test-StateProbe.ps1` pins all of it.
    (equal scalars) and `+0xD0` (small monotonic int). `+0x15C` is refuted.
 2. **`DodgeHost` consumes `drelayProjMem`** and builds threats from observed position +
    velocity, re-anchored every tick — the old adapter's anchor rule without `ProjDesc`.
-   Removal becomes "not in the live set", which retires the ghost class outright. Matching a
-   live record across ticks can start from the pointer (stable within a zone) and switch to the
+   Removal becomes "not in the live set", which retires the ghost class outright. The read
+   layer already exists (`ProjMemBlock` in `hook/tools/DodgeHost/ProbeMemory.cs`, printed by
+   `DodgeHost projread`, checked offline by `Test-DodgeHost.ps1`); what is missing is the
+   decision path: `ThreatBook` still builds every threat from the spawn ring. Matching a live
+   record across ticks can start from the pointer (stable within a zone) and switch to the
    identity field once (1) lands.
 3. **Cost.** Steady state 1.5-2.1 ms/tick for 660-735 nodes; the remaining outlier is one
    149-200 ms walk per new layer (cold reads), which should be sliced like the discovery scan.
