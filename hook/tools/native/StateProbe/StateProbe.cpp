@@ -1447,6 +1447,14 @@ static float g_pmWalkDtSec = 0.0f;
 static int  g_pmBulletsLogged = 0;
 static char g_pmWhy[96] = "off";
 
+// Identity across ticks (handoff item 5): the +0x15C candidate is refuted, so the
+// next live run needs the SAME bullet node dumped twice with the walk between the
+// dumps.  Whatever field changes with the position and is unique per node is the
+// id; the diff of the two dumps answers it without a new build.
+static unsigned long long g_pmDumpFirstNode = 0;
+static long long g_pmDumpFirstFrame = 0;
+static int  g_pmDumpSecond = 0;
+
 // The World object is replaced by a zone change, so the pointer is refreshed on
 // every integrator tick instead of latched once (run 3 went blind for 150 s on a
 // dangling World).  The change is debounced over two ticks so a call site that
@@ -1487,7 +1495,17 @@ static unsigned int g_pmBulletId[8];    // read inside the walk's SEH block
 // static class sitting at the spawn point collects votes exactly like a bullet
 // (runs 3 and B learned such a class, then published positions that never
 // changed), so movement is the discriminator the votes alone cannot be.
-typedef struct { unsigned long long mt; int votes; int moved; } PmVote;
+// `firstVoteQpc` is the walk of the first vote: the vote fallback is not allowed
+// to fire inside the observation window it opens, because `moved=0` at that
+// moment means "not watched yet", not "static" (run 6 learned a class that moved
+// on the very next walk, and its LEARNED line still said moved=0).
+typedef struct
+{
+    unsigned long long mt;
+    int votes;
+    int moved;
+    unsigned long long firstVoteQpc;
+} PmVote;
 static PmVote g_pmVote[4];
 static int g_pmVoteUsed = 0;
 
@@ -2142,9 +2160,9 @@ static int PmRecentSpawns(unsigned long long nowQpc, ProjRec* out, int max)
     return got;
 }
 
-static void PmVoteMt(unsigned long long mt, unsigned long long node,
-                     const ProjRec* spawn, float x, float y, float age, float dist,
-                     float nodeAge)
+static void PmVoteMt(unsigned long long nowQpc, unsigned long long mt,
+                     unsigned long long node, const ProjRec* spawn, float x, float y,
+                     float age, float dist, float nodeAge)
 {
     int i;
     if (mt == 0) return;
@@ -2161,6 +2179,7 @@ static void PmVoteMt(unsigned long long mt, unsigned long long node,
         g_pmVote[g_pmVoteUsed].mt = mt;
         g_pmVote[g_pmVoteUsed].votes = 1;
         g_pmVote[g_pmVoteUsed].moved = 0;
+        g_pmVote[g_pmVoteUsed].firstVoteQpc = nowQpc;
         g_pmVoteUsed++;
     }
     g_pmVotes++;
@@ -2197,12 +2216,29 @@ static int PmVoteIndexForMt(unsigned long long mt)
 //   * VOTES -- the old rule, kept as the fallback for the case where nothing ever
 //     moves within the observation window (then the log says so, and the filter
 //     may be a static class: runs 3 and B learned exactly that).
-static void PmConsiderMt(void)
+//
+// The fallback also waits for its own observation window (PM_VOTE_WATCH_SEC after
+// the table's first vote).  Without it the run-6 burst was decided in the walk the
+// votes were cast in, where `moved=0` only means "these nodes have not been read
+// twice yet": the class learned there did move on the next walk.  Waiting lets the
+// movement rule take the decision whenever the class is alive, and makes a
+// fallback `moved=0` a measurement instead of ignorance.
+#define PM_VOTE_WATCH_SEC 0.75
+
+static double PmWatchedSec(int idx, unsigned long long nowQpc)
+{
+    if (idx < 0 || idx >= g_pmVoteUsed) return 0.0;
+    if (nowQpc <= g_pmVote[idx].firstVoteQpc) return 0.0;
+    return (double)(nowQpc - g_pmVote[idx].firstVoteQpc) / g_qpf;
+}
+
+static void PmConsiderMt(unsigned long long nowQpc)
 {
     int i;
     int bestIdx = -1;
     int bestMoved = 0;
     int total = 0;
+    double watched = 0.0;
     char tables[256];
     char one[48];
 
@@ -2228,7 +2264,10 @@ static void PmConsiderMt(void)
             if (bestIdx < 0 || g_pmVote[i].votes > g_pmVote[bestIdx].votes) bestIdx = i;
         }
         if (bestIdx < 0 || g_pmVote[bestIdx].votes * 4 < total * 3) return;
+        if (PmWatchedSec(bestIdx, nowQpc) < PM_VOTE_WATCH_SEC) return;
     }
+
+    watched = PmWatchedSec(bestIdx, nowQpc);
 
     tables[0] = 0;
     for (i = 0; i < g_pmVoteUsed; i++)
@@ -2244,9 +2283,9 @@ static void PmConsiderMt(void)
         g_pm->mt = (int)(g_pmMt & 0xFFFFFFFFull);
     }
     LogFmt("projfind mt=0x%llx LEARNED from %d/%d votes moved=%d after %lld frames "
-           "(of %d tables: %s)\n",
+           "watched=%.2fs (of %d tables: %s)\n",
            g_pmMt, g_pmVote[bestIdx].votes, total, g_pmVote[bestIdx].moved,
-           g_pmLearningFrames, g_pmVoteUsed, tables);
+           g_pmLearningFrames, watched, g_pmVoteUsed, tables);
 }
 
 static void PmPublish(float playerX, float playerY)
@@ -2335,7 +2374,7 @@ static void PmVotePending(unsigned long long nowQpc, const ProjRec* spawns, int 
                 dist = (float)sqrt((double)(dx * dx + dy * dy));
                 tol = 1.5f + 8.0f * (float)age;
                 if (dist > tol) continue;
-                PmVoteMt(pp->mt, pp->node, &spawns[s], x, y, (float)age, dist,
+                PmVoteMt(nowQpc, pp->mt, pp->node, &spawns[s], x, y, (float)age, dist,
                          (float)nodeAge);
                 pp->voted = 1;
                 g_pmPendVoted++;
@@ -2456,11 +2495,34 @@ static void PmMoveSurvey(unsigned long long nowQpc, unsigned long long arr, int 
         }
     }
     line[0] = 0;
-    for (i = 0; i < used && i < 3; i++)
     {
-        _snprintf_s(one, sizeof one, _TRUNCATE, "%s0x%llx:%d/%d",
-                    i ? " " : "", t[i].mt, t[i].moved, t[i].seen);
-        strcat_s(line, sizeof line, one);
+        // The three busiest movers, plus the learned table even when it is not
+        // among them: `learned=NONE` over many seconds is the signature of a list
+        // that no longer holds the bullets, which the top-three line hid.
+        int show[4];
+        int nshow = 0;
+        int learnedAt = -1;
+        int k;
+        int dup;
+
+        for (i = 0; i < used && i < 3; i++) show[nshow++] = i;
+        for (i = 0; i < used; i++) if (t[i].mt == g_pmMt) learnedAt = i;
+        if (g_pmMt != 0 && learnedAt >= 0)
+        {
+            dup = 0;
+            for (k = 0; k < nshow; k++) if (show[k] == learnedAt) dup = 1;
+            if (!dup)
+            {
+                if (nshow >= 3) nshow = 2;
+                show[nshow++] = learnedAt;
+            }
+        }
+        for (i = 0; i < nshow; i++)
+        {
+            _snprintf_s(one, sizeof one, _TRUNCATE, "%s0x%llx:%d/%d",
+                        i ? " " : "", t[show[i]].mt, t[show[i]].moved, t[show[i]].seen);
+            strcat_s(line, sizeof line, one);
+        }
     }
     LogFmt("projmove moved/seen %s (learned=0x%llx)\n", line, g_pmMt);
 }
@@ -2494,6 +2556,8 @@ static void PmWorldChanged(unsigned long long world)
     g_pmVelMax = 0.0f;
     g_pmLocateFails = 0;
     g_pmBulletsLogged = 0;          // one evidence line per zone
+    g_pmDumpFirstNode = 0;          // one identity dump pair per zone
+    g_pmDumpSecond = 0;
     g_pmVelLogged = 0;
     g_pmVelNoneLogged = 0;
     g_pmVelNoneSince = 0;
@@ -2694,6 +2758,15 @@ static void PmWalk(unsigned long long nowQpc)
                     if (!ReadU32(node + g_pmIdOff, &id)) id = 0;
                     g_pmBulletId[bullets] = id;
                 }
+                // The first bullet of the zone is also the node of the identity
+                // dump pair (first and +20 walks), which is how the next live run
+                // recovers the identity field.
+                if (g_pmDump && g_pmDumpFirstNode == 0)
+                {
+                    g_pmDumpFirstNode = node;
+                    g_pmDumpFirstFrame = g_pmFrames;
+                    PmDumpObject("bullet-first", node, 0x180);
+                }
                 bullets++;
             }
 
@@ -2773,8 +2846,19 @@ static void PmWalk(unsigned long long nowQpc)
     }
     PmMoveSurvey(nowQpc, arr, count);
 
-    if (learning) PmConsiderMt();
+    if (learning) PmConsiderMt(nowQpc);
     PmPublish(px, py);
+
+    // Identity probe: the first published bullet is dumped once, and again after
+    // twenty walks.  Diffing the two dumps names the field that is unique per node
+    // and changes with the position -- the consumer's identity key (the pointer is
+    // not one: a recycled node would inherit a position).
+    if (g_pmDump && !g_pmDumpSecond && g_pmDumpFirstNode != 0 &&
+        g_pmFrames - g_pmDumpFirstFrame >= 20)
+    {
+        g_pmDumpSecond = 1;
+        PmDumpObject("bullet-later", g_pmDumpFirstNode, 0x180);
+    }
     // The first published bullet is worth a line even when its velocity is not
     // known yet: run 3 published a dozen bullets and printed nothing, which left
     // "does the velocity work?" unanswerable from the log.  This line now carries

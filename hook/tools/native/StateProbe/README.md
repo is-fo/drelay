@@ -179,9 +179,12 @@ previous tick and appears within a few units of a *young* spawn announcement (ag
 sitting at the spawn point collects them too, which is how runs 3 and B learned a class whose
 positions never changed. So the walk also counts, per table, the frames in which one of its
 nodes was seen to move, and a table needs `moved >= 3` (plus one vote) to win; the vote
-majority only applies as a fallback after ~600 walks without movement, and its line says
-`moved=0`. The MethodTable's own `u32 flags, u32 baseSize` are range-checked, which is what
-rejects a World field that merely looks like a pointer.
+majority only applies as a fallback after ~600 walks without movement, and it may not fire
+inside its own observation window (`PM_VOTE_WATCH_SEC`, 0.75 s after the table's first vote):
+`moved=0` in the walk the votes are cast in only means "not read twice yet". The `LEARNED` line
+carries `watched=`, so a fallback decision says how long the winner was watched. The
+MethodTable's own `u32 flags, u32 baseSize` are range-checked, which is what rejects a World
+field that merely looks like a pointer.
 
 **The node and its announcement are matched in either order.** A predicting client can create
 the projectile node before the spawn packet is decoded; the 04:13 run voted six times in one
@@ -189,7 +192,9 @@ burst and then never again, which is exactly that. New nodes are now held for 0.
 when a matching young announcement appears (`projvote … delay=` says how late), and once every
 2 s the walk reports `projmove moved/seen <mt>:<moved>/<seen> …` — which classes in this layer
 actually move — so "the vote missed the moving class" and "this list has no moving class" are
-distinguishable from the log.
+distinguishable from the log. The line always includes the learned table, even when it is not
+one of the three busiest movers: a learned entry with `0/N` over many seconds is what "the
+bullets left this list" looks like (run 6 lost it from the top three this way).
 
 **The layer offsets are the default.** `layeroff=0x728 listoff=8 listmode=0` has been the
 result of every run on this build, so a run verifies those offsets on its first walk (the
@@ -218,6 +223,19 @@ pointer and the old object is freed, so the pointer is refreshed on every tick (
 over two ticks) instead of latched once. On a change the walk drops the previous-frame node
 set (those pointers belong to the old zone), re-reads the layer at the same offset and
 keeps the learned MethodTable, which is per-process. It logs `projmem world changed ...`.
+A zone change does **not** always replace `World` (run 6 returned to the Nexus with the same
+pointer); the layer at the same offset then simply holds the new zone's nodes and the walk
+follows it without a hint — `nodes=` and the bullets change, `frames=` keeps rising.
+
+**Identity across ticks is still open.** The published record has no node identity: the
+pointer is stable within a zone but is not a key (a recycled node would inherit a position),
+and `+0x15C` is refuted (`1.0f` in the 03:4x runs, `0x3f3f7a32` on every bullet in run 6 —
+per-zone, not per-node). With `projdump=1` the walk dumps the first published bullet of a zone
+(`objdump bullet-first`) and the same node twenty walks later (`objdump bullet-later`), so the
+next live run can diff the two and name the field that is unique per node and changes with the
+position. Run 6's vote-time dumps already show a unit direction vector at `+0xB8/+0xBC`, an
+equal scalar at `+0xC0`/`+0xE0`, and a small monotonic int at `+0xD0` — candidates, not facts,
+until the pair is measured.
 
 | key | default | meaning |
 |---|---|---|
@@ -227,9 +245,9 @@ keeps the learned MethodTable, which is per-process. It logs `projmem world chan
 | `listmode` | 0 | 0 `List` field, 1 `Node[]` field, 2 `List` at `World+layeroff` |
 | `projmt` | 0 | pin the Projectile MethodTable instead of learning it |
 | `nodexoff` | 0 | the node position offset (0 = `posxoff`, `0x148`; auto-calibrated against the client's `Move` sample) |
-| `projidoff` | `0x15C` | where the first-bullet line reads a candidate serial from — refuted (`1.0f` on every bullet), kept as a tripwire |
+| `projidoff` | `0x15C` | where the first-bullet line reads a candidate serial from — refuted (per-zone, not per-node), kept as a tripwire |
 | `projmax` / `projstride` | 512 / 1 | record cap, walk every Nth tick |
-| `projdump` | 0 | hex-dump the player object and the first bullets (layout work) |
+| `projdump` | 0 | hex-dump the player object, the first bullets, and the zone's first bullet twice (identity diff) |
 | `worldaddr` | 0 | absolute `World*` (the offline host's seam) |
 
 Offline, `Test-StateProbe.ps1` builds the same shape in `StateHost --world` (World at
@@ -248,7 +266,9 @@ object partway through — the zone change that blinded run 3. `SH_LATESPAWN=1` 
 ~150 ms *before* announcing it, the ordering the 04:13 run showed: the vote must come from the
 held node (`projvote … delay=`) and the moving class must still win. `SH_FROZEN=1` (with
 `SH_NODECOY=1`) freezes the bullets, so the log must say `vel=0` and
-`projmem vel NONE: ... (… same=…)` rather than staying silent. A pinned layer is checked
+`projmem vel NONE: ... (… same=…)` rather than staying silent, and the vote fallback there is
+the negative control for the observation window: it must log `moved=0 watched=≥0.7s`, i.e. it
+may not decide in the walk the votes arrive in. A pinned layer is checked
 both ways: a good pin arms with `pinned layer verified … (no scan)` and no `projfind FOUND`,
 a wrong pin falls back to the scan.
 
@@ -273,7 +293,7 @@ gate that rejected them (`prevmiss`, `jumps`, `dtzero`, `same`).
 ## Offline test
 
 ```powershell
-.\Test-StateProbe.ps1     # 55 checks: framing, parsers (Move/HealthUpdate/Projectiles),
+.\Test-StateProbe.ps1     # 57 checks: framing, parsers (Move/HealthUpdate/Projectiles),
                           # frame band, four-phase scan, Moving-byte offset, slot restore,
                           # and the projectile memory walk against a fabricated world.
 ```

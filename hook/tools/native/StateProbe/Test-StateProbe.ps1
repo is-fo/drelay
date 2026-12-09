@@ -27,6 +27,15 @@ $dll = Join-Path $bin 'DrelayState.dll'
 $hostExe = Join-Path $bin 'StateHost.exe'
 $outDir = Join-Path (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $here))) 'obj\native\state-selftest'
 
+# Every host run is a direct, blocking invocation: Start-Process -Wait needs a
+# console this harness may not own (a sandboxed or headless shell denies it), and
+# the host's product is its log file anyway.
+function Invoke-Host {
+    param([string[]] $Arguments)
+    & $hostExe @Arguments 2>&1 | Out-Null
+    return $LASTEXITCODE
+}
+
 function Check {
     param([string] $Name, [bool] $Ok, [string] $Detail = '')
     $colour = if ($Ok) { 'Green' } else { 'Red' }
@@ -46,10 +55,10 @@ $log = Join-Path $outDir 'state.log'
 if (Test-Path -LiteralPath $log) { Remove-Item -LiteralPath $log -Force }
 
 Write-Host "`nstate probe, synthetic host:`n"
-$p = Start-Process -FilePath $hostExe -ArgumentList @('--synth', $dll, $log, '14') -PassThru -Wait -NoNewWindow
+$synthExit = Invoke-Host @('--synth', $dll, $log, '14')
 $text = if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log } else { @() }
 
-Check 'the host exits 0 (no fault, clean unload)' ($p.ExitCode -eq 0) "exit $($p.ExitCode)"
+Check 'the host exits 0 (no fault, clean unload)' ($synthExit -eq 0) "exit $synthExit"
 Check 'the probe reads its configuration from the environment' (($text | Select-String -SimpleMatch 'drelay state probe').Count -eq 1)
 Check 'QPC is hooked and the frame function is matched' (($text | Select-String -SimpleMatch 'qpc=yes').Count -eq 1)
 Check 'send is hooked by ordinal' (($text | Select-String -SimpleMatch 'send=yes').Count -eq 1)
@@ -96,10 +105,10 @@ Check 'no discovery failure is reported' (($text | Select-String -SimpleMatch 'd
 Write-Host "`nprojectile memory walk, fabricated world:`n"
 $worldLog = Join-Path $outDir 'world.log'
 if (Test-Path -LiteralPath $worldLog) { Remove-Item -LiteralPath $worldLog -Force }
-$w = Start-Process -FilePath $hostExe -ArgumentList @('--world', $dll, $worldLog, '10') -PassThru -Wait -NoNewWindow
+$worldExit = Invoke-Host @('--world', $dll, $worldLog, '10')
 $wt = if (Test-Path -LiteralPath $worldLog) { Get-Content -LiteralPath $worldLog } else { @() }
 
-Check 'the world host exits 0 (no fault, clean unload)' ($w.ExitCode -eq 0) "exit $($w.ExitCode)"
+Check 'the world host exits 0 (no fault, clean unload)' ($worldExit -eq 0) "exit $worldExit"
 $found = $wt | Select-String -Pattern 'projfind FOUND layeroff=0x([0-9a-f]+) listoff=(-?\d+) mode=(\d+)' | Select-Object -Last 1
 Check 'the layer is found from World, by the player in the child list' ($null -ne $found) $(if ($found) { $found.Line.Trim() } else { '' })
 Check 'the discovered layer offset is the one the host fabricated (0x400)' ($found -and [convert]::ToInt64($found.Matches[0].Groups[1].Value, 16) -eq 0x400)
@@ -115,6 +124,11 @@ Check 'the learned filter is the class that moves, not the static decoy' `
     ($learn -and [int]$learn.Matches[0].Groups[4].Value -ge 3 -and `
              ($learn.Line -match 'of 2 tables')) `
     $(if ($learn) { "moved=$($learn.Matches[0].Groups[4].Value)" } else { '' })
+# The survey must name the learned table even when it is not one of the three
+# busiest movers: run 6's log lost it from the line once its nodes were gone.
+$learnedMt = if ($learn) { $learn.Matches[0].Groups[1].Value } else { '' }
+$surveyNamed = $wt | Where-Object { $_ -match '^projmove moved/seen .*\(learned=0x' -and $_ -match ("0x" + $learnedMt + ":") } | Select-Object -First 1
+Check 'the survey names the learned table, not only the busiest movers' ($null -ne $surveyNamed) $(if ($surveyNamed) { $surveyNamed.Trim() } else { '' })
 
 $bul = $wt | Select-String -Pattern 'projmem bullets n=(\d+) first=\(([-0-9.]+),([-0-9.]+)\) vel=\(([-0-9.]+),([-0-9.]+)\)'
 Check 'a live bullet is published with its position' ($null -ne $bul) $(if ($bul) { $bul.Line.Trim() } else { '' })
@@ -140,7 +154,7 @@ Write-Host "`nprojectile memory walk, wrong World.Player offset:`n"
 $npLog = Join-Path $outDir 'world-noplayer.log'
 if (Test-Path -LiteralPath $npLog) { Remove-Item -LiteralPath $npLog -Force }
 $env:SH_NOPLAYER = '1'
-$np = Start-Process -FilePath $hostExe -ArgumentList @('--world', $dll, $npLog, '8') -PassThru -Wait -NoNewWindow
+$npExit = Invoke-Host @('--world', $dll, $npLog, '8')
 Remove-Item Env:\SH_NOPLAYER -ErrorAction SilentlyContinue
 $npt = if (Test-Path -LiteralPath $npLog) { Get-Content -LiteralPath $npLog } else { @() }
 $npFound = $npt | Select-String -Pattern 'projfind FOUND .*playeridx=-1' | Select-Object -Last 1
@@ -157,12 +171,12 @@ $zsLog = Join-Path $outDir 'world-zoneswap.log'
 if (Test-Path -LiteralPath $zsLog) { Remove-Item -LiteralPath $zsLog -Force }
 $env:SH_WORLDHOOK = '1'
 $env:SH_WORLDSWAP = '1'
-$zs = Start-Process -FilePath $hostExe -ArgumentList @('--world', $dll, $zsLog, '18') -PassThru -Wait -NoNewWindow
+$zsExit = Invoke-Host @('--world', $dll, $zsLog, '18')
 Remove-Item Env:\SH_WORLDHOOK -ErrorAction SilentlyContinue
 Remove-Item Env:\SH_WORLDSWAP -ErrorAction SilentlyContinue
 $zst = if (Test-Path -LiteralPath $zsLog) { Get-Content -LiteralPath $zsLog } else { @() }
 
-Check 'the world host exits 0 after a zone change' ($zs.ExitCode -eq 0) "exit $($zs.ExitCode)"
+Check 'the world host exits 0 after a zone change' ($zsExit -eq 0) "exit $zsExit"
 $hookLine = $zst | Select-String -Pattern 'hook: integrator 0x[0-9a-f]+ hooked' | Select-Object -First 1
 Check 'the walk is driven by the integrator detour, as in the game' ($null -ne $hookLine) $(if ($hookLine) { $hookLine.Line.Trim() } else { '' })
 $wc = $zst | Select-String -Pattern 'projmem world changed 0x([0-9a-f]+) -> 0x([0-9a-f]+) \(state=(\d+) layeroff=0x([0-9a-f]+)'
@@ -186,12 +200,12 @@ $pinLog = Join-Path $outDir 'world-pinned.log'
 if (Test-Path -LiteralPath $pinLog) { Remove-Item -LiteralPath $pinLog -Force }
 $env:DRELAY_STATE_LAYEROFF = '0x400'
 $env:DRELAY_STATE_LISTOFF = '24'
-$pin = Start-Process -FilePath $hostExe -ArgumentList @('--world', $dll, $pinLog, '6') -PassThru -Wait -NoNewWindow
+$pinExit = Invoke-Host @('--world', $dll, $pinLog, '6')
 Remove-Item Env:\DRELAY_STATE_LAYEROFF -ErrorAction SilentlyContinue
 Remove-Item Env:\DRELAY_STATE_LISTOFF -ErrorAction SilentlyContinue
 $pint = if (Test-Path -LiteralPath $pinLog) { Get-Content -LiteralPath $pinLog } else { @() }
 
-Check 'the pinned-layer host exits 0' ($pin.ExitCode -eq 0) "exit $($pin.ExitCode)"
+Check 'the pinned-layer host exits 0' ($pinExit -eq 0) "exit $pinExit"
 $verified = $pint | Select-String -Pattern 'projmem pinned layer verified layeroff=0x400 listoff=24 .*playeridx=0' | Select-Object -First 1
 Check 'a pinned layer verifies itself by its player witness' ($null -ne $verified) $(if ($verified) { $verified.Line.Trim() } else { '' })
 Check 'the verified pin needs no scan (no projfind FOUND)' `
@@ -201,7 +215,7 @@ $badLog = Join-Path $outDir 'world-pin-bad.log'
 if (Test-Path -LiteralPath $badLog) { Remove-Item -LiteralPath $badLog -Force }
 $env:DRELAY_STATE_LAYEROFF = '0x408'
 $env:DRELAY_STATE_LISTOFF = '24'
-$bad = Start-Process -FilePath $hostExe -ArgumentList @('--world', $dll, $badLog, '8') -PassThru -Wait -NoNewWindow
+$badExit = Invoke-Host @('--world', $dll, $badLog, '8')
 Remove-Item Env:\DRELAY_STATE_LAYEROFF -ErrorAction SilentlyContinue
 Remove-Item Env:\DRELAY_STATE_LISTOFF -ErrorAction SilentlyContinue
 $badt = if (Test-Path -LiteralPath $badLog) { Get-Content -LiteralPath $badLog } else { @() }
@@ -215,11 +229,11 @@ Write-Host "`nprojectile memory walk, node created before its announcement:`n"
 $lateLog = Join-Path $outDir 'world-late-announce.log'
 if (Test-Path -LiteralPath $lateLog) { Remove-Item -LiteralPath $lateLog -Force }
 $env:SH_LATESPAWN = '1'
-$late = Start-Process -FilePath $hostExe -ArgumentList @('--world', $dll, $lateLog, '12') -PassThru -Wait -NoNewWindow
+$lateExit = Invoke-Host @('--world', $dll, $lateLog, '12')
 Remove-Item Env:\SH_LATESPAWN -ErrorAction SilentlyContinue
 $latet = if (Test-Path -LiteralPath $lateLog) { Get-Content -LiteralPath $lateLog } else { @() }
 
-Check 'the late-announcement host exits 0' ($late.ExitCode -eq 0) "exit $($late.ExitCode)"
+Check 'the late-announcement host exits 0' ($lateExit -eq 0) "exit $lateExit"
 $lateVote = $latet | Select-String -Pattern 'projvote .*delay=(0\.[1-9]\d*)' | Select-Object -First 1
 Check 'a node created before its spawn still votes (delayed)' ($null -ne $lateVote) $(if ($lateVote) { $lateVote.Line.Trim() } else { '' })
 $lateLearn = $latet | Select-String -Pattern 'projfind mt=0x[0-9a-f]+ LEARNED from \d+/\d+ votes moved=([3-9]\d*)' | Select-Object -First 1
@@ -238,17 +252,25 @@ if (Test-Path -LiteralPath $frLog) { Remove-Item -LiteralPath $frLog -Force }
 $env:SH_WORLDHOOK = '1'
 $env:SH_FROZEN = '1'
 $env:SH_NODECOY = '1'
-$fr = Start-Process -FilePath $hostExe -ArgumentList @('--world', $dll, $frLog, '16') -PassThru -Wait -NoNewWindow
+$frExit = Invoke-Host @('--world', $dll, $frLog, '16')
 Remove-Item Env:\SH_WORLDHOOK -ErrorAction SilentlyContinue
 Remove-Item Env:\SH_FROZEN -ErrorAction SilentlyContinue
 Remove-Item Env:\SH_NODECOY -ErrorAction SilentlyContinue
 $frt = if (Test-Path -LiteralPath $frLog) { Get-Content -LiteralPath $frLog } else { @() }
 
-Check 'the frozen-bullet host exits 0' ($fr.ExitCode -eq 0) "exit $($fr.ExitCode)"
+Check 'the frozen-bullet host exits 0' ($frExit -eq 0) "exit $frExit"
 Check 'bullets are still published when they do not move' `
     (($frt | Select-String -Pattern 'projmem state=2 .*count=[1-9] .*vel=0 ').Count -gt 0)
 $none = $frt | Select-String -Pattern 'projmem vel NONE: .*prevmiss=(\d+) jumps=(\d+)' | Select-Object -Last 1
 Check 'a run with no measurable velocity says so, and why' ($null -ne $none) $(if ($none) { $none.Line.Trim() } else { '' })
+# A vote-only decision must not be taken in the walk the votes arrive in: at that
+# moment `moved=0` means "not read twice yet". Run 6 learned a class that moved on
+# the very next walk, and the line still said moved=0. The fallback now waits out
+# its own observation window, so a fallback moved=0 is a measurement.
+$fb = $frt | Select-String -Pattern 'projfind mt=0x([0-9a-f]+) LEARNED from (\d+)/(\d+) votes moved=(\d+) after (\d+) frames watched=([0-9.]+)s' | Select-Object -First 1
+Check 'the vote fallback waits out its observation window before deciding' `
+    ($fb -and [double]$fb.Matches[0].Groups[6].Value -ge 0.7 -and [int]$fb.Matches[0].Groups[4].Value -eq 0) `
+    $(if ($fb) { "watched=$($fb.Matches[0].Groups[6].Value)s moved=$($fb.Matches[0].Groups[4].Value)" } else { '' })
 
 Write-Host ""
 if ($failed -eq 0) {
@@ -257,3 +279,4 @@ if ($failed -eq 0) {
 }
 Write-Host "FAIL  $failed check(s) failed" -ForegroundColor Red
 exit 1
+
