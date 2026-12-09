@@ -51,9 +51,12 @@ the rule working as designed: the vote count opened the door, `moved=23` chose t
 **The published set.** `count` rose from 3 to 78 through the fight and `count == vel` in 92 of
 109 snapshots; the 17 exceptions are one-to-ten records short and are the burst arriving
 (`count=78 vel=70`), not a broken measurement — `projmem vel NONE` never appeared, so every
-record carried a velocity by its second walk. `costus` 0.39-3.0 ms (mean 1.2 ms) for 600-790
-nodes; `maxus` **47-63 ms** at the layer loads, which is the cold-walk outlier improving
-(run 6: 200 ms, run 9: 69 ms). No faults.
+record carried a velocity by its second walk. **Two snapshots show `vel=0` for every bullet**
+(`count=12` at walk 1727, `count=36` at 3970, each one walk long, both at a `nodes=` step):
+that is what the consumer's `frozen` field will read as `frozen == count` for one frame, so
+the next run's criterion is "rare, one walk, at a layer step", not "never". `costus` 0.39-3.0 ms
+(mean 1.2 ms) for 600-790 nodes; `maxus` **47-63 ms** at the layer loads, which is the
+cold-walk outlier improving (run 6: 200 ms, run 9: 69 ms). No faults.
 
 **Three zones, two forms of transition.** The `world changed` line above is form 1. Form 2 is
 walk ~4870: `nodes=767` → `nodes=371`, `count=0`, **no** `world changed` line — the same
@@ -173,8 +176,9 @@ dodge frame=... threats=N src=M zone=K ... action=Move      # the decision log
 ```
 
 **Success:** `src=mem` in the steady state, `zone` rising at each transition, `frozen` small
-(a few per burst, not proportional to `count`), `threats` tracking `count` (minus cull/cap),
-and `action=Move` with a heading away from the bullet when one is closing.
+(a few per burst; run 10 had two one-walk `frozen == count` frames at layer steps, so judge
+that shape, not a single sample), `threats` tracking `count` (minus cull/cap), and
+`action=Move` with a heading away from the bullet when one is closing.
 
 **Failure branches, in the order they would appear:**
 
