@@ -25,6 +25,10 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# Idempotent: Enter-World.ps1 calls this script once per click, and every call would
+# otherwise re-run Add-Type in the same session -- which throws "the type name 'GamePilot'
+# already exists" on the second click and aborts the launch.
+if (-not ('GamePilot' -as [type])) {
 Add-Type @"
 using System;
 using System.Runtime.InteropServices;
@@ -74,6 +78,7 @@ public class GamePilot {
   }
 }
 "@
+}
 
 # Physical pixels throughout.  At 200 % display scaling a DPI-unaware pwsh sees
 # GetWindowRect in logical units while CopyFromScreen/SetCursorPos use the desktop

@@ -1,4 +1,4 @@
-﻿# Enter-World.ps1 -- launch the client, click through to a world, and optionally inject a DLL.
+# Enter-World.ps1 -- launch the client, click through to a world, and optionally inject a DLL.
 #
 # This is the agent's shortest path to the state a native probe needs, distilled from
 # the 2026-12-08 sessions: launch directly (cached Steam session), focus, PLAY,
@@ -55,11 +55,15 @@ $inject = Join-Path $here 'Inject-Dll.ps1'
 # Getting this wrong is silent: the click goes to the window behind.  GamePilot is
 # DPI-aware, so ClientToScreen is exact and the client rect is asserted first.
 function Get-ClientSize {
+    # Idempotent for the same reason GamePilot's Add-Type is: a session that runs this
+    # script twice must not die on "the type name 'CRect2' already exists".
+    if (-not ('CRect2' -as [type])) {
     Add-Type @"
 using System; using System.Runtime.InteropServices;
 public class CRect2 { [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out RECT r);
   [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left,Top,Right,Bottom; } }
 "@
+    }
     $proc = Get-GameProcess -Id $gamePid
     $c = New-Object CRect2+RECT
     [void][CRect2]::GetClientRect($proc.MainWindowHandle, [ref]$c)
