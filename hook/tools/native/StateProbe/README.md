@@ -152,11 +152,69 @@ The other half of a capture is the hit: `ProjHit` (0x66, client→server) names 
 [`../hit_join.py`](../hit_join.py) matches the two and reports flight time, distance and
 average speed — the first calibrated projectile-speed input the wire can give.
 
+## Projectile memory walk (`projmem=1`) — live positions, not predictions
+
+`Projectiles` (0x56) is a spawn, never a position, so the wire can only predict where a
+bullet is. The old JIT hook read the live `Projectile` objects instead
+(`SensorRead.cs` walked `World.GameObjectLayer.Children`; `TrajectorySampler.cs` read
+`Projectile.Position`). This is that read, natively and without reflection, on the AOT
+build where no type name survives.
+
+**How it finds the layer on an obfuscated image.** `World -> Player` (+0x3E8) and
+`Player.Position` (+0x14C) are measured facts (`DIRECT-CALL.md` §3). The player is itself a
+child of the game-object layer, so the probe scans `World`'s own field space for a container
+whose `List<Node>`/`Node[]` **contains the player pointer**, and cross-checks the player
+node's position against the client's own `Move` packet. A wrong offset fails both witnesses.
+A second, weaker witness (an element positioned where `Move` says the player is) still finds
+the layer when `World.Player` itself is at an unexpected offset. The winning
+`layeroff`/`listoff`/`listmode` are logged and can be pinned in the ini.
+
+**How it identifies a projectile without a type name.** The Projectile MethodTable is
+**learned**: a wire spawn carries a position, and a node that was not in the layer on the
+previous tick and appears within a few units of that spawn is a bullet. After six agreeing
+observations the majority MethodTable becomes the filter; every vote is logged. The
+MethodTable's own `u32 flags, u32 baseSize` are range-checked, which is what rejects a World
+field that merely looks like a pointer.
+
+**What is published.** A third mapping, `drelayProjMem` (magic `DRPM`), a snapshot with a
+sequence counter — not a ring: the host wants "where are they now". Header 128 bytes:
+`magic`, `version`, `pid`, `seq` (odd = writing), `frames`, `count`, `state`, `mt`, `nodes`,
+`layeroff`, `listoff`, `listmode`, `costUs`, `maxCostUs`, `spawnsSeen`, `votes`,
+`playerX`, `playerY`, then 512 records of 24 bytes: `x, y, vx, vy, mt, flags`. `vx/vy` are
+the measured velocity between two walks (fractional-unit movement only; a larger delta is
+treated as unknown rather than claimed as speed). The same summary is mirrored in
+`drelayState` at `projState` 284, `projCount` 288, `projMt` 292, `projNodes` 296,
+`projLayerOff` 300, `projListOff` 304, `projCostUs` 312.
+
+**Where it runs.** On the client's own logic tick, from the movement-integrator detour
+(`hook=1`), which always has `World*` in hand; the QPC frame anchor is the fallback for a
+run whose integrator hook failed. That is the only thread a managed-heap read is allowed
+from, and every read is inside SEH (a fault aborts that tick's walk and is counted).
+Measured cost on the fabricated graph: tens of microseconds per walk.
+
+| key | default | meaning |
+|---|---|---|
+| `projmem` | 0 | enable the walk |
+| `projfind` | 1 | discover the layer if not pinned |
+| `layeroff` / `listoff` / `listmode` | 0 / -1 / 0 | pin a discovery result (0 = discover) |
+| `listmode` | 0 | 0 `List` field, 1 `Node[]` field, 2 `List` at `World+layeroff` |
+| `projmt` | 0 | pin the Projectile MethodTable instead of learning it |
+| `nodexoff` | 0 | the node position offset (0 = `posxoff`, 0x14C) |
+| `projmax` / `projstride` | 512 / 1 | record cap, walk every Nth tick |
+| `projdump` | 0 | hex-dump the player object and the first bullets (layout work) |
+| `worldaddr` | 0 | absolute `World*` (the offline host's seam) |
+
+Offline, `Test-StateProbe.ps1` builds the same shape in `StateHost --world` (World at
+`+0x3E8`/`+0x400`, a `List` at `+0x18`, nodes with their position at `+0x14C`) and checks
+that discovery finds those exact offsets, that the MethodTable is learned from the wire, and
+that a moving node is published with its measured velocity — including a run where
+`World.Player` is deliberately wrong, which only the position witness can survive.
+
 ## What this does not do yet
 
-- **Read enemies/projectiles from memory.** The wire carries spawns and updates (see
-  `docs/hook/aot/WIRE-STATE-SPEC.md`), but a projectile's trajectory after spawn needs the
-  client's own simulation or its `ProjDesc` data, which is not on the wire.
+- **Call the client's own `ProjDesc.GetPosition`.** The live positions are read now (above);
+  what is still unwired is the descriptor, which is what would make curved/homing families
+  predictable rather than merely observed.
 - **Steer while another window is foreground.** Done by the direct actuator: live
   `cmdSteer` writes `GameInput` at the integrator's entry, so no key is held and the focus
   gate is never consulted. The keyboard path survives only in discovery/watch.
@@ -166,8 +224,9 @@ average speed — the first calibrated projectile-speed input the wire can give.
 ## Offline test
 
 ```powershell
-.\Test-StateProbe.ps1     # 22 checks: framing, parsers (Move/HealthUpdate/Projectiles),
-                          # frame band, four-phase scan, Moving-byte offset, slot restore.
+.\Test-StateProbe.ps1     # 31 checks: framing, parsers (Move/HealthUpdate/Projectiles),
+                          # frame band, four-phase scan, Moving-byte offset, slot restore,
+                          # and the projectile memory walk against a fabricated world.
 ```
 
 ## Direct call (2026-12-09)

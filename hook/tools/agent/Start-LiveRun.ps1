@@ -19,7 +19,9 @@ param(
     [string] $Tag = 'live',
     [int] $Seconds = 3600,
     [string] $SteerKey = 'd',
-    [switch] $NoWait
+    [switch] $NoWait,
+    [switch] $NoLaunch,
+    [int] $TargetPid = 0
 )
 
 $ErrorActionPreference = 'Stop'
@@ -36,13 +38,13 @@ $log = Join-Path $evidence 'state.log'
 
 $ini = @"
 log=$log
-frameriva=0x2c60e5
+frameriva=0x6e91a1
 window=1
 seconds=$Seconds
 capture=1
 dumpwire=1
 dumpwirelimit=200
-discover=1
+discover=0
 discoverdelayms=2000
 live=1
 hook=1
@@ -50,11 +52,18 @@ hookrva=0x45b350
 steerkey=$SteerKey
 focusguard=1
 spawnlog=1
+projmem=1
+projfind=1
+projdump=1
+projstride=1
 "@
 Set-Content -LiteralPath (Join-Path $probe 'bin\drelay-state.ini') -Value $ini -Encoding ascii
 
 Write-Host "launching, reaching a world, injecting the probe..."
-$game = & (Join-Path $here 'Enter-World.ps1') -DllPath $dll
+$enter = @{ DllPath = $dll }
+if ($NoLaunch) { $enter.NoLaunch = $true }
+if ($TargetPid -gt 0) { $enter.TargetPid = $TargetPid }
+$game = & (Join-Path $here 'Enter-World.ps1') @enter
 Write-Host "client pid=$($game.Id); waiting for the movement integrator hook / discovery..."
 
 # Live steering needs the integrator hook (hook=1), not discovery.  Discovery is
@@ -90,15 +99,17 @@ Write-Host "relay log : proxy\work\logs\events-*.jsonl  (the live one is the new
 Write-Host ""
 Write-Host "What to do now (2-5 minutes; more is better):"
 Write-Host "  1. walk through a portal into a dungeon with enemies"
-Write-Host "  2. let enemies shoot you -- take real projectile hits, do not just"
+Write-Host "  2. let enemies shoot at you -- take real projectile hits, do not just"
 Write-Host "     kite out of range; a few deaths are fine and useful"
-Write-Host "  3. if the map allows it, stand still in the open for 20-30 s and let"
-Write-Host "     a shooter fire at you, so the capture has a clean spawn-and-hit"
+Write-Host "  3. if the map allows it, stand still in the open for 20-30 s while a"
+Write-Host "     shooter fires, so the layer scan sees a clean set of live bullets"
 Write-Host "  4. finish by returning to the Nexus or closing the client"
 Write-Host ""
-Write-Host "Nothing needs typing into the game; do not run other steering scripts"
-Write-Host "during the capture.  When you are done, press Enter here so the run is"
-Write-Host "closed out with a summary."
+Write-Host "This run is a MEMORY capture: the probe reads the client's own projectile"
+Write-Host "objects every logic tick and logs what it found (projfind / projvote /"
+Write-Host "projmem lines).  Nothing needs typing into the game; do not run other"
+Write-Host "steering scripts during the capture.  When you are done, press Enter here"
+Write-Host "so the run is closed out with a summary."
 Write-Host "============================================"
 Write-Host ""
 
@@ -111,6 +122,11 @@ if (Test-Path -LiteralPath $log) {
     $wire = Select-String -Path $log -Pattern 'wire (send|recv) frames=' |
             Select-Object -Last 2 | ForEach-Object { $_.Line }
 }
+$proj = @()
+if (Test-Path -LiteralPath $log) {
+    $proj = Select-String -Path $log -Pattern 'projfind|projmem|projvote|projwalk' |
+            Select-Object -First 6 | ForEach-Object { $_.Line }
+}
 $relayLog = Get-ChildItem -Path (Join-Path $repo 'proxy\work\logs') -Filter 'events-*.jsonl' -ErrorAction SilentlyContinue |
             Where-Object { $_.Length -gt 0 } |
             Sort-Object LastWriteTime -Descending | Select-Object -First 1
@@ -121,4 +137,5 @@ $relayLog = Get-ChildItem -Path (Join-Path $repo 'proxy\work\logs') -Filter 'eve
     ProbeLog   = $log
     RelayLog   = if ($relayLog) { $relayLog.FullName } else { $null }
     Wire       = ($wire -join '; ')
+    Projectiles = ($proj -join ' | ')
 } | Format-List

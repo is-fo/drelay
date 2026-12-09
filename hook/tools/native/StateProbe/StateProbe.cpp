@@ -49,6 +49,7 @@
 #include <winsock2.h>
 #include <windows.h>
 #include <tlhelp32.h>
+#include <psapi.h>
 #include "MinHook.h"
 #include <intrin.h>
 #include <stdio.h>
@@ -278,6 +279,17 @@ typedef struct
     volatile int   steerCopies;                // 272
     volatile int   focus;                      // 276: game had the foreground
     volatile int   held;                       // 280: the probe holds a key
+    // --- projectile memory walk (appended; every field above keeps its offset) ---
+    // The live read replaces the wire ring's spawn-only model once the layer and
+    // the Projectile MethodTable have been discovered; the ring stays as the
+    // spawn-event channel and as the learning pass's witness.
+    volatile int   projState;                  // 284: 0 off, 1 discovering, 2 armed, 3 failed
+    volatile int   projCount;                  // 288: live projectiles in drelayProjMem
+    volatile int   projMt;                     // 292: Projectile MethodTable (low 32 bits)
+    volatile int   projNodes;                  // 296: nodes in the layer last frame
+    volatile int   projLayerOff;               // 300: World -> layer/list offset
+    volatile int   projListOff;                // 304: layer -> children offset (-1 = direct)
+    volatile long long projCostUs;             // 312: last walk, microseconds
 } Shared;
 
 // The hosts read the block by offset (Steer-Live.ps1, Walk-To.ps1,
@@ -293,6 +305,11 @@ static_assert(offsetof(Shared, playerPosOk) == 268, "playerPosOk offset is read 
 static_assert(offsetof(Shared, steerCopies) == 272, "steerCopies offset is read by Steer-Live.ps1");
 static_assert(offsetof(Shared, focus)     == 276, "focus offset is read by Steer-Live.ps1");
 static_assert(offsetof(Shared, held)      == 280, "held offset is read by Steer-Live.ps1");
+static_assert(offsetof(Shared, projState) == 284, "projState offset is read by the dodge host");
+static_assert(offsetof(Shared, projCount) == 288, "projCount offset is read by the dodge host");
+static_assert(offsetof(Shared, projMt)    == 292, "projMt offset is read by the dodge host");
+static_assert(offsetof(Shared, projNodes) == 296, "projNodes offset is read by the dodge host");
+static_assert(offsetof(Shared, projCostUs) == 312, "projCostUs offset is read by the dodge host");
 
 #define SHARED_MAGIC 0x44525354u   // "DRST"
 #define SHARED_NAME  "drelayState"
@@ -394,6 +411,26 @@ static void RegisterSelfTid(void);
 
 // Defined with the direct-call instrument at the end, used by the frame anchor.
 static void DirectCallsFromFrame(void);
+
+// The projectile memory walk (defined after the memory-scan helpers, called from
+// the frame anchor: the game thread is the only thread a managed-heap read is
+// allowed from).
+static void ProjMemFrame(void);
+
+// The walk's state, declared here because the periodic snapshot and the shared
+// block report it; the walk itself and its configuration live further down.
+static volatile LONG g_pmState = 0;
+static unsigned long long g_pmMt = 0;
+static int  g_pmLayerFound = -1;
+static int  g_pmListFound = -1;
+static int  g_pmCount = 0;
+static int  g_pmNodeCount = 0;
+static long long g_pmFrames = 0;
+static long long g_pmCostUs = 0;
+static long long g_pmCostMax = 0;
+static long long g_pmSpawnsSeen = 0;
+static long long g_pmVotes = 0;
+static int  g_pmFaults = 0;
 
 // ---------------------------------------------------------------------------
 //  QPC site table (same shape as the N1/Gate1 probes: the frame site is chosen,
@@ -523,6 +560,9 @@ extern "C" BOOL WINAPI State_Qpc(LARGE_INTEGER* out)
         // is the actuator and a second write here would be redundant.
         if (g_steerState == 1 && g_hookState != 1) WriteSteer();
         DirectCallsFromFrame();
+        // Fallback anchor for the memory walk: the integrator detour is the
+        // normal one (it has World* and runs only in a world).
+        if (g_hookState != 1) ProjMemFrame();
         return ok;
     }
     NoteSite(rva);
@@ -1099,6 +1139,12 @@ static void Snapshot(double elapsed, double interval)
            (long long)g_driveWrites, (long long)g_callCount,
            g_shared ? g_shared->cmdCall : 0LL,
            (double)g_lastAngle, (double)g_lastSpeed, (long)g_lastMoving);
+    LogFmt("projmem state=%ld mt=0x%llx count=%d nodes=%d layeroff=0x%x listoff=%d "
+           "frames=%lld spawns=%lld votes=%lld costus=%lld maxus=%lld faults=%d\n",
+           (long)g_pmState, g_pmMt, g_pmCount, g_pmNodeCount,
+           (unsigned)g_pmLayerFound, g_pmListFound,
+           g_pmFrames, g_pmSpawnsSeen, g_pmVotes,
+           g_pmCostUs, g_pmCostMax, g_pmFaults);
 
     // top packet ids, so the log says what the client is actually seeing
     {
@@ -1199,6 +1245,13 @@ static void Publish(void)
     g_shared->focus         = (int)g_hasFocus;
     g_shared->held          = (int)g_heldKey;
     g_shared->discoverState = (unsigned int)g_discoverState;
+    g_shared->projState   = (int)g_pmState;
+    g_shared->projCount   = g_pmCount;
+    g_shared->projMt      = (int)(g_pmMt & 0xFFFFFFFFull);
+    g_shared->projNodes   = g_pmNodeCount;
+    g_shared->projLayerOff = g_pmLayerFound;
+    g_shared->projListOff = g_pmListFound;
+    g_shared->projCostUs  = g_pmCostUs;
 }
 
 // ---------------------------------------------------------------------------
@@ -1246,6 +1299,923 @@ static int ReadField(unsigned long long addr, void* out, unsigned int n)
         g_readingAddr = 0;
         return ok;
     }
+}
+
+// ===========================================================================
+//  Projectile memory walk: the live positions, read from the client's objects.
+//
+//  WHY THIS EXISTS.  `Projectiles` (0x56) is a spawn event, never a position
+//  (WIRE-STATE-SPEC section 2.4), so the wire path can only predict where a
+//  bullet is.  The old JIT hook read the live `Projectile` objects instead:
+//  `SensorRead.cs` walked `World.GameObjectLayer.Children` and
+//  `TrajectorySampler.cs` read `Projectile.Position` and called the game's own
+//  `ProjDesc.GetPosition`.  This is that read, natively and without reflection.
+//
+//  WHAT IS KNOWN, AND WHAT IS DISCOVERED.
+//  Measured on 5.9.0 (DIRECT-CALL.md section 3): `World -> Player` +0x3E8 and
+//  `Player.Position` +0x14C.  `Node.Position` is declared on the base class, so
+//  every node -- a projectile included -- carries its position at the same
+//  +0x14C.  That is verified rather than assumed: the player object is itself a
+//  child of the game-object layer, so a candidate child list is accepted only
+//  when it CONTAINS the player pointer and the player node's position agrees
+//  with the client's own `Move` packet.  A wrong offset fails that test.
+//
+//  `World -> GameObjectLayer` and `Node._children` are NOT measured on 5.9.0 and
+//  the AOT image is obfuscated (no type names: `metablob.py find Projectile` is
+//  ABSENT), so the layer is found by scanning the World object's fields for a
+//  container whose `List<Node>`/`Node[]` holds the player.  That is the same
+//  differential idea as the MoveAngle scan, with the player pointer as the
+//  witness instead of a key press.  Once found the offsets are logged and also
+//  pinned in the ini (`layeroff`/`listoff`/`listmode`) so a later run skips the
+//  scan.
+//
+//  TYPE IDENTITY.  `obj is Projectile` needs the Projectile MethodTable, which
+//  nothing publishes on AOT, so it is LEARNED: each wire spawn carries a
+//  position, and a node that was not in the layer on the previous frame and
+//  appears within a few units of a recent spawn is a bullet; after enough
+//  agreeing observations its MethodTable (GC mark bits masked) becomes the
+//  filter.  Every vote is logged, so a wrong filter is visible rather than
+//  silent.
+//
+//  SAFETY.  Every read is inside SEH; a fault aborts that frame's walk and is
+//  counted, never propagated.  The walk runs on the game thread, from the QPC
+//  frame anchor, which is where the old managed hook read the same objects.
+// ===========================================================================
+#define PM_NAME    "drelayProjMem"
+#define PM_MAGIC   0x4D525044u          // "DRPM"
+#define PM_VERSION 1u
+#define PM_MAX_REC   512
+#define PM_MAX_NODES 3072
+#define PM_HASH      8192
+#define PM_HASH_PROBE 16
+
+typedef struct
+{
+    float x, y;      // live position (Node.Position)
+    float vx, vy;    // measured velocity, from the previous frame's position
+    int   mt;        // MethodTable, mark bits masked (diagnostic)
+    int   flags;     // reserved
+} PmRec;
+
+typedef struct
+{
+    unsigned int magic;
+    unsigned int version;
+    unsigned int pid;
+    unsigned int pad0;
+    volatile long long seq;        // odd while a frame is being written
+    volatile long long frames;     // walks that published
+    volatile int count;            // bullets in rec[]
+    volatile int state;            // 0 off, 1 discovering, 2 armed, 3 failed
+    volatile int mt;               // learned Projectile MethodTable (low 32 bits)
+    volatile int nodes;            // nodes walked last frame
+    volatile int layeroff;         // World -> container (or -> List in mode 2)
+    volatile int listoff;          // container -> List (-1 = container is the List)
+    volatile int listmode;         // 0 List field, 1 Node[] field, 2 List at World+layeroff
+    volatile int pad1;
+    volatile long long costUs;     // last walk, microseconds
+    volatile long long maxCostUs;
+    volatile long long spawnsSeen;// spawn records correlated against nodes
+    volatile long long votes;      // MethodTable observations
+    volatile float playerX;
+    volatile float playerY;
+    unsigned int pad2[6];
+    PmRec rec[PM_MAX_REC];
+} PmShared;
+
+static_assert(sizeof(PmRec) == 24, "PmRec is read by the host");
+static_assert(offsetof(PmShared, rec) == 128, "PmShared header is 128 bytes");
+
+static PmShared* g_pm = NULL;
+static HANDLE     g_pmMap = NULL;
+
+// The image range a MethodTable must fall inside.  AOT MethodTables are emitted
+// into the image; a value outside it is a misread pointer, not a type.
+static unsigned long long g_imageSize = 0;
+
+// Configuration (ini / environment, same precedence as everything else here).
+static int  g_pmWant = 0;
+static int  g_pmFind = 1;
+static unsigned long long g_pmLayerOff = 0;          // 0 = discover
+static long long g_pmListOff = -1;                   // -1 = discover
+static int  g_pmListMode = 0;
+static unsigned long long g_pmMtWanted = 0;          // 0 = learn from spawns
+static unsigned long long g_pmWorldAddr = 0;         // test seam: absolute World*
+static unsigned long long g_pmNodeXOff = 0;          // 0 = use posxoff
+static int  g_pmMax = PM_MAX_REC;
+static unsigned long long g_pmStride = 1;
+static int  g_pmDump = 0;
+
+// Runtime state.
+static int  g_pmModeFound = 3;       // 3 = not found
+static long long g_pmAttempts = 0;
+static int  g_pmDumps = 0;
+static int  g_pmNoWorldLogged = 0;
+static int  g_pmDiscoverLogged = 0;
+static int  g_pmWorldDumped = 0;
+static int  g_pmDiscoverTries = 0;
+static int  g_pmGiveUpLogged = 0;
+static int  g_pmLooseLogged = 0;
+static unsigned long long g_pmLastWalkQpc = 0;   // for the velocity's dt
+static float g_pmWalkDtSec = 0.0f;
+static int  g_pmBulletsLogged = 0;
+static char g_pmWhy[96] = "off";
+
+// Vote tally for the MethodTable, so one odd node cannot define the filter.
+typedef struct { unsigned long long mt; int votes; } PmVote;
+static PmVote g_pmVote[4];
+static int g_pmVoteUsed = 0;
+
+// The previous frame's node set, for "is this node new" and for velocity.
+static unsigned long long g_pmPrevPtr[PM_HASH];
+static float g_pmPrevX[PM_HASH];
+static float g_pmPrevY[PM_HASH];
+static unsigned long long g_pmNodeCur[PM_MAX_NODES];
+static float g_pmNodeX[PM_MAX_NODES];
+static float g_pmNodeY[PM_MAX_NODES];
+static PmRec g_pmRecs[PM_MAX_REC];
+
+// One candidate child list, as discovery found it.
+typedef struct
+{
+    unsigned long long container;
+    unsigned long long list;
+    unsigned long long arr;
+    int count;
+    int layerOff;
+    int listOff;
+    int mode;
+    int playerIndex;
+    int playerPosOk;
+    int posMatch;
+    float playerDist;
+} PmCandidate;
+
+static int PmInImage(unsigned long long v)
+{
+    unsigned long long size = g_imageSize ? g_imageSize : 0x10000000ull;
+    return v >= g_base && v < g_base + size;
+}
+
+// A MethodTable is emitted into the image and starts with `u32 flags, u32
+// baseSize` (NativeAOT MethodTable layout; validated on this image against
+// System.GC, whose base size is 0x18).  Checking both rejects a World field that
+// happens to point at .rdata: it would need plausible flags *and* a base size in
+// the range any of this game's node types can have.
+static int PmMtSane(unsigned long long mt)
+{
+    unsigned int flags = 0;
+    unsigned int baseSize = 0;
+    if (!PmInImage(mt)) return 0;
+    if (!ReadU32(mt, &flags)) return 0;
+    if (!ReadU32(mt + 4, &baseSize)) return 0;
+    if (flags == 0) return 0;
+    if (baseSize < 0x10u || baseSize > 0x1000u) return 0;
+    return 1;
+}
+
+// `p` looks like an AOT object: aligned, readable, and its MethodTable (first
+// qword, GC mark bits masked) is a sane MethodTable inside the image.  The object
+// itself lives on the managed heap, so only the MethodTable is range-checked.
+static int PmObjectMt(unsigned long long p, unsigned long long* mtOut)
+{
+    unsigned long long mt = 0;
+    if (p < 0x10000ull || (p & 7ull) != 0) return 0;
+    if (!ReadField(p, &mt, 8)) return 0;
+    mt &= ~7ull;
+    if (mt == 0 || !PmMtSane(mt)) return 0;
+    if (mtOut) *mtOut = mt;
+    return 1;
+}
+
+static int PmPlausibleCoord(float v)
+{
+    return v > -100000.0f && v < 100000.0f;
+}
+
+static int PmReadPos(unsigned long long node, float* x, float* y)
+{
+    unsigned long long off = g_pmNodeXOff ? g_pmNodeXOff : g_posXOff;
+    float nx = 0.0f;
+    float ny = 0.0f;
+    if (!ReadF32(node + off, &nx) || !ReadF32(node + off + 4, &ny)) return 0;
+    if (!PmPlausibleCoord(nx) || !PmPlausibleCoord(ny)) return 0;
+    *x = nx;
+    *y = ny;
+    return 1;
+}
+
+static unsigned int PmHashSlot(unsigned long long p)
+{
+    unsigned long long h = (p >> 4) * 2654435761ull;
+    return (unsigned int)(h ^ (h >> 13)) & (PM_HASH - 1);
+}
+
+static void PmPrevClear(void)
+{
+    memset(g_pmPrevPtr, 0, sizeof g_pmPrevPtr);
+}
+
+static int PmPrevFind(unsigned long long p, float* x, float* y)
+{
+    unsigned int slot = PmHashSlot(p);
+    int i;
+    for (i = 0; i < PM_HASH_PROBE; i++)
+    {
+        unsigned int at = (slot + (unsigned int)i) & (PM_HASH - 1);
+        if (g_pmPrevPtr[at] == 0) return -1;
+        if (g_pmPrevPtr[at] == p)
+        {
+            if (x) *x = g_pmPrevX[at];
+            if (y) *y = g_pmPrevY[at];
+            return (int)at;
+        }
+    }
+    return -1;
+}
+
+static void PmPrevInsert(unsigned long long p, float x, float y)
+{
+    unsigned int slot = PmHashSlot(p);
+    int i;
+    for (i = 0; i < PM_HASH_PROBE; i++)
+    {
+        unsigned int at = (slot + (unsigned int)i) & (PM_HASH - 1);
+        if (g_pmPrevPtr[at] == 0 || g_pmPrevPtr[at] == p)
+        {
+            g_pmPrevPtr[at] = p;
+            g_pmPrevX[at] = x;
+            g_pmPrevY[at] = y;
+            return;
+        }
+    }
+}
+
+static void PmDumpObject(const char* tag, unsigned long long node, int bytes)
+{
+    unsigned char buf[0x180];
+    char hex[3 * 32 + 8];
+    int off;
+    if (bytes > (int)sizeof buf) bytes = (int)sizeof buf;
+    if (!ReadBytes(node, buf, (unsigned int)bytes))
+    {
+        LogFmt("objdump %s node=0x%llx UNREADABLE\n", tag, node);
+        return;
+    }
+    LogFmt("objdump %s node=0x%llx bytes=%d posxoff=0x%llx\n",
+           tag, node, bytes, (unsigned long long)g_posXOff);
+    for (off = 0; off + 32 <= bytes; off += 32)
+    {
+        Hex(hex, sizeof hex, buf + off, 32);
+        LogFmt("  +%03x %s\n", off, hex);
+    }
+}
+
+// One child array, examined.  TWO WITNESSES, because the layer is worth finding
+// even when one of them is unavailable on a build:
+//   * the player object pointer appears among the elements (strict identity), and
+//   * an element's `Node.Position` is where the client's own `Move` says the
+//     player is (position only).  The second one still works if `World.Player` is
+//     not at the expected offset, which is exactly the unknown on a new build.
+// A candidate needs at least one of them; a wrong list of nodes has neither.
+static int PmExamArray(unsigned long long arr, int count, int layerOff, int listOff, int mode,
+                       unsigned long long player, float px, float py, PmCandidate* out)
+{
+    int i;
+    int idx = -1;
+    int posMatch = -1;
+    int valid = 0;
+
+    if (!PmObjectMt(arr, NULL)) return 0;
+    if (count < 2 || count > 8192) return 0;
+
+    for (i = 0; i < count; i++)
+    {
+        unsigned long long node = 0;
+        if (!ReadField(arr + 16 + (unsigned long long)i * 8, &node, 8)) return 0;
+        if (node == player) idx = i;
+        if (PmObjectMt(node, NULL)) valid++;
+        if (posMatch < 0)
+        {
+            float nx = 0.0f;
+            float ny = 0.0f;
+            if (PmReadPos(node, &nx, &ny))
+            {
+                float d2 = (nx - px) * (nx - px) + (ny - py) * (ny - py);
+                if (d2 < 2.25f) posMatch = i;
+            }
+        }
+    }
+    if (valid < count) return 0;
+    if (idx < 0 && posMatch < 0)
+    {
+        // A structurally valid child list with neither witness is still the most
+        // useful thing a failed discovery can report: it names a candidate the
+        // next attempt (or the operator, pinning the offsets) can use.
+        if (g_pmLooseLogged < 6 && count >= 4)
+        {
+            g_pmLooseLogged++;
+            LogFmt("projfind loose layeroff=0x%x listoff=%d mode=%d count=%d arr=0x%llx\n",
+                   (unsigned)layerOff, listOff, mode, count, arr);
+        }
+        return 0;
+    }
+
+    memset(out, 0, sizeof *out);
+    out->list = arr;
+    out->arr = arr;
+    out->count = count;
+    out->layerOff = layerOff;
+    out->listOff = listOff;
+    out->mode = mode;
+    out->playerIndex = idx;
+    out->posMatch = posMatch;
+    if (idx >= 0)
+    {
+        float nx = 0.0f;
+        float ny = 0.0f;
+        if (PmReadPos(player, &nx, &ny))
+        {
+            float d2 = (nx - px) * (nx - px) + (ny - py) * (ny - py);
+            out->playerDist = (float)sqrt((double)d2);
+            // The Move sample is up to one 200 ms tick old, so 2 u is the
+            // tolerance that still rejects a wrong node and accepts a stale one.
+            if (d2 < 4.0f) out->playerPosOk = 1;
+        }
+    }
+    return 1;
+}
+
+// A `List<T>`'s backing store: `_items` at +8, `_size` at +0x10 (CoreCLR field
+// order, and the only part of it this reader needs).
+static int PmTryList(unsigned long long list, int layerOff, int listOff, int mode,
+                     unsigned long long player, float px, float py, PmCandidate* out)
+{
+    unsigned long long arr = 0;
+    unsigned int size = 0;
+    unsigned int len = 0;
+
+    if (!PmObjectMt(list, NULL)) return 0;
+    if (!ReadField(list + 8, &arr, 8)) return 0;
+    if (!ReadU32(list + 16, &size)) return 0;
+    if (size < 2 || size > 8192) return 0;
+    if (!PmObjectMt(arr, NULL)) return 0;
+    if (!ReadU32(arr + 8, &len)) return 0;
+    if ((int)len < (int)size || len > size + 4096u) return 0;
+
+    // The list's `_size` is the live element count; the array may be longer.
+    if (!PmExamArray(arr, (int)size, layerOff, listOff, mode, player, px, py, out)) return 0;
+    out->container = (mode == 2) ? 0 : list;
+    out->list = list;
+    return 1;
+}
+
+// An array field rather than a `List<T>` field: length at +8, elements at +16.
+static int PmTryArray(unsigned long long arr, int layerOff, int listOff, int mode,
+                      unsigned long long player, float px, float py, PmCandidate* out)
+{
+    unsigned int len = 0;
+    if (!ReadU32(arr + 8, &len)) return 0;
+    if (!PmExamArray(arr, (int)len, layerOff, listOff, mode, player, px, py, out)) return 0;
+    out->list = arr;
+    return 1;
+}
+
+static void PmLogCandidate(const PmCandidate* c, int index)
+{
+    unsigned long long sample = 0;
+    unsigned long long smt = 0;
+    float sx = 0.0f;
+    float sy = 0.0f;
+    if (PmObjectMt(c->arr, NULL) && c->count > 0)
+    {
+        ReadField(c->arr + 16, &sample, 8);
+        PmObjectMt(sample, &smt);
+        PmReadPos(sample, &sx, &sy);
+    }
+    LogFmt("projfind cand n=%d layeroff=0x%x listoff=%d mode=%d count=%d "
+           "playeridx=%d playerpos=%d playerdist=%.2f posmatch=%d "
+           "arr=0x%llx elem0=0x%llx mt=0x%llx pos=(%.2f,%.2f)\n",
+           index, (unsigned)c->layerOff, c->listOff, c->mode, c->count,
+           c->playerIndex, c->playerPosOk, (double)c->playerDist, c->posMatch,
+           c->arr, sample, smt, (double)sx, (double)sy);
+}
+
+// Ranking: the strict witness beats the positional one, and a larger list beats a
+// smaller one only when the witnesses tie.
+static int PmBetter(const PmCandidate* a, const PmCandidate* b)
+{
+    int sa = (a->playerPosOk ? 8 : 0) + (a->playerIndex >= 0 ? 4 : 0) + (a->posMatch >= 0 ? 2 : 0);
+    int sb = (b->playerPosOk ? 8 : 0) + (b->playerIndex >= 0 ? 4 : 0) + (b->posMatch >= 0 ? 2 : 0);
+    if (sa != sb) return sa > sb;
+    return a->count > b->count;
+}
+
+// The one discovery pass.  Bounded (World's first 0x1000 bytes, a container's
+// first 0x200), so a wrong World pointer costs a scan and not a hang.
+static int PmDiscover(void)
+{
+    unsigned long long world;
+    unsigned long long player = 0;
+    unsigned long long playerMt = 0;
+    unsigned long long containers = 0;
+    float px = 0.0f;
+    float py = 0.0f;
+    int layerOff;
+    int listOff;
+    int found = 0;
+    int logged = 0;
+    PmCandidate best;
+    PmCandidate cand;
+
+    memset(&best, 0, sizeof best);
+    world = g_worldPtr ? g_worldPtr : g_pmWorldAddr;
+    if (world == 0)
+    {
+        if (!g_pmNoWorldLogged)
+        {
+            g_pmNoWorldLogged = 1;
+            Log("projfind waiting: no World pointer yet (the integrator detour has not run)\n");
+        }
+        return 0;
+    }
+    if (!PmObjectMt(world, NULL))
+    {
+        LogFmt("projfind World=0x%llx is not an object; image=[0x%llx,0x%llx)\n",
+               world, g_base, g_base + (g_imageSize ? g_imageSize : 0x10000000ull));
+        return 0;
+    }
+    if (!ReadField(world + g_playerOff, &player, 8) || !PmObjectMt(player, &playerMt))
+    {
+        LogFmt("projfind World=0x%llx has no object at +0x%llx (World->Player)\n",
+               world, (unsigned long long)g_playerOff);
+        return 0;
+    }
+    if (!PmReadPos(player, &px, &py))
+    {
+        LogFmt("projfind player=0x%llx position at +0x%llx is not plausible\n",
+               player, (unsigned long long)g_posXOff);
+        return 0;
+    }
+    // Prefer the client's own `Move` sample as the witness, so the candidate is
+    // validated against an independent observation. Before the first Move
+    // arrives the object's own position is all there is.
+    if (g_moveSeq > 0 && PmPlausibleCoord(g_playerX) && PmPlausibleCoord(g_playerY))
+    {
+        px = g_playerX;
+        py = g_playerY;
+    }
+
+    if (!g_pmDiscoverLogged)
+    {
+        g_pmDiscoverLogged = 1;
+        LogFmt("projfind start world=0x%llx player=0x%llx playermt=0x%llx "
+               "playerpos=(%.2f,%.2f) image=[0x%llx,0x%llx)\n",
+               world, player, playerMt, (double)px, (double)py,
+               g_base, g_base + (g_imageSize ? g_imageSize : 0x10000000ull));
+        PmDumpObject("player", player, 0x180);
+    }
+
+    for (layerOff = 8; layerOff < 0x1000; layerOff += 8)
+    {
+        unsigned long long container = 0;
+        if (!ReadField(world + (unsigned long long)layerOff, &container, 8)) continue;
+        if (!PmObjectMt(container, NULL)) continue;
+        containers++;
+
+        // Mode 2: the field IS the list.
+        if (PmTryList(container, layerOff, -1, 2, player, px, py, &cand))
+        {
+            if (logged < 8) { PmLogCandidate(&cand, logged); logged++; }
+            if (!found || PmBetter(&cand, &best)) { best = cand; found = 1; }
+
+        }
+
+        for (listOff = 8; listOff < 0x200; listOff += 8)
+        {
+            unsigned long long v = 0;
+            if (!ReadField(container + (unsigned long long)listOff, &v, 8)) continue;
+            if (!PmObjectMt(v, NULL)) continue;
+            if (PmTryList(v, layerOff, listOff, 0, player, px, py, &cand))
+            {
+                if (logged < 8) { PmLogCandidate(&cand, logged); logged++; }
+                if (!found || PmBetter(&cand, &best)) { best = cand; found = 1; }
+
+            }
+            if (PmTryArray(v, layerOff, listOff, 1, player, px, py, &cand))
+            {
+                if (logged < 8) { PmLogCandidate(&cand, logged); logged++; }
+                if (!found || PmBetter(&cand, &best)) { best = cand; found = 1; }
+
+            }
+        }
+    }
+
+    if (!found)
+    {
+        LogFmt("projfind none: world=0x%llx containers=%llu player=0x%llx playerscanned=1\n",
+               world, containers, player);
+        if (!g_pmWorldDumped)
+        {
+            // One dump of the World's own fields, so a failed discovery on a new
+            // build still says what is in there instead of only that it failed.
+            g_pmWorldDumped = 1;
+            PmDumpObject("world", world, 0x400);
+        }
+        return 0;
+    }
+
+    g_pmLayerFound = best.layerOff;
+    g_pmListFound = best.listOff;
+    g_pmModeFound = best.mode;
+    g_pmState = 2;
+    g_pmCount = best.count;
+    LogFmt("projfind FOUND layeroff=0x%x listoff=%d mode=%d count=%d playeridx=%d "
+           "playerpos=%d arr=0x%llx list=0x%llx\n",
+           (unsigned)best.layerOff, best.listOff, best.mode, best.count,
+           best.playerIndex, best.playerPosOk, best.arr, best.list);
+    return 1;
+}
+
+// Re-read the live child list.  The World and the layer can both be replaced
+// between frames (a zone change), so nothing here is cached across one.
+static int PmLocate(unsigned long long* arrOut, int* countOut)
+{
+    unsigned long long world = g_worldPtr ? g_worldPtr : g_pmWorldAddr;
+    unsigned long long container = 0;
+    unsigned long long list = 0;
+    unsigned long long arr = 0;
+    unsigned int size = 0;
+
+    if (world == 0 || g_pmLayerFound < 0) return 0;
+    if (g_pmModeFound == 2)
+    {
+        if (!ReadField(world + (unsigned long long)g_pmLayerFound, &list, 8)) return 0;
+        if (!PmObjectMt(list, NULL)) return 0;
+        if (!ReadField(list + 8, &arr, 8)) return 0;
+        if (!ReadU32(list + 16, &size)) return 0;
+    }
+    else
+    {
+        if (!ReadField(world + (unsigned long long)g_pmLayerFound, &container, 8)) return 0;
+        if (!PmObjectMt(container, NULL)) return 0;
+        if (g_pmModeFound == 1)
+        {
+            if (!ReadField(container + (unsigned long long)g_pmListFound, &arr, 8)) return 0;
+            if (!ReadU32(arr + 8, &size)) return 0;
+        }
+        else
+        {
+            if (!ReadField(container + (unsigned long long)g_pmListFound, &list, 8)) return 0;
+            if (!PmObjectMt(list, NULL)) return 0;
+            if (!ReadField(list + 8, &arr, 8)) return 0;
+            if (!ReadU32(list + 16, &size)) return 0;
+        }
+    }
+    if (!PmObjectMt(arr, NULL)) return 0;
+    if (size > 8192u) return 0;
+    *arrOut = arr;
+    *countOut = (int)size;
+    return 1;
+}
+
+// The last few spawn records, with their age, for the learning pass.
+static int PmRecentSpawns(unsigned long long nowQpc, ProjRec* out, int max)
+{
+    long long head;
+    int got = 0;
+    int i;
+    if (!g_proj) return 0;
+    head = g_proj->head;
+    for (i = 0; i < max && i < 32; i++)
+    {
+        long long slot = head - 1 - i;
+        ProjRec rec;
+        if (slot < 0) break;
+        memcpy(&rec, &g_proj->rec[(unsigned long long)slot % PROJ_RECORDS], sizeof rec);
+        if (rec.qpc == 0) break;
+        if (nowQpc > rec.qpc && (double)(nowQpc - rec.qpc) / g_qpf > 1.2) break;
+        out[got++] = rec;
+    }
+    return got;
+}
+
+static void PmVoteMt(unsigned long long mt, unsigned long long node,
+                     const ProjRec* spawn, float x, float y, float age, float dist)
+{
+    int i;
+    if (mt == 0) return;
+    for (i = 0; i < g_pmVoteUsed; i++)
+    {
+        if (g_pmVote[i].mt == mt)
+        {
+            g_pmVote[i].votes++;
+            break;
+        }
+    }
+    if (i == g_pmVoteUsed && g_pmVoteUsed < (int)(sizeof g_pmVote / sizeof g_pmVote[0]))
+    {
+        g_pmVote[g_pmVoteUsed].mt = mt;
+        g_pmVote[g_pmVoteUsed].votes = 1;
+        g_pmVoteUsed++;
+    }
+    g_pmVotes++;
+    if (g_pmVotes <= 16)
+    {
+        LogFmt("projvote mt=0x%llx node=0x%llx pos=(%.2f,%.2f) spawn=(%.2f,%.2f) "
+               "start=%d age=%.3f dist=%.2f vote=%lld\n",
+               mt, node, (double)x, (double)y, (double)spawn->x, (double)spawn->y,
+               spawn->startId, (double)age, (double)dist, g_pmVotes);
+    }
+    if (g_pmDump && g_pmDumps < 4 && g_pmVotes <= 4)
+    {
+        g_pmDumps++;
+        PmDumpObject("bullet", node, 0x180);
+    }
+}
+
+// If one MethodTable has a clear majority, that is the projectile filter.
+static void PmConsiderMt(void)
+{
+    int i;
+    int bestIdx = -1;
+    int total = 0;
+    for (i = 0; i < g_pmVoteUsed; i++)
+    {
+        total += g_pmVote[i].votes;
+        if (bestIdx < 0 || g_pmVote[i].votes > g_pmVote[bestIdx].votes) bestIdx = i;
+    }
+    if (bestIdx < 0 || total < 6) return;
+    if (g_pmVote[bestIdx].votes * 4 < total * 3) return;
+    g_pmMt = g_pmVote[bestIdx].mt;
+    if (g_pm)
+    {
+        g_pm->mt = (int)(g_pmMt & 0xFFFFFFFFull);
+    }
+    LogFmt("projfind mt=0x%llx LEARNED from %d/%d votes (of %d tables)\n",
+           g_pmMt, g_pmVote[bestIdx].votes, total, g_pmVoteUsed);
+}
+
+static void PmPublish(float playerX, float playerY)
+{
+    int i;
+    if (!g_pm) return;
+    InterlockedIncrement64(&g_pm->seq);
+    g_pm->count = g_pmCount;
+    g_pm->state = (int)g_pmState;
+    g_pm->mt = (int)(g_pmMt & 0xFFFFFFFFull);
+    g_pm->nodes = g_pmNodeCount;
+    g_pm->layeroff = g_pmLayerFound;
+    g_pm->listoff = g_pmListFound;
+    g_pm->listmode = g_pmModeFound;
+    g_pm->costUs = g_pmCostUs;
+    g_pm->maxCostUs = g_pmCostMax;
+    g_pm->spawnsSeen = g_pmSpawnsSeen;
+    g_pm->votes = g_pmVotes;
+    g_pm->frames = g_pmFrames;
+    g_pm->playerX = playerX;
+    g_pm->playerY = playerY;
+    for (i = 0; i < g_pmCount; i++) g_pm->rec[i] = g_pmRecs[i];
+    InterlockedIncrement64(&g_pm->seq);
+}
+
+// The local player's live position, straight from the same object graph.
+// Best effort: the walk still publishes if this read fails.
+static int PmReadPlayerPos(float* px, float* py)
+{
+    unsigned long long world = g_worldPtr ? g_worldPtr : g_pmWorldAddr;
+    unsigned long long player = 0;
+    if (world == 0) return 0;
+    if (!ReadField(world + g_playerOff, &player, 8)) return 0;
+    if (player == 0) return 0;
+    return PmReadPos(player, px, py);
+}
+
+static void PmWalk(unsigned long long nowQpc)
+{
+    unsigned long long arr = 0;
+    int count = 0;
+    int i;
+    int bullets = 0;
+    int nodeCount = 0;
+    int votesHere = 0;
+    int fault = 0;
+    int learning = (g_pmMt == 0);
+    ProjRec spawns[8];
+    int spawnCount = 0;
+    float px = 0.0f;
+    float py = 0.0f;
+
+    if (!PmLocate(&arr, &count)) return;
+    if (count > PM_MAX_NODES) count = PM_MAX_NODES;
+
+    if (learning) spawnCount = PmRecentSpawns(nowQpc, spawns, 8);
+    g_pmSpawnsSeen += spawnCount;
+
+    if (PmReadPlayerPos(&px, &py)) { /* best effort: published with the frame */ }
+
+    // The time between this walk and the previous one is the velocity's dt.
+    {
+        double dt = 0.0;
+        if (g_pmLastWalkQpc != 0 && nowQpc > g_pmLastWalkQpc)
+        {
+            dt = (double)(nowQpc - g_pmLastWalkQpc) / g_qpf;
+        }
+        g_pmWalkDtSec = (dt > 0.001 && dt < 0.5) ? (float)dt : 0.0f;
+    }
+    g_pmLastWalkQpc = nowQpc;
+
+    __try
+    {
+        for (i = 0; i < count; i++)
+        {
+            unsigned long long node = *(volatile unsigned long long*)
+                (arr + 16 + (unsigned long long)i * 8);
+            unsigned long long mt;
+            int isBullet;
+            int isNew;
+            float x = 0.0f;
+            float y = 0.0f;
+            int havePos = 0;
+
+            if (node < 0x10000ull || (node & 7ull) != 0) continue;
+            mt = *(volatile unsigned long long*)node;
+            mt &= ~7ull;
+            if (mt == 0 || !PmInImage(mt)) continue;
+
+            isBullet = (g_pmMt != 0 && mt == g_pmMt);
+            isNew = (PmPrevFind(node, NULL, NULL) < 0);
+
+            if (isBullet || (learning && isNew))
+            {
+                float nx = *(volatile float*)(node + g_posXOff);
+                float ny = *(volatile float*)(node + g_posXOff + 4);
+                if (PmPlausibleCoord(nx) && PmPlausibleCoord(ny))
+                {
+                    x = nx;
+                    y = ny;
+                    havePos = 1;
+                }
+            }
+
+            if (isBullet && havePos && bullets < g_pmMax && bullets < PM_MAX_REC)
+            {
+                float ox = 0.0f;
+                float oy = 0.0f;
+                float vx = 0.0f;
+                float vy = 0.0f;
+                if (PmPrevFind(node, &ox, &oy) >= 0 && g_pmWalkDtSec > 0.0f)
+                {
+                    float ddx = x - ox;
+                    float ddy = y - oy;
+                    float moveDist = (float)sqrt((double)(ddx * ddx + ddy * ddy));
+                    // A bullet moves a fraction of a unit per frame; a "delta"
+                    // larger than this is not motion but a stale or recycled
+                    // previous entry, so the velocity stays unknown for one frame
+                    // rather than claiming 9000 u/s.
+                    if (moveDist < 4.0f)
+                    {
+                        vx = ddx / g_pmWalkDtSec;
+                        vy = ddy / g_pmWalkDtSec;
+                        if (vx * vx + vy * vy > 3600.0f) { vx = 0.0f; vy = 0.0f; }
+                    }
+                }
+                g_pmRecs[bullets].x = x;
+                g_pmRecs[bullets].y = y;
+                g_pmRecs[bullets].vx = vx;
+                g_pmRecs[bullets].vy = vy;
+                g_pmRecs[bullets].mt = (int)(mt & 0xFFFFFFFFull);
+                g_pmRecs[bullets].flags = 0;
+                bullets++;
+            }
+
+            if (learning && isNew && havePos && spawnCount > 0 && votesHere < 8 &&
+                g_pmFrames > 0)
+            {
+                int s;
+                for (s = 0; s < spawnCount; s++)
+                {
+                    double age = (double)(nowQpc - spawns[s].qpc) / g_qpf;
+                    float dx = x - spawns[s].x;
+                    float dy = y - spawns[s].y;
+                    float dist = (float)sqrt((double)(dx * dx + dy * dy));
+                    // A newly seen node near a recent spawn is a bullet.  The
+                    // tolerance grows with the spawn's age because the node may
+                    // have been observed a frame or two after the packet, and a
+                    // 12 u/s bullet covers 0.2 u in one 60 Hz frame.
+                    float tol = 1.5f + 14.0f * (float)age;
+                    if (age >= 0.0 && age < 1.5 && dist <= tol)
+                    {
+                        PmVoteMt(mt, node, &spawns[s], x, y, (float)age, dist);
+                        votesHere++;
+                        break;
+                    }
+                }
+            }
+
+            if (nodeCount < PM_MAX_NODES)
+            {
+                g_pmNodeCur[nodeCount] = node;
+                g_pmNodeX[nodeCount] = x;
+                g_pmNodeY[nodeCount] = y;
+                nodeCount++;
+            }
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        fault = 1;
+    }
+
+    if (fault)
+    {
+        g_pmFaults++;
+        if (g_pmFaults <= 3)
+        {
+            LogFmt("projwalk fault #%d count=%d arr=0x%llx (read aborted, nothing published)\n",
+                   g_pmFaults, count, arr);
+        }
+        return;
+    }
+
+    // The current node set becomes the previous one for the next frame.
+    PmPrevClear();
+    for (i = 0; i < nodeCount; i++)
+    {
+        PmPrevInsert(g_pmNodeCur[i], g_pmNodeX[i], g_pmNodeY[i]);
+    }
+    g_pmNodeCount = nodeCount;
+    g_pmCount = bullets;
+    g_pmFrames++;
+
+    if (learning) PmConsiderMt();
+    PmPublish(px, py);
+    if (bullets > 0 && !g_pmBulletsLogged &&
+        (g_pmRecs[0].vx != 0.0f || g_pmRecs[0].vy != 0.0f))
+    {
+        g_pmBulletsLogged = 1;
+        LogFmt("projmem bullets n=%d first=(%.3f,%.3f) vel=(%.2f,%.2f) mt=0x%llx\n",
+               bullets, (double)g_pmRecs[0].x, (double)g_pmRecs[0].y,
+               (double)g_pmRecs[0].vx, (double)g_pmRecs[0].vy,
+               g_pmMt);
+    }
+}
+
+// The frame-anchor entry point.  Rate-limited by `projstride`; a discovery
+// attempt is rate-limited to once every 30 walks so a wrong World pointer does
+// not turn the frame hook into a scanner.
+static int g_pmWalkTicks = 0;
+
+static void ProjMemFrame(void)
+{
+    LARGE_INTEGER t0;
+    LARGE_INTEGER t1;
+    unsigned long long now;
+    unsigned long long freq;
+
+    if (!g_pmWant) return;
+    if (g_pmStride > 1 && ((unsigned long long)(g_pmWalkTicks++) % g_pmStride) != 0) return;
+
+    QueryPerformanceCounter(&t0);
+    now = (unsigned long long)t0.QuadPart;
+    freq = (unsigned long long)(g_qpf > 0.0 ? g_qpf : 1.0);
+
+    if (g_pmState != 2)
+    {
+        g_pmAttempts++;
+        if (g_pmAttempts == 1 || (g_pmAttempts % 30) == 0)
+        {
+            if (g_pmDiscoverTries < 20)
+            {
+                g_pmDiscoverTries++;
+                if (!PmDiscover())
+                {
+                    g_pmState = 1;
+                    if (strcmp(g_pmWhy, "discovering") != 0)
+                    {
+                        strcpy_s(g_pmWhy, sizeof g_pmWhy, "discovering");
+                        Log("projmem: discovering the game-object layer\n");
+                    }
+                }
+            }
+            else if (!g_pmGiveUpLogged)
+            {
+                g_pmGiveUpLogged = 1;
+                g_pmState = 3;
+                Log("projmem: 20 discovery attempts found no layer; the walk is off "
+                    "(see the projfind lines and the world dump above)\n");
+            }
+        }
+    }
+
+    if (g_pmState == 2)
+    {
+        PmWalk(now);
+    }
+
+    QueryPerformanceCounter(&t1);
+    g_pmCostUs = (long long)(((unsigned long long)t1.QuadPart - now) * 1000000ull / freq);
+    if (g_pmCostUs > g_pmCostMax) g_pmCostMax = g_pmCostUs;
 }
 
 // The radian values the WASD key vectors produce.  Angle.Normalize wraps into
@@ -2846,6 +3816,15 @@ static void IntegratorDetour(void* world, float logicDt, float frameDt)
         }
     }
     if (g_integratorOrig) g_integratorOrig(world, logicDt, frameDt);
+
+    // The memory walk runs here, on the client's own logic tick, because this is
+    // the one anchor that always runs in a world and always has `World*` in hand.
+    // The frame site is the fallback for a run whose integrator hook failed; the
+    // guard keeps a tick from being walked twice when both are live.
+    if (g_hookState == 1)
+    {
+        ProjMemFrame();
+    }
 }
 
 // Called at the frame anchor.  While cmdCall is positive, one explicit integrator
@@ -2928,6 +3907,14 @@ static DWORD WINAPI WriterThread(LPVOID param)
 
     g_main = GetModuleHandleA(NULL);
     g_base = (unsigned long long)g_main;
+    {
+        // The MethodTable plausibility bound needs the image's own size, not a guess.
+        MODULEINFO mi;
+        if (g_main && GetModuleInformation(GetCurrentProcess(), g_main, &mi, sizeof mi))
+        {
+            g_imageSize = (unsigned long long)mi.SizeOfImage;
+        }
+    }
 
     HookModuleIat(g_main);
     InstallIntegratorHook();
@@ -3167,6 +4154,37 @@ static void Start(void)
     g_discoverDelayMs = CfgU64(ini, "discoverdelayms", "DRELAY_STATE_DISCOVERDELAYMS", 3000);
     g_focusGuard      = (int)CfgU64(ini, "focusguard", "DRELAY_STATE_FOCUSGUARD", 1);
     g_logSpawns       = (int)CfgU64(ini, "spawnlog", "DRELAY_STATE_SPAWNLOG", 0);
+    // The live projectile read (projmem).  `layeroff`/`listoff`/`listmode` pin a
+    // discovery result so a later run skips the scan; `worldaddr` is the offline
+    // host's seam for a fabricated object graph.
+    g_pmWant          = (int)CfgU64(ini, "projmem", "DRELAY_STATE_PROJMEM", 0);
+    g_pmFind          = (int)CfgU64(ini, "projfind", "DRELAY_STATE_PROJFIND", 1);
+    g_pmLayerOff      = CfgU64(ini, "layeroff", "DRELAY_STATE_LAYEROFF", 0);
+    g_pmListOff       = (long long)CfgU64(ini, "listoff", "DRELAY_STATE_LISTOFF", 0xFFFFFFFFull);
+    g_pmListMode      = (int)CfgU64(ini, "listmode", "DRELAY_STATE_LISTMODE", 0);
+    g_pmMtWanted      = CfgU64(ini, "projmt", "DRELAY_STATE_PROJMT", 0);
+    g_pmWorldAddr     = CfgU64(ini, "worldaddr", "DRELAY_STATE_WORLDADDR", 0);
+    g_pmNodeXOff      = CfgU64(ini, "nodexoff", "DRELAY_STATE_NODEXOFF", 0);
+    g_pmMax           = (int)CfgU64(ini, "projmax", "DRELAY_STATE_PROJMAX", PM_MAX_REC);
+    g_pmStride        = CfgU64(ini, "projstride", "DRELAY_STATE_PROJSTRIDE", 1);
+    g_pmDump          = (int)CfgU64(ini, "projdump", "DRELAY_STATE_PROJDUMP", 0);
+    if (g_pmListOff == 0xFFFFFFFFll) g_pmListOff = -1;
+    if (g_pmMax <= 0 || g_pmMax > PM_MAX_REC) g_pmMax = PM_MAX_REC;
+    if (g_pmStride < 1) g_pmStride = 1;
+    if (g_pmMtWanted)
+    {
+        g_pmMt = g_pmMtWanted;
+    }
+    if (g_pmLayerOff)
+    {
+        // A pinned discovery result: skip the scan.
+        g_pmLayerFound = (int)g_pmLayerOff;
+        g_pmListFound = (int)g_pmListOff;
+        g_pmModeFound = g_pmListMode;
+        g_pmState = 2;
+        LogFmt("projmem: pinned layeroff=0x%llx listoff=%lld mode=%d mt=0x%llx\n",
+               g_pmLayerOff, g_pmListOff, g_pmListMode, g_pmMt);
+    }
     {
         char keyName[16];
         CfgStr(ini, "steerkey", "DRELAY_STATE_STEERKEY", keyName, sizeof keyName, "w");
@@ -3221,6 +4239,24 @@ static void Start(void)
         g_proj->pid = (unsigned int)GetCurrentProcessId();
     }
 
+    // The live projectile positions are a third mapping: a snapshot with a
+    // sequence counter, not an event ring, because the host wants "where are
+    // they now" every frame rather than a history.
+    g_pmMap = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0,
+                                 (DWORD)sizeof(PmShared), PM_NAME);
+    if (g_pmMap) g_pm = (PmShared*)MapViewOfFile(g_pmMap, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+    if (g_pm)
+    {
+        ZeroMemory(g_pm, sizeof(PmShared));
+        g_pm->magic = PM_MAGIC;
+        g_pm->version = PM_VERSION;
+        g_pm->pid = (unsigned int)GetCurrentProcessId();
+        g_pm->layeroff = -1;
+        g_pm->listoff = -1;
+        g_pm->listmode = 3;
+        g_pm->state = 0;
+    }
+
     RegisterSelfTid();
     AddVectoredExceptionHandler(1, ProbeVeh);
 
@@ -3265,6 +4301,8 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
         if (g_map) { CloseHandle(g_map); g_map = NULL; }
         if (g_proj) { UnmapViewOfFile(g_proj); g_proj = NULL; }
         if (g_projMap) { CloseHandle(g_projMap); g_projMap = NULL; }
+        if (g_pm) { UnmapViewOfFile(g_pm); g_pm = NULL; }
+        if (g_pmMap) { CloseHandle(g_pmMap); g_pmMap = NULL; }
     }
     return TRUE;
 }

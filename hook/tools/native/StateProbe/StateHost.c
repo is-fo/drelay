@@ -111,6 +111,173 @@ typedef struct
 
 static FakeInput g_fake;
 
+// ---------------------------------------------------------------------------
+//  A fabricated managed object graph, for the memory walk (`--world`).
+//
+//  The walk is the one part of the probe that needs the game's own objects, and
+//  its mechanism -- find the child list by finding the player in it, filter by
+//  MethodTable, read `Node.Position` -- is testable without the game by building
+//  the same shape here and pointing the probe at it with `worldaddr`.
+//
+//  The shape mimics the game: World.Player at +0x3E8, the game-object layer at
+//  +0x400, its `List<Node>` at +0x18, the list's items array, the player node and
+//  the bullets, each with its MethodTable in the first qword and its position at
+//  +0x14C.  The MethodTables are just addresses in this exe's image, which is
+//  what the probe's range test checks.
+// ---------------------------------------------------------------------------
+#define FAKE_PLAYEROFF 0x3E8
+#define FAKE_LAYEROFF  0x400
+#define FAKE_LISTOFF   0x18
+#define FAKE_NODEOFF   0x14C
+#define FAKE_MAXBULLETS 32
+
+// A MethodTable stand-in: the probe checks `u32 flags, u32 baseSize` at the MT,
+// so the fabricated ones must look like a real MethodTable, not zeroed memory.
+typedef struct
+{
+    unsigned int flags;
+    unsigned int baseSize;
+    unsigned long long related;
+    unsigned long long pad[4];
+} FakeMt;
+
+static FakeMt g_mtWorld      = { 0x50000000u, 0x40u, 0 };
+static FakeMt g_mtLayer      = { 0x50000000u, 0x60u, 0 };
+static FakeMt g_mtList       = { 0x50000000u, 0x20u, 0 };
+static FakeMt g_mtArray      = { 0x50000000u, 0x18u, 0 };
+static FakeMt g_mtPlayer     = { 0x50000000u, 0x200u, 0 };
+static FakeMt g_mtProjectile = { 0x50000000u, 0x180u, 0 };
+
+typedef struct
+{
+    unsigned long long mt;                 // +0: the MethodTable pointer
+    unsigned char pad[FAKE_NODEOFF - 8];   // +8 .. +0x14B
+    float x, y;                            // +0x14C: Node.Position
+    unsigned char tail[64];
+    float vx, vy;                          // the host moves it, the probe only reads
+} FakeNode;
+
+typedef struct
+{
+    unsigned long long mt;
+    void* items;                           // +8
+    int size;                              // +0x10
+    int version;                           // +0x14
+} FakeList;
+
+typedef struct
+{
+    unsigned long long mt;
+    int len;                               // +8
+    int pad;                               // +12
+    void* elem[FAKE_MAXBULLETS + 1];       // +16
+} FakeArray;
+
+typedef struct
+{
+    unsigned long long mt;
+    unsigned char pad[FAKE_LISTOFF - 8];
+    void* list;                            // +0x18: Node._children
+    unsigned char tail[64];
+} FakeLayer;
+
+typedef struct
+{
+    unsigned long long mt;
+    unsigned char pad0[FAKE_PLAYEROFF - 8];
+    void* player;                          // +0x3E8: World.Player
+    unsigned char pad1[FAKE_LAYEROFF - FAKE_PLAYEROFF - 8];
+    void* layer;                           // +0x400: World.GameObjectLayer
+} FakeWorld;
+
+static FakeWorld g_world;
+static FakeLayer g_layer;
+static FakeList  g_list;
+static FakeArray g_array;
+static FakeNode  g_playerNode;
+static FakeNode  g_dummyNode;    /* stands in for World.Player when SH_NOPLAYER=1 */
+static FakeNode  g_bullets[FAKE_MAXBULLETS];
+static volatile LONG g_bulletCount;
+static volatile float g_spawnX = 117.8510f;   /* the captured spawn's position */
+static volatile float g_spawnY = 116.1129f;
+
+static void InitFakeWorld(void)
+{
+    int i;
+    g_world.mt = (unsigned long long)(ULONG_PTR)&g_mtWorld;
+    g_world.player = &g_playerNode;
+    g_world.layer = &g_layer;
+
+    g_layer.mt = (unsigned long long)(ULONG_PTR)&g_mtLayer;
+    g_layer.list = &g_list;
+
+    g_list.mt = (unsigned long long)(ULONG_PTR)&g_mtList;
+    g_list.items = &g_array;
+    g_list.size = 1;
+    g_list.version = 0;
+
+    g_array.mt = (unsigned long long)(ULONG_PTR)&g_mtArray;
+    g_array.len = 1;
+    g_array.elem[0] = &g_playerNode;
+
+    g_playerNode.mt = (unsigned long long)(ULONG_PTR)&g_mtPlayer;
+    g_playerNode.x = g_fake.x;
+    g_playerNode.y = g_fake.y;
+
+    // A second, valid-looking node that is NOT in the layer. Pointing
+    // World.Player at it emulates the build where the player offset is wrong:
+    // discovery must then fall back to the position witness.
+    g_dummyNode.mt = (unsigned long long)(ULONG_PTR)&g_mtPlayer;
+    g_dummyNode.x = 999.0f;
+    g_dummyNode.y = 999.0f;
+    {
+        char noplayer[16];
+        if (GetEnvironmentVariableA("SH_NOPLAYER", noplayer, sizeof noplayer) > 0 &&
+            noplayer[0] == '1')
+        {
+            g_world.player = &g_dummyNode;
+        }
+    }
+
+    for (i = 0; i < FAKE_MAXBULLETS; i++)
+    {
+        g_bullets[i].mt = (unsigned long long)(ULONG_PTR)&g_mtProjectile;
+        g_bullets[i].x = -1000.0f;
+        g_bullets[i].y = -1000.0f;
+        g_bullets[i].vx = 0.0f;
+        g_bullets[i].vy = 0.0f;
+    }
+}
+
+// One new bullet at the position the right side of the socket just announced:
+// that is exactly the correlation the probe's learning pass looks for.
+static void FakeAddBullet(void)
+{
+    LONG n = g_bulletCount;
+    if (n >= FAKE_MAXBULLETS) return;
+    g_bullets[n].x = g_spawnX;
+    g_bullets[n].y = g_spawnY;
+    g_bullets[n].vx = 8.0f;
+    g_bullets[n].vy = 3.0f;
+    g_array.elem[n + 1] = &g_bullets[n];
+    g_array.len = (int)n + 2;
+    g_list.size = (int)n + 2;
+    InterlockedIncrement(&g_bulletCount);
+}
+
+static void FakeStep(float dt)
+{
+    LONG n = g_bulletCount;
+    LONG i;
+    for (i = 0; i < n; i++)
+    {
+        g_bullets[i].x += g_bullets[i].vx * dt;
+        g_bullets[i].y += g_bullets[i].vy * dt;
+    }
+    g_playerNode.x = g_fake.x;
+    g_playerNode.y = g_fake.y;
+}
+
 // The phase driver: the host owns time in the synthetic mode, so the probe's
 // scan does not depend on foreground focus or SendInput.
 __declspec(dllexport) volatile LONG g_phaseCell;
@@ -344,12 +511,34 @@ static DWORD WINAPI WireThread(LPVOID param)
     return 0;
 }
 
+static int g_worldMode = 0;
+
 static DWORD WINAPI FrameThread(LPVOID param)
 {
+    int ticks = 0;
+    unsigned long long last = 0;
     (void)param;
     while (g_run)
     {
+        LARGE_INTEGER now;
+        float dt = 0.005f;
+        QueryPerformanceCounter(&now);
+        if (last && now.QuadPart > (LONGLONG)last)
+        {
+            LARGE_INTEGER f;
+            QueryPerformanceFrequency(&f);
+            dt = (float)((double)(now.QuadPart - (LONGLONG)last) / (double)f.QuadPart);
+            if (dt < 0.0005f || dt > 0.2f) dt = 0.005f;
+        }
+        last = (unsigned long long)now.QuadPart;
+        /* The probe's memory walk runs inside this QPC call, on this thread. */
         HostFrameTick();
+        if (g_worldMode)
+        {
+            FakeStep(dt);
+            /* one new bullet every ~0.4 s, at the position the wire announced */
+            if ((++ticks % 80) == 0) FakeAddBullet();
+        }
         Sleep(5);
     }
     return 0;
@@ -398,6 +587,7 @@ int main(int argc, char** argv)
     char logPath[MAX_PATH];
     char dllPath[MAX_PATH];
     int synth;
+    int world;
     SOCKET client = INVALID_SOCKET;
     HANDLE frameThread = NULL;
     HANDLE wireThread = NULL;
@@ -418,13 +608,14 @@ int main(int argc, char** argv)
     }
     if (argc < 4)
     {
-        printf("usage: StateHost.exe --synth|--wire <DrelayState.dll> <log> [seconds]\n");
+        printf("usage: StateHost.exe --synth|--wire|--world <DrelayState.dll> <log> [seconds]\n");
         return 1;
     }
     synth = (strcmp(argv[1], "--synth") == 0);
-    if (!synth && strcmp(argv[1], "--wire") != 0)
+    world = (strcmp(argv[1], "--world") == 0);
+    if (!synth && !world && strcmp(argv[1], "--wire") != 0)
     {
-        printf("usage: StateHost.exe --synth|--wire <DrelayState.dll> <log> [seconds]\n");
+        printf("usage: StateHost.exe --synth|--wire|--world <DrelayState.dll> <log> [seconds]\n");
         return 1;
     }
     strcpy_s(dllPath, sizeof dllPath, argv[2]);
@@ -458,6 +649,19 @@ int main(int argc, char** argv)
         SetEnvU64("DRELAY_STATE_SYNTHETICPHASERVA", RvaOfPtr((const void*)(ULONG_PTR)&g_phaseCell));
         SetEnvU64("DRELAY_STATE_SCANLO", (unsigned long long)&g_fake);
         SetEnvU64("DRELAY_STATE_SCANHI", (unsigned long long)&g_fake + sizeof g_fake);
+    }
+    else if (world)
+    {
+        // The memory walk against a fabricated object graph. No discovery scan:
+        // the probe is pointed at the world it must read.
+        InitFakeWorld();
+        g_worldMode = 1;
+        SetEnvironmentVariableA("DRELAY_STATE_DISCOVER", "0");
+        SetEnvU64("DRELAY_STATE_WORLDADDR", (unsigned long long)(ULONG_PTR)&g_world);
+        SetEnvironmentVariableA("DRELAY_STATE_PROJMEM", "1");
+        SetEnvironmentVariableA("DRELAY_STATE_PROJFIND", "1");
+        SetEnvironmentVariableA("DRELAY_STATE_PROJDUMP", "1");
+        SetEnvironmentVariableA("DRELAY_STATE_PROJSTRIDE", "1");
     }
     else
     {

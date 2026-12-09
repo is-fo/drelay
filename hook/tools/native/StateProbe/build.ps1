@@ -1,4 +1,4 @@
-﻿# build.ps1 -- builds DrelayState.dll and its offline host.
+# build.ps1 -- builds DrelayState.dll and its offline host.
 #
 # Same toolchain discovery and warning bar as ../Gate1Probe/build.ps1: this code
 # runs inside the game, so /W4 /WX is not negotiable.
@@ -88,7 +88,7 @@ foreach ($src in @('buffer.c', 'hook.c', 'trampoline.c', 'hde64.c')) {
 Invoke-Cl ('cl ' + $common + ' /LD /Fe:"' + $binSlash + 'DrelayState.dll" ' +
            '/Fo:"' + $objSlash + 'state.obj" /Fd:"' + $objSlash + 'state.pdb" ' +
            '/I"' + $mhSlash + '/include" ' +
-           '"' + $hereSlash + 'StateProbe.cpp" ' + ($mhObjs -join ' ') + ' user32.lib ' +
+           '"' + $hereSlash + 'StateProbe.cpp" ' + ($mhObjs -join ' ') + ' user32.lib psapi.lib ' +
            '/link /MAP:"' + $objSlash + 'DrelayState.map"') 'probe'
 
 Invoke-Cl ('cl ' + $common + ' /Fe:"' + $binSlash + 'StateHost.exe" ' +

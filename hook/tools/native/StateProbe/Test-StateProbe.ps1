@@ -88,6 +88,49 @@ Check 'the scan finds the Moving byte (10 bytes before MoveAngle)' ($found -and 
 Check 'every IAT slot is restored on unload' (($text | Select-String -SimpleMatch 'every slot restored').Count -eq 1)
 Check 'no discovery failure is reported' (($text | Select-String -SimpleMatch 'discover failed').Count -eq 0)
 
+# ---------------------------------------------------------------------------
+# The projectile memory walk, against a fabricated object graph the host owns.
+# This is the mechanism the game run uses: find the layer by finding the player
+# in it, learn the Projectile MethodTable from wire spawns, publish positions.
+# ---------------------------------------------------------------------------
+Write-Host "`nprojectile memory walk, fabricated world:`n"
+$worldLog = Join-Path $outDir 'world.log'
+if (Test-Path -LiteralPath $worldLog) { Remove-Item -LiteralPath $worldLog -Force }
+$w = Start-Process -FilePath $hostExe -ArgumentList @('--world', $dll, $worldLog, '10') -PassThru -Wait -NoNewWindow
+$wt = if (Test-Path -LiteralPath $worldLog) { Get-Content -LiteralPath $worldLog } else { @() }
+
+Check 'the world host exits 0 (no fault, clean unload)' ($w.ExitCode -eq 0) "exit $($w.ExitCode)"
+$found = $wt | Select-String -Pattern 'projfind FOUND layeroff=0x([0-9a-f]+) listoff=(-?\d+) mode=(\d+)' | Select-Object -Last 1
+Check 'the layer is found from World, by the player in the child list' ($null -ne $found) $(if ($found) { $found.Line.Trim() } else { '' })
+Check 'the discovered layer offset is the one the host fabricated (0x400)' ($found -and [convert]::ToInt64($found.Matches[0].Groups[1].Value, 16) -eq 0x400)
+Check 'the discovered children offset is the fabricated 0x18 (24)' ($found -and [int]$found.Matches[0].Groups[2].Value -eq 24)
+Check 'the player is found at its index in the child list' (($wt | Select-String -Pattern 'playeridx=0 playerpos=1').Count -gt 0)
+
+$learn = $wt | Select-String -Pattern 'projfind mt=0x([0-9a-f]+) LEARNED from (\d+)/(\d+) votes' | Select-Object -Last 1
+Check 'the Projectile MethodTable is learned from wire spawns' ($null -ne $learn) $(if ($learn) { $learn.Line.Trim() } else { '' })
+
+$bul = $wt | Select-String -Pattern 'projmem bullets n=(\d+) first=\(([-0-9.]+),([-0-9.]+)\) vel=\(([-0-9.]+),([-0-9.]+)\)'
+Check 'a live bullet is published with its position' ($null -ne $bul) $(if ($bul) { $bul.Line.Trim() } else { '' })
+Check 'the measured velocity matches the host''s 8,3 u/s bullet' `
+    ($bul -and [math]::Abs([double]$bul.Matches[0].Groups[4].Value - 8) -lt 1 -and `
+             [math]::Abs([double]$bul.Matches[0].Groups[5].Value - 3) -lt 1) `
+    $(if ($bul) { "vel=($($bul.Matches[0].Groups[4].Value),$($bul.Matches[0].Groups[5].Value))" } else { '' })
+Check 'the walk is armed (state=2) and publishes a non-zero count' `
+    (($wt | Select-String -Pattern 'projmem state=2 mt=0x[0-9a-f]+ count=[1-9]').Count -gt 0)
+
+# The fallback: World.Player points at an object that is not in the layer, which
+# is what a wrong player offset looks like. The position witness must find it.
+Write-Host "`nprojectile memory walk, wrong World.Player offset:`n"
+$npLog = Join-Path $outDir 'world-noplayer.log'
+if (Test-Path -LiteralPath $npLog) { Remove-Item -LiteralPath $npLog -Force }
+$env:SH_NOPLAYER = '1'
+$np = Start-Process -FilePath $hostExe -ArgumentList @('--world', $dll, $npLog, '8') -PassThru -Wait -NoNewWindow
+Remove-Item Env:\SH_NOPLAYER -ErrorAction SilentlyContinue
+$npt = if (Test-Path -LiteralPath $npLog) { Get-Content -LiteralPath $npLog } else { @() }
+$npFound = $npt | Select-String -Pattern 'projfind FOUND .*playeridx=-1' | Select-Object -Last 1
+Check 'the layer is still found when World.Player is not in it' ($null -ne $npFound) $(if ($npFound) { $npFound.Line.Trim() } else { '' })
+Check 'that fallback used the position witness (posmatch>=0)' (($npt | Select-String -Pattern 'posmatch=[0-9]+').Count -gt 0)
+
 Write-Host ""
 if ($failed -eq 0) {
     Write-Host "PASS  0 failed" -ForegroundColor Green
