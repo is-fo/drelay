@@ -114,6 +114,12 @@ anchor rule without `ProjDesc`. Specifics that are decisions, not details:
 - **`HitsPlayer = true`** for every bullet of the learned class: the memory walk cannot read the
   node's own flag yet. That over-approximates danger (the safe direction) and is the same
   assumption `ThreatBook` makes; it will be retired when the ownership booleans are derived.
+- **`Damage = 0`**, and this one has a real consequence: the solver's preventive escape fires
+  only when `ProjectedUnavoidableDamage > health * LethalFraction` (`DodgeSolver.cs:1490-1499`),
+  so a memory-sourced threat set can never trigger `Escape` — the dodge will still try to move
+  out of a burst it cannot outrun. The wire record still carries per-spawn `Damage`; joining a
+  live bullet to its spawn (or reading the node's own damage field) is what restores the gate.
+  This is the strongest argument for the probe-side ownership/damage read in §5.
 - Cull and cap reuse the host's own knobs (`--cull`, `--max-threats`), the nearest live
   position wins, and samples freeze past `--lifetime` like the wire model.
 
@@ -200,6 +206,10 @@ that shape, not a single sample), `threats` tracking `count` (minus cull/cap), a
 6. A bullet is published at a position that is not where the client draws it → the position
    offset (`+0x148`) or the node serial (`+0xD0`) moved in a new build; `objdump bullet-first`
    is the input, and `projmem pinned layer ... did not verify` would have said so first.
+7. The character dies on a frame that decided `Move` → look for `Escape` in the log: a
+   memory-sourced threat set cannot trigger it (`Damage = 0`, §2.2), so a lethal unavoidable
+   burst reads as an ordinary move. Re-running the same fight with `--source ring` is the A/B
+   that separates "the sensor's damage is missing" from "the move was wrong".
 
 ## 4. The code, in one paragraph
 
@@ -217,7 +227,8 @@ and remains the wire model.
 
 1. **A live dodge from memory.** §3 is the run; nothing else changes until it exists. The
    remaining integration risk is not the solver (unchanged) but the sensor's assumptions above:
-   the one-walk frozen state, `HitsPlayer = true`, and the zone key.
+   the one-walk frozen state, `HitsPlayer = true`, `Damage = 0` (the escape gate cannot fire —
+   §2.2), and the zone key.
 2. **Zone coverage of the learning pass.** Run 10 refines rather than closes it: a zone with
    5-15 u announcements is refused (safe, blind), the fighting zone learned. `listoff=392`
    (`_dynamicList`) remains the untried lever for a *fighting* zone that refuses.
