@@ -273,7 +273,7 @@ gate that rejected them (`prevmiss`, `jumps`, `dtzero`, `same`).
 ## Offline test
 
 ```powershell
-.\Test-StateProbe.ps1     # 31 checks: framing, parsers (Move/HealthUpdate/Projectiles),
+.\Test-StateProbe.ps1     # 55 checks: framing, parsers (Move/HealthUpdate/Projectiles),
                           # frame band, four-phase scan, Moving-byte offset, slot restore,
                           # and the projectile memory walk against a fabricated world.
 ```
