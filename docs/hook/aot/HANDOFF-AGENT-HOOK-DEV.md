@@ -854,9 +854,11 @@ PowerShell re-implementation would have been a second solver that agrees until i
 |---|---|
 | **`hook/tools/DodgeHost`** — a net8 console host that compiles `DodgeSnapshot.cs`, `DodgeSolver.cs` and `PathPlanner.cs` by relative path, exactly as `hook/tools/SolverHarness` does | builds clean, 0 warnings |
 | **the state seam is read, not re-derived** — `drelayState` and `drelayProjectiles` by the offsets `StateProbe.cpp` pins | `DodgeHost read` against a block built with the C++ layout, one spawn, decides `Move OverrideUnsafe heading=1.5708` |
-| **the spawn ring becomes trajectories** — age-anchored from `ProjRec.qpc`, fan-expanded per `amount`/`angleGap`, straight line at the measured speed, frozen past `--lifetime` | 13 selftest checks; one fan expanded 5 ways |
+| **the spawn ring becomes trajectories** — age-anchored from `ProjRec.qpc`, fan-expanded per `amount`/`angleGap`, straight line at the measured speed, frozen past `--lifetime` | 13 of the 16 selftest checks; one fan expanded 5 ways |
 | **the live loop is the production loop** — 50 Hz, stale guard, publish/release, release in `finally` and on Ctrl+C | `DodgeHost sim` (in-process synthetic probe): 151 frames, ~38 `Move`, `steerAtEnd=False`, heading +90° |
 | **operator surface** — `hook/tools/agent/Dodge-Live.ps1` (`-Read`, `-DryRun`, `-Stop`, evidence dir + `dodge.log`) | parses under 5.1 **and** 7; a `-DryRun` against a synthetic seam decided `Move` on 38 of 51 frames and wrote nothing |
+| **one command for a live session** — `Start-DodgeRun.ps1`: fresh probe ini, launch → world → inject, wait for the integrator hook, pause for a dungeon, then hand over | live path rehearsed but **the first real run exposed a liveness bug** (next row) |
+| **the first real run (2026-12-09, 01:42)** — the blocks were read in place, the host commanded the client, then falsely aborted itself | 25 `Move` decisions, probe `drivewrites=25`, player moved ~2.9 u; then 200 `Degraded` and exit 5 while the probe was healthy — see trap 3 |
 
 **The model, stated where it is made.** `ThreatBook.cs` turns one `ProjRec` into `amount`
 straight-line trajectories:
@@ -874,7 +876,7 @@ not on the wire's `0x56` either; `--ignore-owner` is the exclusion hole until a 
 is published. `Escape` and `Degraded` release `cmdSteer` instead of commanding a heading: this
 probe has no `RequestEscape`, and a stale snapshot must not read as a clear frame.
 
-**Two traps this session paid for, so the next one does not:**
+**Three traps this session paid for, so the next one does not:**
 
 1. **`ProjRec.qpc` is time since boot; a host that starts its stopwatch at process start gets
    every age negative.** `DodgeLoop.NowSeconds` is absolute QPC seconds, `RelSeconds` is the
@@ -884,6 +886,17 @@ probe has no `RequestEscape`, and a stale snapshot must not read as a clear fram
    section for read but not for write**; `dotnet DodgeHost.dll` runs the same code without
    that restriction, and the apphost remains for an operator shell. This is a harness fact, not
    a client fact -- the operator's Windows PowerShell 5.1 writes `cmdSteer` today.
+3. **`Shared.frames` IS NOT A LIVENESS COUNTER, AND THE FIRST LIVE RUN DIED OF IT.** The
+   probe's writer resets its per-window `g_frames` inside `Snapshot()` and only then calls
+   `Publish()`, so a healthy client publishes `frames = 0` forever. The host read it, saw it
+   never change, reported `Degraded` from t=2.0 and exited 5 at t=6.0 -- on the first live run,
+   while the probe log went on reporting 59 frames/s and the dodge had already written 25
+   headings. `Liveness.cs` now watches the monotonic counters instead (`moveSeq`, `sendFrames`,
+   `recvFrames`), with the exact frozen-vs-advancing pattern as three selftest checks. The
+   same run also showed the click path's stale-type trap: a session that had loaded an older
+   `GamePilot` class took the idempotence guard's "already exists" branch and then called a
+   method the old type did not have; the classes are now uniquely named (`DrelayGamePilot`,
+   `DrelayClientRect`).
 
 **Commands:**
 
@@ -894,7 +907,7 @@ probe has no `RequestEscape`, and a stale snapshot must not read as a clear fram
 # attach to a client that already has the probe
 .\hook\tools\agent\Start-DodgeRun.ps1 -NoLaunch -Seconds 900
 
-# the host's own checks (13/13 selftest, then 10 harness checks over sim and read)
+# the host's own checks (16/16 selftest, then 10 harness checks over sim and read)
 .\hook\tools\DodgeHost\Test-DodgeHost.ps1
 
 # against a live injected probe
@@ -913,13 +926,16 @@ live-path rehearsal (a synthetic seam created by the harness, the host run throu
 host exited. What remains unproven is the real client: the probe's blocks and the integrator,
 which the first `Start-DodgeRun.ps1` establishes.
 
-**Not done, and the honest next step:** no live dodge run has happened. The host has never
-commanded the real client; the first `Start-DodgeRun.ps1` run is the evidence that the two blocks are read
-correctly in place, that `hookState 1` means the integrator applies the heading, and that the
-release leaves nothing held. Then the dungeon A/B (§5.4: `ProjHit` per minute, HP drops) is
-what can judge the straight-line model at all. The next decoders, in value order, are the
-`Update` (0x01) object table (bodies for rule 7 and a local object id for own-shot exclusion)
-and the `AoeProjectile` tail.
+**Not done, and the honest next step:** the real client has been commanded exactly once, and
+only for 0.5 s of `Move` frames before the liveness bug stopped the run. What that run does
+establish is the part no offline check could: the two blocks are read correctly in place, the
+host's `cmdAngle`/`cmdSteer` reached the integrator (`drivewrites=25`), and the character
+moved (about 2.9 units). What it does **not** establish is a dodge in a fight: it ran in the
+Nexus, at 96 capped threats, and took 100 damage before the false abort. The next run should
+be the same `Start-DodgeRun.ps1`, this time in a dungeon; then the A/B of §5.4 (`ProjHit` per
+minute, HP drops) is what can judge the straight-line model at all. The next decoders, in
+value order, are the `Update` (0x01) object table (bodies for rule 7 and a local object id for
+own-shot exclusion) and the `AoeProjectile` tail.
 
 **One recovery the operator must know:** the release covers exceptions, the stale-probe abort
 and Ctrl+C, but not a host killed outright. If `cmdSteer` is ever left set, run

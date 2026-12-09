@@ -285,7 +285,8 @@ the thing a crash actually kills: the game's process, not the host's.
 | `ThreatBook.cs` | spawn records -> age-anchored, fan-expanded, straight-line `Trajectory`s at the measured speed |
 | `DodgeLoop.cs` | the 50 Hz loop: read, decide, publish `cmdAngle`/`cmdSteer`, release in `finally` and on Ctrl+C |
 | `SyntheticProbe.cs` | `sim`: the production loop against an in-process probe, which is how the publish/release path is checked without a game |
-| `Selftest.cs` | 13 offline checks on the adapter and the real solver |
+| `Liveness.cs` | "is the probe still publishing?" from the monotonic counters (`moveSeq`, wire send/recv), because `Shared.frames` is reset before it is published |
+| `Selftest.cs` | 16 offline checks on the adapter and the real solver |
 | `Test-DodgeHost.ps1` | build + selftest + sim + a real-offset `read` |
 | `hook/tools/agent/Dodge-Live.ps1` | `-Read`, `-DryRun`, `-Stop`; evidence directory and `dodge.log` |
 
@@ -315,11 +316,11 @@ heading would be worse than the honest stop; and **`Degraded` (a stale snapshot)
 because a probe that stopped publishing must not read as a clear frame. Both are counted in the
 log and in the wrapper's per-reason summary, so a run cannot hide them in an aggregate.
 
-**What is proven.** `Test-DodgeHost.ps1` is 23 checks and every one is green: 13 selftest
+**What is proven.** `Test-DodgeHost.ps1` is 26 checks and every one is green: 16 selftest
 (empty = `NoThreat`, stale = `Degraded`, head-on = a safe `Move`, an already-touching threat
 still evaluates, the trajectory is age-anchored and 21 x 30 ms, samples freeze, a 5-bullet
 72-degree fan expands, old spawns expire, the ring cursor wraps and counts drops, the speed and
-gap units are the configured ones, only `Move` steers, the preset is real), the `sim` loop
+gap units are the configured ones, only `Move` steers, the preset is real, and liveness is a monotonic counter rather than the published frame count), the `sim` loop
 (151 frames, 38 `Move`, heading +90 degrees on a head-on spawn, `cmdSteer=0` at the end), and a
 `read` against a block laid out exactly as `StateProbe.cpp` lays it out (position decoded, ring
 header decoded, one spawn becomes one threat, and the decision is
@@ -327,11 +328,13 @@ header decoded, one spawn becomes one threat, and the decision is
 `Dodge-Live.ps1 -DryRun` against a synthetic seam decided `Move` on 38 of 51 frames, wrote
 nothing, and wrote its evidence log and per-reason summary.
 
-**What is not proven, and is the next session's job.** A live dodge has not run. The first
-live run (`Start-DodgeRun.ps1`) is the evidence that the blocks are read correctly in place,
-that `hookState 1` means the integrator actually applies the heading, and that the release
-leaves nothing held. Only then is the dungeon A/B of §5.4 meaningful. `ProjHit` per minute and
-HP drops before/after remain the judge of the straight-line model.
+**What is not proven, and is the next run's job.** The real client has been commanded once
+(2026-12-09, 01:42): 25 `Move` decisions, `drivewrites=25`, about 2.9 units of movement --
+which establishes the blocks, the write and the integrator -- and then the host falsely
+aborted itself because it watched `Shared.frames`, a counter the probe publishes after
+resetting it (fixed in `Liveness.cs`, with three selftest checks). That run was in the Nexus,
+not a dungeon, and took 100 damage. A dungeon run is still the evidence that matters: a
+straight-line dodge in a real fight, judged by `ProjHit` per minute and HP drops (§5.4).
 
 ## 6. Live-environment facts the next session needs
 
