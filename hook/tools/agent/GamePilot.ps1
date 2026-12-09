@@ -26,13 +26,13 @@ param(
 
 $ErrorActionPreference = 'Stop'
 # Idempotent: Enter-World.ps1 calls this script once per click, and every call would
-# otherwise re-run Add-Type in the same session -- which throws "the type name 'GamePilot'
+# otherwise re-run Add-Type in the same session -- which throws "the type name 'DrelayGamePilot'
 # already exists" on the second click and aborts the launch.
-if (-not ('GamePilot' -as [type])) {
+if (-not ('DrelayGamePilot' -as [type])) {
 Add-Type @"
 using System;
 using System.Runtime.InteropServices;
-public class GamePilot {
+public class DrelayGamePilot {
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
   [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint a, uint b, bool f);
@@ -86,64 +86,64 @@ public class GamePilot {
 # clicks landed in the wrong place.  Measured on the 2026-12-08 machine (2880x1800,
 # 1304x784 window).  Declaring awareness makes every coordinate physical and
 # consistent; the game's client area is 1296x759 at this window size.
-[void][GamePilot]::SetProcessDPIAware()
+[void][DrelayGamePilot]::SetProcessDPIAware()
 
 $p = Get-Process $ProcessName -ErrorAction Stop | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
 if (-not $p) { throw "no $ProcessName with a window" }
 $h = $p.MainWindowHandle
 
 if ($Focus) {
-    $fg = [GamePilot]::GetForegroundWindow()
-    $fpid = 0; $ftid = [GamePilot]::GetWindowThreadProcessId($fg, [ref]$fpid)
-    $cur = [GamePilot]::GetCurrentThreadId()
-    [GamePilot]::AttachThreadInput($cur, $ftid, $true) | Out-Null
-    [GamePilot]::ShowWindow($h, 9) | Out-Null
-    [GamePilot]::BringWindowToTop($h) | Out-Null
-    [GamePilot]::SetForegroundWindow($h) | Out-Null
-    [GamePilot]::AttachThreadInput($cur, $ftid, $false) | Out-Null
+    $fg = [DrelayGamePilot]::GetForegroundWindow()
+    $fpid = 0; $ftid = [DrelayGamePilot]::GetWindowThreadProcessId($fg, [ref]$fpid)
+    $cur = [DrelayGamePilot]::GetCurrentThreadId()
+    [DrelayGamePilot]::AttachThreadInput($cur, $ftid, $true) | Out-Null
+    [DrelayGamePilot]::ShowWindow($h, 9) | Out-Null
+    [DrelayGamePilot]::BringWindowToTop($h) | Out-Null
+    [DrelayGamePilot]::SetForegroundWindow($h) | Out-Null
+    [DrelayGamePilot]::AttachThreadInput($cur, $ftid, $false) | Out-Null
     Start-Sleep -Milliseconds 300
 }
 
 if ($MoveX -ne 0 -or $MoveY -ne 0) {
-    [GamePilot]::Mouse($MoveX, $MoveY, 1)   # MOUSEEVENTF_MOVE
+    [DrelayGamePilot]::Mouse($MoveX, $MoveY, 1)   # MOUSEEVENTF_MOVE
     Start-Sleep -Milliseconds 100
 }
 
 if ($Click) {
     $cx = $ClickX; $cy = $ClickY
     if ($ClickClient) {
-        $q0 = New-Object GamePilot+POINT
+        $q0 = New-Object DrelayGamePilot+POINT
         $q0.X = $ClickX; $q0.Y = $ClickY
-        [GamePilot]::ClientToScreen($h, [ref]$q0) | Out-Null
+        [DrelayGamePilot]::ClientToScreen($h, [ref]$q0) | Out-Null
         $cx = $q0.X; $cy = $q0.Y
     }
     if ($Virtual) {
-        [GamePilot]::MouseAbsVirtual($cx, $cy)
+        [DrelayGamePilot]::MouseAbsVirtual($cx, $cy)
     } else {
-        [GamePilot]::SetCursorPos($cx, $cy) | Out-Null
+        [DrelayGamePilot]::SetCursorPos($cx, $cy) | Out-Null
     }
     Start-Sleep -Milliseconds 200
-    $q = New-Object GamePilot+POINT
-    [GamePilot]::GetCursorPos([ref]$q) | Out-Null
+    $q = New-Object DrelayGamePilot+POINT
+    [DrelayGamePilot]::GetCursorPos([ref]$q) | Out-Null
     Write-Host "cursor at $($q.X),$($q.Y)"
-    [GamePilot]::Mouse(0, 0, 2)   # LEFTDOWN
+    [DrelayGamePilot]::Mouse(0, 0, 2)   # LEFTDOWN
     Start-Sleep -Milliseconds 100
-    [GamePilot]::Mouse(0, 0, 4)   # LEFTUP
+    [DrelayGamePilot]::Mouse(0, 0, 4)   # LEFTUP
 }
 
 if ($Key) {
-    $vk = ([GamePilot]::VkKeyScan([char]$Key)) -band 0xFF
-    [GamePilot]::Key([ushort]$vk, $false)
+    $vk = ([DrelayGamePilot]::VkKeyScan([char]$Key)) -band 0xFF
+    [DrelayGamePilot]::Key([ushort]$vk, $false)
     Start-Sleep -Milliseconds $KeyHoldMs
-    [GamePilot]::Key([ushort]$vk, $true)
+    [DrelayGamePilot]::Key([ushort]$vk, $true)
     Write-Host "sent key '$Key' vk=$vk"
 }
 
 if ($Shot) {
     if ($ShotDelayMs -gt 0) { Start-Sleep -Milliseconds $ShotDelayMs }
     Add-Type -AssemblyName System.Drawing
-    $r = New-Object GamePilot+RECT
-    [GamePilot]::GetWindowRect($h, [ref]$r) | Out-Null
+    $r = New-Object DrelayGamePilot+RECT
+    [DrelayGamePilot]::GetWindowRect($h, [ref]$r) | Out-Null
     $w = $r.Right - $r.Left; $ht = $r.Bottom - $r.Top
     $bmp = New-Object System.Drawing.Bitmap $w, $ht
     $g = [System.Drawing.Graphics]::FromImage($bmp)

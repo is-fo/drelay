@@ -56,17 +56,17 @@ $inject = Join-Path $here 'Inject-Dll.ps1'
 # DPI-aware, so ClientToScreen is exact and the client rect is asserted first.
 function Get-ClientSize {
     # Idempotent for the same reason GamePilot's Add-Type is: a session that runs this
-    # script twice must not die on "the type name 'CRect2' already exists".
-    if (-not ('CRect2' -as [type])) {
+    # script twice must not die on "the type name 'DrelayClientRect' already exists".
+    if (-not ('DrelayClientRect' -as [type])) {
     Add-Type @"
 using System; using System.Runtime.InteropServices;
-public class CRect2 { [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out RECT r);
+public class DrelayClientRect { [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out RECT r);
   [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left,Top,Right,Bottom; } }
 "@
     }
     $proc = Get-GameProcess -Id $gamePid
-    $c = New-Object CRect2+RECT
-    [void][CRect2]::GetClientRect($proc.MainWindowHandle, [ref]$c)
+    $c = New-Object DrelayClientRect+RECT
+    [void][DrelayClientRect]::GetClientRect($proc.MainWindowHandle, [ref]$c)
     return [pscustomobject]@{ Width = $c.Right - $c.Left; Height = $c.Bottom - $c.Top }
 }
 
