@@ -905,3 +905,8 @@ release leaves nothing held. Then the dungeon A/B (§5.4: `ProjHit` per minute, 
 what can judge the straight-line model at all. The next decoders, in value order, are the
 `Update` (0x01) object table (bodies for rule 7 and a local object id for own-shot exclusion)
 and the `AoeProjectile` tail.
+
+**One recovery the operator must know:** the release covers exceptions, the stale-probe abort
+and Ctrl+C, but not a host killed outright. If `cmdSteer` is ever left set, run
+`.\hook\tools\agent\Dodge-Live.ps1 -Stop` -- it writes the zero directly and needs no host
+process.
