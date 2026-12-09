@@ -1429,6 +1429,10 @@ static int  g_pmGiveUpLogged = 0;
 static int  g_pmLooseLogged = 0;
 static int  g_pmLocateFails = 0;
 static int  g_pmSkipVotes = 0;
+// The discovery scan is incremental across ticks: `g_pmScanOff` is where the next
+// attempt resumes, so a 50 ms budget cannot cost the pass its progress.
+static int  g_pmScanOff = 8;
+static int  g_pmScanPasses = 0;
 static unsigned long long g_pmLastWalkQpc = 0;   // for the velocity's dt
 static float g_pmWalkDtSec = 0.0f;
 static int  g_pmBulletsLogged = 0;
@@ -1600,7 +1604,7 @@ static int PmExamArray(unsigned long long arr, int count, int layerOff, int list
     int invalid = 0;
 
     if (!PmObjectMt(arr, NULL)) return 0;
-    if (count < 2 || count > 2048) return 0;
+    if (count < 1 || count > 2048) return 0;
 
     for (i = 0; i < count; i++)
     {
@@ -1676,7 +1680,7 @@ static int PmTryList(unsigned long long list, int layerOff, int listOff, int mod
     if (!PmObjectMt(list, NULL)) return 0;
     if (!ReadField(list + 8, &arr, 8)) return 0;
     if (!ReadU32(list + 16, &size)) return 0;
-    if (size < 2 || size > 8192) return 0;
+    if (size < 1 || size > 8192) return 0;
     if (!PmObjectMt(arr, NULL)) return 0;
     if (!ReadU32(arr + 8, &len)) return 0;
     if ((int)len < (int)size || len > size + 4096u) return 0;
@@ -1851,13 +1855,14 @@ static int PmDiscover(void)
         }
     }
 
-    for (layerOff = 8; layerOff < 0x1000; layerOff += 8)
+    for (layerOff = g_pmScanOff; layerOff < 0x1000; layerOff += 8)
     {
         unsigned long long container = 0;
         // A scan is a diagnostic, not a stall: the first live run spent 6.5 s
-        // inside one tick (maxus=6559286) and froze the client. The budget bounds
-        // the work per tick; discovery simply tries again on a later one.
-        if (((layerOff >> 3) & 31) == 0 && GetTickCount64() - budgetMs > 120)
+        // inside one tick. The budget bounds one tick, and the scan RESUMES at
+        // the offset it reached -- aborting the pass instead is what made the
+        // second live run give up 22 containers in, before the layer at 0x728.
+        if (((layerOff >> 3) & 3) == 0 && GetTickCount64() - budgetMs > 50)
         {
             budgetHit = 1;
             break;
@@ -1896,9 +1901,19 @@ static int PmDiscover(void)
 
     if (!found)
     {
-        LogFmt("projfind none: world=0x%llx containers=%llu player=0x%llx budget=%s\n",
-               world, containers, player, budgetHit ? "exhausted" : "not hit");
-        if (!g_pmWorldDumped && !budgetHit)
+        if (budgetHit)
+        {
+            // Keep the progress: the next attempt continues at this offset.
+            g_pmScanOff = layerOff;
+            LogFmt("projfind resume at layeroff=0x%x (containers=%llu so far)\n",
+                   (unsigned)layerOff, containers);
+            return 0;
+        }
+        g_pmScanPasses++;
+        g_pmScanOff = 8;
+        LogFmt("projfind full pass %d found nothing: world=0x%llx containers=%llu "
+               "player=0x%llx\n", g_pmScanPasses, world, containers, player);
+        if (!g_pmWorldDumped)
         {
             // One dump of the World's own fields, so a failed discovery on a new
             // build still says what is in there instead of only that it failed.
@@ -2101,6 +2116,9 @@ static void PmWalk(unsigned long long nowQpc)
             g_pmGiveUpLogged = 0;
             g_pmLocateFails = 0;
             g_pmSkipVotes = 3;
+            g_pmScanOff = 8;
+            g_pmScanPasses = 0;
+            g_pmWorldDumped = 0;
             PmPrevClear();
             g_pmNodeCount = 0;
             g_pmCount = 0;
@@ -2288,7 +2306,7 @@ static void ProjMemFrame(void)
         g_pmAttempts++;
         if (g_pmAttempts == 1 || (g_pmAttempts % 30) == 0)
         {
-            if (g_pmDiscoverTries < 20)
+            if (g_pmScanPasses < 8)
             {
                 g_pmDiscoverTries++;
                 if (!PmDiscover())
@@ -2305,7 +2323,7 @@ static void ProjMemFrame(void)
             {
                 g_pmGiveUpLogged = 1;
                 g_pmState = 3;
-                Log("projmem: 20 discovery attempts found no layer; the walk is off "
+                Log("projmem: eight full scans found no layer; the walk is off "
                     "(see the projfind lines and the world dump above)\n");
             }
         }

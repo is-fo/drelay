@@ -164,9 +164,10 @@ The run answered three things and falsified one:
    `posxoff` now defaults to `0x148`, and `PmCalibratePosOff` re-derives it from the `Move`
    sample on every discovery, so a build that moves the field is found instead of misread.
 3. **A discovery pass can stall the client.** `maxus=6559286` — 6.5 s inside one logic tick —
-   because the scan examined large arrays element by element. The pass now has a 120 ms
-   budget, a 2048-element cap and an early reject for a list whose third element is not an
-   object.
+   because the scan examined large arrays element by element. The pass now has a 50 ms budget that RESUMES at the offset it reached, a
+   2048-element cap and an early reject for a list whose third element is not an object.
+   (The first version aborted the pass instead of resuming, and the next live run gave up
+   22 containers in -- see HANDOFF-20261209-PROJECTILE-MEMORY.md.)
 4. **The layer is replaced on a zone change.** After the dungeon transition the walk stopped
    updating (`frames=1478`, then frozen, `costus` 7-39 µs: `PmLocate` rejecting every tick).
    The walk now counts consecutive locate failures and rediscovers after ~150 (~3 s).
