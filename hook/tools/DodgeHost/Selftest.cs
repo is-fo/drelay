@@ -150,11 +150,227 @@ namespace Drelay.DodgeHost
                     && Math.Abs(ThreatBook.SpeedFor(999, o) - 10.0f) < 1e-4f;
             });
 
+            Check("a --speed-table entry overrides the default and the slow family", () =>
+            {
+                HostOptions o = new HostOptions();
+                o.SpeedTable = new Dictionary<int, float> { { 787, 12.4f }, { 1136, 4.4f } };
+                return Math.Abs(ThreatBook.SpeedFor(787, o) - 12.4f) < 1e-4f
+                    && Math.Abs(ThreatBook.SpeedFor(1136, o) - 4.4f) < 1e-4f
+                    && Math.Abs(ThreatBook.SpeedFor(4242, o) - 10.0f) < 1e-4f;
+            });
+
+            Check("a hit removes exactly the bullet it names", () =>
+            {
+                HostOptions o = new HostOptions();
+                ThreatBook book = new ThreatBook();
+                SpawnRec rec = SyntheticSpawn(10.0f, 0.0f, 0.0f, now - 0.1, o);
+                rec.Amount = 5;
+                rec.AngleGap = 72.0f;
+                rec.StartId = 500;
+                book.Add(rec);
+                if (!book.RemoveBullet(502)) return false;
+                DodgeSnapshot s = NewSnapshot(o, now);
+                book.Fill(s, now, o);
+                if (s.Threats.Count != 4) return false;
+                bool sawTwo = false;
+                for (int i = 0; i < book.Info.Count; i++)
+                {
+                    if (book.Info[i].Bullet == 2) sawTwo = true;
+                }
+                return !sawTwo;
+            });
+
+            Check("a hit for an unknown projectile removes nothing and is unmatched", () =>
+            {
+                HostOptions o = new HostOptions();
+                ThreatBook book = new ThreatBook();
+                book.Add(SyntheticSpawn(10.0f, 0.0f, 0.0f, now - 0.1, o));
+                if (book.RemoveBullet(777777)) return false;
+                HitRec hit = default(HitRec);
+                hit.ProjectileId = 777777;
+                ThreatBook.HitReport r;
+                bool matched = book.TryDescribeHit(hit, 0.0f, 0.0f, o, out r);
+                return !matched && !r.Matched;
+            });
+
+            Check("the hit ring's records are converted and applied", () =>
+            {
+                HostOptions o = new HostOptions();
+                ThreatBook book = new ThreatBook();
+                SpawnRec rec = SyntheticSpawn(5.0f, 0.0f, (float)Math.PI, now - 0.2, o);
+                rec.StartId = 9000;
+                book.Add(rec);
+                FakeHitRing ring = new FakeHitRing();
+                HitRec hit = default(HitRec);
+                hit.Qpc = 5_000_000;             // 5 s at a 1 MHz clock
+                hit.ProjectileId = 9000;
+                hit.ObjectId = 42;
+                ring.Add(hit);
+                book.PrimeHits(0);
+                int applied = book.IngestHits(ring, 1_000_000.0);
+                DodgeSnapshot s = NewSnapshot(o, now);
+                book.Fill(s, now, o);
+                return applied == 1 && s.Threats.Count == 0 && book.HitsApplied == 1
+                    && book.NewHits.Count == 1
+                    && Math.Abs(book.NewHits[0].HitSeconds - 5.0) < 1e-6;
+            });
+
+            Check("a hit's predicted position is where the bullet reached the player", () =>
+            {
+                HostOptions o = new HostOptions();
+                ThreatBook book = new ThreatBook();
+                SpawnRec rec = SyntheticSpawn(8.0f, 0.0f, (float)Math.PI, now - 0.8, o);
+                rec.StartId = 7000;
+                book.Add(rec);
+                HitRec hit = default(HitRec);
+                hit.ProjectileId = 7000;
+                hit.HitSeconds = now;
+                ThreatBook.HitReport r;
+                bool ok = book.TryDescribeHit(hit, 0.0f, 0.0f, o, out r);
+                return ok && Math.Abs(r.PredX) < 0.01f && Math.Abs(r.PredY) < 0.01f
+                    && r.Gap < 0.01f && r.Bullet == 0 && Math.Abs(r.Age - 0.8) < 1e-3
+                    && r.OwnerType == 0;
+            });
+
+            Check("a fan hit is predicted on its own bullet's line", () =>
+            {
+                HostOptions o = new HostOptions();
+                ThreatBook book = new ThreatBook();
+                SpawnRec rec = SyntheticSpawn(0.0f, 0.0f, 0.0f, now - 0.5, o);
+                rec.StartId = 2000;
+                rec.Amount = 2;
+                rec.AngleGap = 90.0f;            // bullet 1 is +45 degrees
+                book.Add(rec);
+                HitRec hit = default(HitRec);
+                hit.ProjectileId = 2001;
+                hit.HitSeconds = now;
+                ThreatBook.HitReport r;
+                bool ok = book.TryDescribeHit(hit, 0.0f, 0.0f, o, out r);
+                double expect = 10.0 * 0.5 * Math.Cos(Math.PI / 4.0);
+                return ok && r.Bullet == 1 && Math.Abs(r.PredX - expect) < 0.02
+                    && Math.Abs(r.PredY - expect) < 0.02;
+            });
+
             Check("AngleGap is converted from degrees", () =>
             {
                 HostOptions o = new HostOptions();
                 return Math.Abs(ThreatBook.GapRadians(90.0f, o) - (Math.PI / 2.0)) < 1e-5
                     && Math.Abs(ThreatBook.GapRadians(90.0f, new HostOptions { GapIsDegrees = false }) - 90.0f) < 1e-5;
+            });
+
+            Check("live records become re-anchored trajectories", () =>
+            {
+                HostOptions o = new HostOptions();
+                LiveThreatBook live = new LiveThreatBook();
+                ProjMemSnapshot pm = LiveSnapshot(7, LiveRec(6.0f, 0.0f, -10.0f, 0.0f, 0x1457));
+                live.Update(pm, now);
+                DodgeSnapshot s = NewSnapshot(o, now);
+                s.Player.X = 0.0f;
+                s.Player.Y = 0.0f;
+                live.Fill(s, now + 0.01, o);
+                if (s.Threats.Count != 1) return false;
+                Trajectory t = s.Threats[0];
+                bool anchor = Math.Abs(t.LiveX - 6.0f) < 0.01f && Math.Abs(t.Ys[0]) < 0.01f;
+                bool ahead = Math.Abs(t.XAt(10) - 3.0f) < 0.05f;   // 300 ms at -10 u/s
+                bool key = t.Key == LiveThreatBook.KeyOf(7, 0x1457);
+                return anchor && ahead && key && t.Count == 21;
+            });
+
+            Check("a live serial absent from the next snapshot is gone", () =>
+            {
+                HostOptions o = new HostOptions();
+                LiveThreatBook live = new LiveThreatBook();
+                live.Update(LiveSnapshot(7, LiveRec(6.0f, 0.0f, 0.0f, 0.0f, 9)), now);
+                DodgeSnapshot s = NewSnapshot(o, now);
+                live.Fill(s, now, o);
+                if (s.Threats.Count != 1) return false;
+                live.Update(LiveSnapshot(7), now + 0.02);
+                live.Fill(s, now + 0.02, o);
+                return s.Threats.Count == 0 && live.Removed == 1;
+            });
+
+            Check("a reused live serial with a jump is a new node", () =>
+            {
+                HostOptions o = new HostOptions();
+                LiveThreatBook live = new LiveThreatBook();
+                live.Update(LiveSnapshot(7, LiveRec(10.0f, 0.0f, 0.0f, 0.0f, 5)), now);
+                live.Update(LiveSnapshot(7, LiveRec(-10.0f, 0.0f, 0.0f, 0.0f, 5)), now + 0.02);
+                DodgeSnapshot s = NewSnapshot(o, now + 0.02);
+                live.Fill(s, now + 0.02, o);
+                if (s.Threats.Count != 1) return false;
+                return live.Resets == 1 && Math.Abs(s.Threats[0].LiveX + 10.0f) < 0.01f
+                    && Math.Abs(s.Threats[0].Xs[0] + 10.0f) < 0.01f;
+            });
+
+            Check("a zero velocity keeps the last measured one", () =>
+            {
+                HostOptions o = new HostOptions();
+                LiveThreatBook live = new LiveThreatBook();
+                live.Update(LiveSnapshot(7, LiveRec(6.0f, 0.0f, -10.0f, 0.0f, 3)), now);
+                live.Update(LiveSnapshot(7, LiveRec(5.9f, 0.0f, 0.0f, 0.0f, 3)), now + 0.01);
+                DodgeSnapshot s = NewSnapshot(o, now + 0.01);
+                live.Fill(s, now + 0.01, o);
+                if (s.Threats.Count != 1) return false;
+                Trajectory t = s.Threats[0];
+                return Math.Abs(t.XAt(10) - (5.9f - 3.0f)) < 0.05f;
+            });
+
+            Check("an open grid and a forward goal start the pathfinder", () =>
+            {
+                HostOptions o = new HostOptions();
+                DodgeSnapshot s = NewSnapshot(o, now);
+                s.Player.X = 100.0f;
+                s.Player.Y = 100.0f;
+                s.Player.Moving = true;
+                s.Player.IntentValid = true;
+                s.Player.IntentRadians = 0.0f;          // due east
+                s.Grid = OpenGrid(100.0f, 100.0f, 64);
+                DodgeSolver solver = NewSolver(o);
+                solver.Decide(s);
+                return solver.Path.Stats.Searches > 0
+                    && solver.Path.Stats.NoGridFrames == 0
+                    && solver.Path.Stats.PathsFound > 0;
+            });
+
+            Check("the pathfinder routes around a projectile on the goal ray", () =>
+            {
+                HostOptions o = new HostOptions();
+                DodgeSnapshot s = NewSnapshot(o, now);
+                s.Player.X = 100.0f;
+                s.Player.Y = 100.0f;
+                s.Player.Moving = true;
+                s.Player.IntentValid = true;
+                s.Player.IntentRadians = 0.0f;
+                s.Grid = OpenGrid(100.0f, 100.0f, 64);
+                // A bullet standing on the ray five units east: the only way to the goal
+                // cell at x=112 is around its disc, so the path must be longer than 12.
+                s.Threats.Add(StaticThreat(106.0f, 100.0f, o));
+                DodgeSolver solver = NewSolver(o);
+                solver.Decide(s);
+                // The straight ray through the bullet's cell is dangerous at the time the
+                // player would arrive there, and the route the search returns is longer than
+                // the 12-unit straight line: the planner went round, not through.
+                return solver.Path.Stats.PathsFound > 0
+                    && solver.Path.Stats.WallCrossings == 0
+                    && solver.Path.DebugThreatCount > 0
+                    && solver.Path.DebugDangerAt(106.0f, 100.0f, 0.6f) > 0.5f
+                    && solver.Path.Length > 12.5f;
+            });
+
+            Check("without a grid the pathfinder is honestly absent", () =>
+            {
+                HostOptions o = new HostOptions { GridMode = "none" };
+                DodgeSnapshot s = NewSnapshot(o, now);
+                s.Player.X = 100.0f;
+                s.Player.Y = 100.0f;
+                s.Player.Moving = true;
+                s.Player.IntentValid = true;
+                s.Player.IntentRadians = 0.0f;
+                // `NewSnapshot` leaves `Grid` default, exactly the pre-path host.
+                DodgeSolver solver = NewSolver(o);
+                solver.Decide(s);
+                return solver.Path.Stats.NoGridFrames > 0
+                    && solver.Path.Stats.PathsFound == 0;
             });
 
             Check("only Move becomes a command", () =>
@@ -200,6 +416,15 @@ namespace Drelay.DodgeHost
                 l.Prime(0.0, 7, 7, 7);
                 l.Update(2.5, 7, 7, 7);
                 return l.Update(3.0, 8, 7, 7) == LivenessState.Alive;
+            });
+
+            Check("a negative wire health is unknown, not four billion HP", () =>
+            {
+                SharedState unknown = default(SharedState);
+                unknown.Health = -11;
+                SharedState alive = default(SharedState);
+                alive.Health = 420;
+                return DodgeLoop.HealthOf(unknown) == 0 && DodgeLoop.HealthOf(alive) == 420;
             });
 
             Console.WriteLine();
@@ -249,6 +474,66 @@ namespace Drelay.DodgeHost
             Trajectory t = new Trajectory();
             ThreatBook.FillTrajectory(t, c, options);
             s.Threats.Add(t);
+        }
+
+        /// <summary>A snapshot shaped like the probe publishes it; the record order is the
+        /// probe's (count records, then the header fields the reader exposes).</summary>
+        private static ProjMemSnapshot LiveSnapshot(int mt, params LiveProj[] records)
+        {
+            ProjMemSnapshot pm = new ProjMemSnapshot();
+            pm.Magic = ProjMemBlock.MagicValue;
+            pm.Version = ProjMemBlock.VersionValue;
+            pm.State = 2;
+            pm.Mt = mt;
+            pm.Count = records.Length;
+            pm.Nodes = records.Length;
+            pm.Records = records;
+            return pm;
+        }
+
+        private static LiveProj LiveRec(float x, float y, float vx, float vy, int serial)
+        {
+            LiveProj r = default(LiveProj);
+            r.X = x;
+            r.Y = y;
+            r.Vx = vx;
+            r.Vy = vy;
+            r.Mt = 7;
+            r.Serial = serial;
+            return r;
+        }
+
+        private static CollisionWindow OpenGrid(float x, float y, int radius)
+        {
+            int size = 2 * radius;
+            CollisionWindow grid = default(CollisionWindow);
+            grid.Present = true;
+            grid.OriginX = (int)x - radius;
+            grid.OriginY = (int)y - radius;
+            grid.Width = size;
+            grid.Height = size;
+            grid.Cells = new byte[size * size];
+            return grid;
+        }
+
+        /// <summary>A threat that never moves: the pathfinder's danger field is constant on
+        /// its cell, so a route through it cannot be mistaken for timing luck.</summary>
+        private static Trajectory StaticThreat(float x, float y, HostOptions options)
+        {
+            Trajectory t = new Trajectory();
+            for (int i = 0; i < Trajectory.MaxSamples; i++)
+            {
+                t.Xs[i] = x;
+                t.Ys[i] = y;
+                t.Alive[i] = true;
+            }
+            t.Count = Trajectory.MaxSamples;
+            t.StepMs = (float)options.StepMs;
+            t.LiveX = x;
+            t.LiveY = y;
+            t.Radius = (float)options.BulletRadius;
+            t.Key = 12345;
+            return t;
         }
 
         private static SpawnRec SyntheticSpawn(float x, float y, float angle, double spawnSeconds, HostOptions options)
@@ -306,6 +591,32 @@ namespace Drelay.DodgeHost
             double a = xAxis ? t.Xs[i] : t.Ys[i];
             double b = xAxis ? t.Xs[i + 1] : t.Ys[i + 1];
             return a + ((b - a) * f);
+        }
+
+        /// <summary>A hit ring in memory, so the cursor/ingest path is tested without a map.</summary>
+        private sealed class FakeHitRing : IHitChannel
+        {
+            private readonly List<HitRec> _records = new List<HitRec>();
+
+            public void Add(HitRec rec) => _records.Add(rec);
+
+            public uint Magic => HitRing.MagicValue;
+            public uint Pid => 0;
+            public long Head => _records.Count;
+            public long Hits => _records.Count;
+            public long Frames => 0;
+            public long Rejected => 0;
+
+            public bool TryRead(long sequence, out HitRec rec)
+            {
+                if (sequence < 0 || sequence >= _records.Count)
+                {
+                    rec = default(HitRec);
+                    return false;
+                }
+                rec = _records[(int)sequence];
+                return true;
+            }
         }
 
         private static void Check(string name, Func<bool> body)

@@ -165,6 +165,20 @@ typedef struct
     float vx, vy;                               // the host moves it, the probe only reads
 } FakeNode;
 
+// The four-bool `HitsPlayer`/`lockRotation`/`PlayerOwned`/`IsAbility` run, at an offset
+// the probe must DISCOVER.  It is deliberately not `BaseSize - 96` (0x120) nor
+// `BaseSize - 104` (0x118) -- the old build's two guesses -- so a test that passes here
+// cannot be passing on the old assumption.  The probe scans for the run and needs both
+// shapes: `hits=1, owned=0` for a monster's shot, `hits=0, owned=1` for a player's.
+// `SH_NOOWNER=1` leaves every byte of the object zero, which is the live regression:
+// the old code picked a zero run and withheld the whole threat set.
+static void FakeSetOwner(FakeNode* node, int hitsPlayer, int playerOwned)
+{
+    unsigned char* bytes = (unsigned char*)node;
+    bytes[0x160] = (unsigned char)(hitsPlayer ? 1 : 0);
+    bytes[0x162] = (unsigned char)(playerOwned ? 1 : 0);
+}
+
 typedef struct
 {
     unsigned long long mt;
@@ -226,6 +240,8 @@ static FakeWorld* g_activeWorld = &g_world;
 static volatile LONG g_worldSwaps;
 static int g_frozen = 0;         // SH_FROZEN=1: bullets never move (velocity must read 0)
 static int g_noDecoy = 0;        // SH_NODECOY=1: no static competing class
+static int g_ownProj = 0;        // SH_OWNPROJ=1: the first bullet is player-owned
+static int g_noOwner = 0;        // SH_NOOWNER=1: no boolean run at all (the 12-09 bug)
 static int g_lateSpawn = 0;      // SH_LATESPAWN=1: announce ~150 ms AFTER creating the node
 static int g_announceTick = -1;  // frame tick at which to announce the pending spawn
 static SOCKET g_peerSock = INVALID_SOCKET;
@@ -295,6 +311,9 @@ static void InitFakeWorld(void)
         g_bullets[i].y = -1000.0f;
         g_bullets[i].vx = 0.0f;
         g_bullets[i].vy = 0.0f;
+        FakeSetOwner(&g_bullets[i],
+                     g_noOwner ? 0 : (i == 0 && g_ownProj ? 0 : 1),
+                     g_noOwner ? 0 : (i == 0 && g_ownProj ? 1 : 0));
         g_decoys[i].mt = (unsigned long long)(ULONG_PTR)&g_mtDecoy;
         g_decoys[i].serial = 0x2000u + (unsigned int)i;
         g_decoys[i].x = -1000.0f;
@@ -391,6 +410,7 @@ static void FakeInitWorld2(void)
         g_bullets2[i].y = 100.0f + (float)i * 2.0f;
         g_bullets2[i].vx = 8.0f;
         g_bullets2[i].vy = 3.0f;
+        FakeSetOwner(&g_bullets2[i], 1, 0);
         g_array2.elem[i + 1] = &g_bullets2[i];
     }
     g_bulletCount2 = 2;
@@ -504,6 +524,28 @@ static int BuildProjectiles(unsigned char* out)
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
         0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+    };
+    unsigned int len = (unsigned int)sizeof payload;
+    out[0] = (unsigned char)(len >> 24);
+    out[1] = (unsigned char)(len >> 16);
+    out[2] = (unsigned char)(len >> 8);
+    out[3] = (unsigned char)len;
+    memcpy(out + 4, payload, len);
+    return 4 + (int)len;
+}
+
+// One real `ProjHit` (0x66) frame, copied byte for byte from the 5.9.0 relay
+// capture at relay-20261208-022116-600.log (`[Game_Slave#4 C->S] ... id=0x66`).
+// The offline decoder gives: Time=430590, ProjectileId=123671, ObjectId=454238,
+// PlayerProj=false, and the walk consumes the payload exactly.  The probe's C++
+// hit walk must agree, which is what "the hit parser recovers the projectile
+// id" checks.
+static int BuildProjHit(unsigned char* out)
+{
+    static const unsigned char payload[] =
+    {
+        0x66, 0x00, 0xbe, 0xc7, 0x34, 0x97, 0x8c, 0x0f,
+        0x9e, 0xb9, 0x37, 0x00
     };
     unsigned int len = (unsigned int)sizeof payload;
     out[0] = (unsigned char)(len >> 24);
@@ -641,6 +683,13 @@ static DWORD WINAPI WireThread(LPVOID param)
         g_fake.y = -50.0f + (float)i * 0.10f;
         len = BuildMove(out, g_fake.x, g_fake.y);
         if (send(client, (const char*)out, len, 0) <= 0) break;
+        /* a hit every third tick: the probe must decode it under the same lock
+           and publish it to drelayHits and the log */
+        if ((i % 3) == 1)
+        {
+            len = BuildProjHit(out);
+            if (send(client, (const char*)out, len, 0) <= 0) break;
+        }
         /* Drain every iteration: the probe only decodes a spawn frame when it is
            inside recv(), and a 500 ms drain made the newest spawn record 0.6 s old
            when the node appeared -- older than the learning pass's age window. */
@@ -802,6 +851,7 @@ int main(int argc, char** argv)
     SetEnvironmentVariableA("DRELAY_STATE_DUMPWIRE", "1");
     SetEnvU64("DRELAY_STATE_DUMPWIRELIMIT", 20000);
     SetEnvironmentVariableA("DRELAY_STATE_SPAWNLOG", "1");
+    SetEnvironmentVariableA("DRELAY_STATE_HITLOG", "1");
 
     if (synth)
     {
@@ -815,6 +865,8 @@ int main(int argc, char** argv)
     {
         // The memory walk against a fabricated object graph. No discovery scan:
         // the probe is pointed at the world it must read.
+        if (EnvFlag("SH_OWNPROJ")) g_ownProj = 1;
+        if (EnvFlag("SH_NOOWNER")) g_noOwner = 1;
         InitFakeWorld();
         g_worldMode = 1;
         SetEnvironmentVariableA("DRELAY_STATE_DISCOVER", "0");

@@ -16,7 +16,7 @@ at `dist=0.00`) and it learned `0x7ff63c3b0db0` — the run-6 projectile class �
 counter-examples. The record now carries the node's **zone-scoped serial** (`+0xD0`, published
 in `flags`; run 9 shows it repeats across a zone transition, so the consumer resets its map
 when the World/layer changes). The decision path in `DodgeHost` (`ThreatBook`, still ring-only)
-is the remaining integration. Offline: 60 checks, 0 failed.
+is the remaining integration. Offline: 67 checks, 0 failed.
 
 Read with: [`PROJECTILE-MEMORY.md`](PROJECTILE-MEMORY.md) (design, algorithm and log-reading
 instructions), [`DIRECT-CALL.md`](DIRECT-CALL.md) §3 (the measured
@@ -278,21 +278,73 @@ tick and stable over a node's life, but **zone-scoped** — reset the consumer's
 World/layer change (which is when the walk already drops its node set). It is published in the
 record's `flags` word now. `+0x15C` moved from `0x3f67d101` to `0x3f800000` between the zones.
 
-## 3. The next run (consumer, then zone coverage)
+### 2.6 The 17:47 run (`dodge-20261209-174756`) — the own-shot filter discarded everything
+
+The first dodge run with the own-shot filter armed. The probe learned
+`mt=0x7ff797f50db0` from a 17-vote burst at `dist=0.00`, resolved its "owner" pair on five
+samples and immediately stopped publishing anything:
+
+```
+projmem state=2 mt=0x7ff797f50db0 count=0 vel=0 nodes=530 … own=1020 …
+projmem state=2 mt=0x7ff797f50db0 count=0 vel=0 nodes=541 … own=3130 …
+… own climbs ~2 000-4 000 per second for the rest of the run
+projmem owner filter: hits=0x548 owned=0x54a from 5 samples (mt base=0x5a8)
+```
+
+`dodge.log` is the other half: 3 593 decision frames, **zero `Move`**, `threats=0` on every frame,
+`sensor=live` throughout — "it discards all threats now". The operator's verdict.
+
+The bug is the offset assumption, not the node layout. `BaseSize - 96 = 0x548` falls in
+the middle of the class's scalar fields (the decompiled `Projectile` puts the four booleans
+next to `CriticalHit`/`Desc`, not in a 96-byte tail), and those bytes read `0` on every
+bullet — as do `0x54a` and the third candidate. Zero-zero satisfies the only test the
+filter made ("the two booleans are never both true"), so the candidate won on the first
+five samples and `!HitsPlayer` then discarded every projectile. Offline this was
+invisible: the fake host wrote the booleans at **both** `BaseSize - 96` and
+`BaseSize - 104`, so the test could never tell which offset was real.
+
+The fix, and what the next run must show:
+
+- the offset is **discovered**, not assumed: scan `BaseSize - 0x300 … BaseSize - 4` and
+  require positive evidence of **both** shot kinds at the same four bytes — `(1,0)` on a
+  monster's shot and `(0,1)` on a player's — with no value outside `{0,1}` and never both
+  true; the candidate must also be unique (two plausible runs means no filter);
+- while undecided the walk **publishes unfiltered** instead of withholding (that
+  withhold-while-undecided path is the direct cause of `count=0`);
+- a filter that then withholds every projectile for 90 consecutive walks disables itself
+  and logs it;
+- the fake host now places the run at a third offset (`0x160`, base `0x180`) and
+  `SH_NOOWNER=1` leaves the object zero: that run must publish and log no filter. Both are
+  pinned by `Test-StateProbe.ps1` (69 checks, 0 failed).
+
+Consequence for the next live run: `count` must rise again, `own` must be 0 until the
+player fires once (no own shot in the set = nothing to filter), and the
+`projmem owner filter:` line names the offset only when both a monster shot and a player
+shot have been seen there. If the player never fires, the filter stays open — by design.
+
+## 3. The next run (the memory sensor steering the dodge)
+
+The host now consumes `drelayProjMem` (`--sensor auto`), so this is a dodge run, not a capture:
 
 ```powershell
 cd C:\Users\isvac\drelaysuite\src
-.\hook\tools\native\StateProbe\build.ps1
-.\hook\tools\native\StateProbe\Test-StateProbe.ps1 -NoBuild   # expect 0 failed (60)
-.\hook\tools\agent\Start-LiveRun.ps1 -Tag projmem10 -Seconds 900
+.\hook\tools\native\StateProbe\Test-StateProbe.ps1      # builds the probe; expect 0 failed
+.\hook\tools\DodgeHost\Test-DodgeHost.ps1              # builds the host; expect 0 failed
+.\hook\tools\agent\Start-DodgeRun.ps1 -Seconds 600     # builds both again, then launches
 ```
 
-Same in-game script as before: dungeon → take hits → stand still 20-30 s → change zone at
-least once → repeat → Enter. Read-only. What to check afterwards, in order: did it learn
-(and is `count == vel`), what `projnear` says about the zone where it did (or refused to), and
-the `ser=` values in the first-bullet line. If a fighting zone refuses to learn and `projnear`
-shows no moving class near the announcements, repeat that session with `listoff=392`
-(`_dynamicList`) in `hook/tools/native/StateProbe/bin/drelay-state.ini`.
+Walk into a dungeon with shooters before pressing Enter. `Start-DodgeRun.ps1` writes
+`projmem=1`, `projfind=1`, `hitlog=1` and waits for the pinned layer to verify. The host's
+console summary says `sensor=wire` while the walk is still learning the projectile class and
+`sensor=live` once it is steering on memory; `dodge.log`'s `threat` lines carry
+`src=live ser=0x... vel=(...)`. `--sensor live` refuses to use the wire fallback, and
+`--sensor ring` reproduces the previous build.
+
+What to check afterwards, in order: did the probe learn (`projfind mt=... LEARNED`,
+`projmem state=2 count==vel`), did the host switch (`sensor=live` in dodge.log), and what
+`projnear` says about a zone where it refused. If a fighting zone refuses to learn and
+`projnear` shows no moving class near the announcements, repeat with `-ListOff 392`
+(`_dynamicList`) on `Start-DodgeRun.ps1`.
 
 **Success, in order:**
 
@@ -355,11 +407,12 @@ integrator) and `Test-StateProbe.ps1` pins all of it.
 
 1. **`DodgeHost` consumes `drelayProjMem`** and builds threats from observed position +
    velocity, re-anchored every tick — the old adapter's anchor rule without `ProjDesc`.
-   Removal becomes "not in the live set", which retires the ghost class outright. The read
-   layer exists (`ProjMemBlock`, `DodgeHost projread`, checked offline); the record carries
-   the zone-scoped `serial`, so the decision path (`ThreatBook`, still ring-only) can key a
-   threat by `serial` and reset the map on a World/layer change (the serial repeats across
-   zones).
+   Removal is "not in the live set", which retires the ghost class outright. **Done in this
+   session** (`LiveThreats.cs`, `--sensor auto|live|ring`): the host keys by
+   `(mt, serial)`, resets an incarnation whose position jumps more than the probe's own 4 u
+   gate (a zone reusing serial values), drops every key absent from the tick, and keeps the
+   wire model as the fallback while the walk is still learning the class. The live read has
+   no owner fields yet, so every live record is treated as hostile, as the ring model does.
 2. **Zone coverage.** Run 9 shows the rule refusing to learn where announcements are 3.75-15 u
    from any new node, then learning cleanly where they sit on the nodes. If a fighting zone is
    the refusing one, the lever is the vote geometry (distance **and** direction) or
@@ -372,6 +425,12 @@ integrator) and `Test-StateProbe.ps1` pins all of it.
 4. **Ownership.** The live read can carry the node's `HitsPlayer`/`LocalSeedDerived` booleans
    once their offsets are derived the same way; the same `0x180`-byte dump is the input.
 5. **`ProjDesc`** (speed/lifetime/family) — a curvature improvement, not a correctness need.
+6. **Read the real collision grid for the pathfinder.** The host now supplies a local
+   all-walkable window so `PathPlanner` runs and routes around projectiles
+   (`DodgeHost --grid open`); the old adapter's recipe is `World`'s only `byte[,]`, dimensions
+   from the array, window centred on the player. A native reader should publish that window (or
+   a `drelayGrid` block) so the route also respects walls and the A/B becomes "open vs client
+   grid" rather than "path vs no path".
 
 ## 6. Evidence
 
@@ -387,6 +446,10 @@ integrator) and `Test-StateProbe.ps1` pins all of it.
 | `hook/obj/native/projmem7-20261209-050601/state.log` | **run 7: one vote learned a character class (`count` up to 178, `vel` at most 26), the real class moving and unvoted, `+0xD0` named as the identity candidate, a replaced `World` survived** |
 | `hook/obj/native/projmem8-20261209-052752/state.log` | **run 8: 29 votes, three-vote rule still learned a mostly static class (`count` ~20, `same=107145`); `projgate` reachable (`near=15`); `+0xD0` proven unique per node and stable over 20 walks** |
 | `hook/obj/native/projmem9-20261209-054231/state.log` | **run 9: the acceptance pass under three votes — two stray votes refused, then six at `dist=0.00` after the zone change, `count==vel` (21/21, 23/23, 22/22); `projnear` shows the refused zone at 3.75-15 u; the `+0xD0` serial is zone-scoped (1457/1458 twice)** |
+| `hook/obj/native/dodgerun-dodge-20261209-174633/state.log` | **the own-shot-filter regression: learned `mt=0x7ff797f50db0`, resolved "hits=0x548 owned=0x54a", then `count=0 vel=0` with `own=` climbing ~2 000-4 000/s for the rest of the run** |
+| `hook/obj/native/dodge-20261209-174756/dodge.log` | **the same run from the host: 3 593 decision frames, `threats=0` and `sensor=live` throughout, 0 `Move`, only `None`/`Degraded` decisions** |
+| `hook/obj/native/state-selftest/world-ownprojectile.log` | offline: the run is discovered at `0x160` (not the old `-96` guess) from both shot kinds, and the player's bullet is withheld |
+| `hook/obj/native/state-selftest/world-noowner.log` | offline: a zero-filled object resolves no run, logs no filter, and still publishes `count=8` (the 12-09 live defect) |
 | `hook/obj/native/state-selftest/world.log` | offline: the decoy static class loses to the moving one, and the survey names the learned table |
 | `hook/obj/native/state-selftest/world-pinned.log` | offline: a good pin verifies with no scan |
 | `hook/obj/native/state-selftest/world-pin-bad.log` | offline: a wrong pin falls back to the scan |

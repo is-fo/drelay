@@ -1,5 +1,41 @@
 # HANDOFF 2026-12-09 — the first live dodge, and the projectile-position question
 
+> **Update (same day, later session):** the immediate work order in §0 (items 1–3; §4.5 A–C) is
+> implemented and offline-tested — `ProjHit` is published from the DLL into `drelayHits`, the
+> host prunes the bullets it names and logs predicted-vs-actual, `--dump-threats` and
+> `--speed-table` exist, and `hit_join.py`/`hit_angle.py` run from the probe log alone. See
+> [`HANDOFF-20261209-HITS-DUMP-AND-SPEEDS.md`](HANDOFF-20261209-HITS-DUMP-AND-SPEEDS.md). The
+> hypotheses and the next-run plan here are otherwise current.
+>
+> **Update (projectile memory):** the reader landed on this branch
+> ([`HANDOFF-20261209-PROJECTILE-MEMORY.md`](HANDOFF-20261209-PROJECTILE-MEMORY.md)) and the host
+> now consumes it: `DodgeHost live --sensor auto` uses `drelayProjMem`'s observed position and
+> measured velocity as soon as the walk has learned the class, and re-anchors every tick. The
+> wire model stays as the fallback while learning. `Start-DodgeRun.ps1` writes `projmem=1`; the
+> operator run is unchanged apart from that.
+>
+> **Update (path model):** the first live run with the memory sensor looked "kind of working" but
+> had lost the old dodge's movement quality, because the AOT host passed `Grid = default` and no
+> forward goal — so `PathPlanner` was silently absent. The host now feeds both: the player's
+> held direction (read at the top of the integrator detour, before the command write) with the
+> measured course as fallback, and a local pathfinding window. The planner's spacetime danger
+> field routes *around* a projectile's body at arrival time, which is the old "behind is safe,
+> in front needs only the clearance to steer" behaviour. The window is all-walkable for now (no
+> terrain reader yet); `--grid none` is the A/B. Decision lines carry `goal=`, `gsrc=`, `path=`.
+>
+> **Update (own-shot filter):** the memory walk no longer publishes the player's own (or any
+> player's) projectiles — **when it can prove which is which**. The first cut assumed the
+> `HitsPlayer`/`PlayerOwned` pair sat at `BaseSize - 96`; on the next live run that byte was a
+> zero field, the "never both true" test passed on `(0,0)`, and the walk withheld **every**
+> bullet for 71 s (`sensor=live`, `threats=0`, `count=0 vel=0 own=+2000/s` in
+> `hook/obj/native/dodge-20261209-174756`). The walk now *discovers* the four consecutive
+> booleans by positive evidence (both a `(1,0)` monster shot and a `(0,1)` player shot at the
+> same offset, no value outside `{0,1}`, never both true), publishes unfiltered until one
+> candidate is unique, and disables itself if it ever withholds every projectile for 90
+> walks. See `PROJECTILE-MEMORY.md` §2.4 and `PROJECTILE-MEMORY`'s handoff. `own=` is the
+> count; `Test-StateProbe.ps1` now pins the zero-filled-object regression
+> (`SH_NOOWNER=1` must publish, not discard).
+
 **Written:** 2026-12-09, after the first two live runs of the autododge host.
 **Audience:** the next session, picking this up on another machine. Work on branch
 `feat/autododge`; `master` is left at the pre-session state (`aca756b`).
@@ -86,6 +122,8 @@ The immediate work order:
   | `hook/obj/native/dodgerun-dodge-20261209-014128` | run 1 probe log (`state.log`) |
   | `hook/obj/native/dodge-20261209-014924` | run 2 decisions: 40 s, 457 `Move`, HP 698→624→698, Nexus → dungeon at t≈35 s |
   | `hook/obj/native/dodgerun-dodge-20261209-014831` | run 2 probe log (910 spawns, 0 rejected) |
+  | `hook/obj/native/dodge-20261209-174756` | **the 17:47 regression run: 3 593 decision frames, 0 `Move`, `threats=0` throughout — the own-shot filter discarded every threat (`count=0 vel=0`)** |
+  | `hook/obj/native/dodgerun-dodge-20261209-174633` | the same run's probe log: `owner filter: hits=0x548 owned=0x54a`, then `own=` climbing ~2 000/s with `count=0` |
 
 ---
 

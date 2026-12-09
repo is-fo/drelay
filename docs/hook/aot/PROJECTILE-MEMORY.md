@@ -9,7 +9,7 @@ new node and the walk **refused to learn** from the two stray votes, then the zo
 the announcements exactly on the bullet nodes (six votes at `dist=0.00`) and it learned
 `0x7ff63c3b0db0`, publishing `count=21 vel=21`, `23/23`, `15/15`, `22/22`. `+0xD0` is the
 node's **zone-scoped serial** and is now published in the record's `flags` word. Everything
-offline is green (60 checks).
+offline is green (67 checks).
 
 Read with: [`HANDOFF-20261209-AUTODODGE-LIVE.md`](HANDOFF-20261209-AUTODODGE-LIVE.md) §4 (why
 the wire cannot answer "where is the bullet"), [`DIRECT-CALL.md`](DIRECT-CALL.md) (the
@@ -42,7 +42,7 @@ Nothing is guessed by name: the 5.9.0 image is obfuscated, so `metablob.py find 
 is `ABSENT` and there is no type name to look up. Nothing is guessed by offset either: only
 `World+0x3E8` and the position field are measured facts; everything else is found by a witness.
 
-**What is proven, offline.** `Test-StateProbe.ps1` (60 checks) builds the same object shape in
+**What is proven, offline.** `Test-StateProbe.ps1` (67 checks) builds the same object shape in
 `StateHost --world` and asserts: discovery returns the fabricated offsets exactly
 (`layeroff=0x400`, `listoff=0x18`), the MethodTable is learned from the wire spawns, a moving
 node is published with the correct velocity (8,3 u/s within tolerance), and the discovery
@@ -200,6 +200,22 @@ the first walked tick (every node is "new" then).
 `drelayProjMem`, 128-byte header + 512 × 24-byte records `{x, y, vx, vy, mt, serial}`, where
 `serial` (the old `flags` word) is the node's `+0xD0` value: unique within a zone at one tick,
 stable for a node's life, and repeated across zone transitions — a zone-scoped identity key.
+
+**Player-owned/harmless shots are not published — once the two booleans are proved.**
+`Projectile.HitsPlayer` and `Projectile.PlayerOwned` are in the live object as four
+consecutive bytes (`HitsPlayer`, `lockRotation`, `PlayerOwned`, `IsAbility`), with the
+client's own invariant that the first and third are never both true: `(1,0)` is a
+monster's shot, `(0,1)` a player's. The offset is **discovered against that evidence**,
+not assumed: the walk scans `BaseSize - 0x300 … BaseSize - 4` and a candidate wins only
+when the same four bytes have shown both `(1,0)` and `(0,1)` across ≥8 samples, never
+left `{0,1}`, and never been both true. Until one candidate is unique the bullets are
+**published unfiltered**. The first implementation guessed `BaseSize - 96` and accepted
+the "never both true" test alone; a zero-filled field passes that test, so on 2026-12-09
+the live walk read `(0,0)` on every bullet, withheld them all (71 s, `count=0 vel=0`),
+and the dodge had no threats. Do not reintroduce a fixed offset, and never withhold a
+frame while the offset is undecided. `own=` in `projmem state=` counts the omissions; a
+proved filter that then withholds every projectile for 90 walks disables itself and logs
+it.
 The header's `version` stays 1: the field was reserved and read as 0 by earlier consumers. The
 block is double-written under an odd/even `seq`. Velocity is `Δposition / Δtick`, and a delta
 larger than 4 u in one tick (a teleport, an anchored re-parent, a recycled previous entry) is
@@ -304,7 +320,7 @@ a real detour on a host function with a `World*` argument (`SH_WORLDHOOK=1`, the
 not the frame-anchor fallback), and the detour is then handed a second World object
 (`SH_WORLDSWAP=1`) — the zone change — after which the walk must re-arm and publish a
 measured velocity from the new zone. `SH_FROZEN=1` is the negative control: bullets that
-never move must log `vel=0` plus `projmem vel NONE`. 60 checks, 0 failed.
+never move must log `vel=0` plus `projmem vel NONE`. 67 checks, 0 failed.
 
 ### 3.0.2 The fourth pair (2026-12-09 03:46 and 03:48, both `projmem4`)
 

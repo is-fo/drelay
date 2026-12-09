@@ -8,6 +8,8 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
+using System.Text.Json;
 
 namespace Drelay.DodgeHost
 {
@@ -20,6 +22,33 @@ namespace Drelay.DodgeHost
 
         /// <summary>Decide and log, but never write `cmdAngle`/`cmdSteer`.</summary>
         public bool DryRun;
+
+        /// <summary>
+        /// One `threat` line per threat per decision, for a replay that can be compared with
+        /// what the operator saw.  Off by default: 96 threats at 50 Hz is 4 800 lines a second.
+        /// </summary>
+        public bool DumpThreats;
+
+        /// <summary>
+        /// Where threats come from.  `auto` uses the probe's live projectile snapshot
+        /// (`drelayProjMem`) as soon as it is armed with a learned class, and falls back to the
+        /// wire's spawn model while the walk is still learning; `live` never falls back;
+        /// `ring` forces the old wire-only model.  The live set wins because it carries the
+        /// observed position and velocity and gives "absent = gone" removal.
+        /// </summary>
+        public string Sensor = "auto";
+
+        /// <summary>
+        /// The collision window the solver's pathfinder searches.  `open` is a local
+        /// all-walkable window centred on the player: it enables the old path model (the
+        /// path's spacetime danger field routes around projectiles) without claiming terrain
+        /// knowledge this seam does not have yet.  `none` is the pre-path host and is the A/B.
+        /// </summary>
+        public string GridMode = "open";
+
+        /// <summary>Half-width of the open window, in cells.  The old adapter used 64
+        /// (a 128-cell window, 16 KB); `PathPlanner.MaxGridWidth` is 192.</summary>
+        public int GridRadius = 64;
 
         /// <summary>Player walk speed, u/s.  Measured 20.21 u in 2.03 s = 9.96
         /// (`HANDOFF-20261209-AOT-MERGE-AND-DODGE.md` §2, waypoint walk).</summary>
@@ -74,6 +103,14 @@ namespace Drelay.DodgeHost
         /// operator's exclusion for anything the ring carries that is not a threat.</summary>
         public readonly List<int> IgnoreOwners = new List<int>();
 
+        /// <summary>
+        /// Per-owner-type projectile speeds, u/s, loaded from `--speed-table`.  Empty when the
+        /// table was not given, so `SpeedFor` falls back to the measured slow family and 10.
+        /// </summary>
+        public Dictionary<int, float> SpeedTable;
+
+        public string SpeedTablePath;
+
         public string LogPath;
 
         public bool Quiet;
@@ -98,6 +135,27 @@ namespace Drelay.DodgeHost
                 {
                     case "--dry-run": o.DryRun = true; break;
                     case "--quiet": o.Quiet = true; break;
+                    case "--dump-threats": o.DumpThreats = true; break;
+                    case "--sensor":
+                        if (next != null && (next.Equals("auto", StringComparison.OrdinalIgnoreCase) ||
+                                            next.Equals("live", StringComparison.OrdinalIgnoreCase) ||
+                                            next.Equals("ring", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            o.Sensor = next.ToLowerInvariant();
+                        }
+                        else { error = "--sensor needs auto, live or ring"; return o; }
+                        i++;
+                        break;
+                    case "--grid":
+                        if (next != null && (next.Equals("open", StringComparison.OrdinalIgnoreCase) ||
+                                            next.Equals("none", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            o.GridMode = next.ToLowerInvariant();
+                        }
+                        else { error = "--grid needs open or none"; return o; }
+                        i++;
+                        break;
+                    case "--grid-radius": if (!Int(next, out o.GridRadius)) { error = Bad(a); return o; } i++; break;
                     case "--seconds": if (!Num(next, out o.Seconds)) { error = Bad(a); return o; } i++; break;
                     case "--speed": if (!Num(next, out o.Speed)) { error = Bad(a); return o; } i++; break;
                     case "--slow-speed": if (!Num(next, out o.SlowSpeed)) { error = Bad(a); return o; } i++; break;
@@ -113,6 +171,7 @@ namespace Drelay.DodgeHost
                     case "--step-ms": if (!Num(next, out o.StepMs)) { error = Bad(a); return o; } i++; break;
                     case "--samples": if (!Int(next, out o.Samples)) { error = Bad(a); return o; } i++; break;
                     case "--log": o.LogPath = next; i++; break;
+                    case "--speed-table": o.SpeedTablePath = next; i++; break;
                     case "--ignore-owner": if (!Int(next, out int owner)) { error = Bad(a); return o; } o.IgnoreOwners.Add(owner); i++; break;
                     case "--gap-units":
                         if (next != null && next.Equals("radian", StringComparison.OrdinalIgnoreCase)) o.GapIsDegrees = false;
@@ -139,7 +198,92 @@ namespace Drelay.DodgeHost
             }
             if (o.StepMs <= 0.0) { error = "--step-ms must be positive"; return o; }
             if (o.MaxThreats < 1) { error = "--max-threats must be positive"; return o; }
+            if (o.GridRadius < 2 ||
+                o.GridRadius > (Drelay.Bootstrap.PathPlanner.MaxGridWidth / 2))
+            {
+                error = "--grid-radius must be 2.." + (Drelay.Bootstrap.PathPlanner.MaxGridWidth / 2);
+                return o;
+            }
+            if (o.SpeedTablePath != null)
+            {
+                error = LoadSpeedTable(o);
+                if (error != null) return o;
+            }
             return o;
+        }
+
+        /// <summary>
+        /// Reads `--speed-table`: a flat JSON object of owner type -> speed, u/s.  An object
+        /// value with a `speed` field is accepted too, so the JSON that `hit_angle.py --json`
+        /// and `hit_report.py --speeds` write can be used directly.  The table is a
+        /// measurement of the family, so a non-positive or unparseable entry is an error, not
+        /// a silent fallback: a typo would otherwise look like a calibrated run.
+        /// </summary>
+        private static string LoadSpeedTable(HostOptions o)
+        {
+            string text;
+            try
+            {
+                text = File.ReadAllText(o.SpeedTablePath);
+            }
+            catch (Exception ex)
+            {
+                return "cannot read --speed-table " + o.SpeedTablePath + ": " + ex.Message;
+            }
+
+            JsonDocument doc;
+            try
+            {
+                doc = JsonDocument.Parse(text);
+            }
+            catch (Exception ex)
+            {
+                return "--speed-table is not valid JSON: " + ex.Message;
+            }
+
+            using (doc)
+            {
+                JsonElement root = doc.RootElement;
+                JsonElement map = root;
+                if (root.ValueKind == JsonValueKind.Object &&
+                    root.TryGetProperty("speeds", out JsonElement nested))
+                {
+                    map = nested;
+                }
+                if (map.ValueKind != JsonValueKind.Object)
+                {
+                    return "--speed-table must be a JSON object of ownerType -> speed";
+                }
+
+                o.SpeedTable = new Dictionary<int, float>();
+                foreach (JsonProperty prop in map.EnumerateObject())
+                {
+                    int ownerType;
+                    if (!int.TryParse(prop.Name, NumberStyles.Integer, CultureInfo.InvariantCulture,
+                                      out ownerType))
+                    {
+                        return "--speed-table key '" + prop.Name + "' is not an owner type";
+                    }
+                    JsonElement value = prop.Value;
+                    if (value.ValueKind == JsonValueKind.Object)
+                    {
+                        JsonElement inner;
+                        if (!value.TryGetProperty("speed", out inner))
+                        {
+                            return "--speed-table entry '" + prop.Name + "' has no speed";
+                        }
+                        value = inner;
+                    }
+                    double speed;
+                    if (value.ValueKind != JsonValueKind.Number || !value.TryGetDouble(out speed) ||
+                        speed <= 0.0 || speed > 200.0)
+                    {
+                        return "--speed-table entry '" + prop.Name + "' is not a plausible speed";
+                    }
+                    o.SpeedTable[ownerType] = (float)speed;
+                }
+            }
+            return null;
         }
 
         private static string Bad(string option) => option + " needs a number";
@@ -181,6 +325,11 @@ options
   --samples N          samples per trajectory (<=21)                   [21]
   --gap-units U        degree | radian for AngleGap                    [degree]
   --ignore-owner N     drop this owner id (repeatable)
+  --speed-table PATH   JSON object of ownerType -> u/s, overrides --speed/--slow-speed
+  --sensor M           auto (live when armed) | live | ring             [auto]
+  --grid M             open (local pathfinding window) | none            [open]
+  --grid-radius N      half the window, cells (2..96)                   [64]
+  --dump-threats       one line per threat per decision (needs --log to be useful)
   --log PATH           write one line per decision
   --quiet              no per-second console summary
 ";

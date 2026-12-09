@@ -190,6 +190,56 @@ static volatile float  g_lastProjAngle = 0.0f;
 static int g_logSpawns = 0;
 
 // ---------------------------------------------------------------------------
+//  Projectile hits.  `ProjHit` (0x66) is client->server: the client resolved a
+//  hit for projectile `ProjectileId` (`StartId + bulletIndex`) on object
+//  `ObjectId`; `PlayerProj` says whose projectile it was.  It is the only
+//  removal evidence on the wire -- the trajectory is never updated or retracted
+//  anywhere else -- so the dodge host prunes the threat the hit names, and the
+//  player position at the hit turns the host's predicted position into a
+//  measured error.  Field order from WIRE-STATE-SPEC.md section 2.7 (derived
+//  from GmHit.Read, confirmed by joining 34 live hits to their spawns):
+//
+//      Time varint -> ProjectileId varint -> ObjectId varint -> PlayerProj bool
+//
+//  A third mapping, for the same reason as the spawn ring: a host consumes hits
+//  as an event queue and must not walk a state struct to find them.
+// ---------------------------------------------------------------------------
+#define HIT_RECORDS 256
+typedef struct
+{
+    unsigned long long qpc;
+    int projectileId;
+    int objectId;
+    int playerProj;
+    int reserved;              // keeps the record 24 bytes; read by hosts
+} HitRec;
+
+typedef struct
+{
+    unsigned int magic, version, pid, pad;
+    volatile long long head;       // number of records ever written
+    volatile long long count;      // hit records published
+    volatile long long frames;     // 0x66 frames that walked exactly
+    volatile long long rejected;   // 0x66 frames that did not
+    HitRec rec[HIT_RECORDS];
+} HitShared;
+
+#define HIT_NAME  "drelayHits"
+#define HIT_MAGIC 0x44524854u      // "DRHT"
+static_assert(sizeof(HitRec) == 24, "HitRec layout is read by hosts; see ProbeMemory.cs");
+static_assert(offsetof(HitShared, head) == 16, "HitShared header is 48 bytes");
+static_assert(sizeof(HitShared) == 48 + 24 * HIT_RECORDS, "HitShared header is 48 bytes");
+static HitShared* g_hit = NULL;
+static HANDLE      g_hitMap = NULL;
+static volatile LONG64 g_hitFrames = 0;
+static volatile LONG64 g_hitCount = 0;
+static volatile LONG64 g_hitRejected = 0;
+static volatile int    g_lastHitPid = 0;
+static volatile int    g_lastHitOid = 0;
+static volatile int    g_lastHitPlayerProj = 0;
+static int g_logHits = 0;
+
+// ---------------------------------------------------------------------------
 //  State.
 // ---------------------------------------------------------------------------
 static volatile LONG   g_running = 0;
@@ -290,6 +340,16 @@ typedef struct
     volatile int   projLayerOff;               // 300: World -> layer/list offset
     volatile int   projListOff;                // 304: layer -> children offset (-1 = direct)
     volatile long long projCostUs;             // 312: last walk, microseconds
+    // --- the player's own input, before the host's command overwrites it ---------
+    // The dodge writes GameInput.MoveAngle/Moving inside the integrator detour, so
+    // the only place the player's held direction can still be read is the top of
+    // that detour, before `WriteInput`.  `inputValid` is set once both fields were
+    // read successfully; `inputMoving` is the client's own `Moving` byte, which is
+    // what distinguishes a live request from a stale angle (the old adapter's rule).
+    volatile float inputAngle;                 // 320: GameInput.MoveAngle, input frame
+    volatile int   inputMoving;                // 324: GameInput.Moving
+    volatile int   inputValid;                 // 328: the two fields above were read
+    volatile int   pad332;
 } Shared;
 
 // The hosts read the block by offset (Steer-Live.ps1, Walk-To.ps1,
@@ -310,6 +370,9 @@ static_assert(offsetof(Shared, projCount) == 288, "projCount offset is read by t
 static_assert(offsetof(Shared, projMt)    == 292, "projMt offset is read by the dodge host");
 static_assert(offsetof(Shared, projNodes) == 296, "projNodes offset is read by the dodge host");
 static_assert(offsetof(Shared, projCostUs) == 312, "projCostUs offset is read by the dodge host");
+static_assert(offsetof(Shared, inputAngle) == 320, "inputAngle offset is read by the dodge host");
+static_assert(offsetof(Shared, inputMoving) == 324, "inputMoving offset is read by the dodge host");
+static_assert(offsetof(Shared, inputValid) == 328, "inputValid offset is read by the dodge host");
 
 #define SHARED_MAGIC 0x44525354u   // "DRST"
 #define SHARED_NAME  "drelayState"
@@ -344,6 +407,11 @@ static volatile LONG64 g_callCount = 0;
 static volatile float g_lastAngle = 0.0f;
 static volatile float g_lastSpeed = 0.0f;
 static volatile LONG  g_lastMoving = -1;
+// The player's own input, sampled at the top of the integrator detour.  Not the probe's
+// command: `g_lastAngle` is what the probe wrote, this is what the game's input poll left.
+static volatile float g_inputAngle = 0.0f;
+static volatile LONG  g_inputMoving = 0;
+static volatile LONG  g_inputValid = 0;
 
 static int  g_wantHook = 0;
 static unsigned long long g_hookRva = 0x45b350;
@@ -443,6 +511,7 @@ static long long g_pmCostMax = 0;
 static long long g_pmSpawnsSeen = 0;
 static long long g_pmVotes = 0;
 static int  g_pmFaults = 0;
+static long long g_pmOwnerSkipped = 0;  // player-owned/harmless projectiles not published
 
 // ---------------------------------------------------------------------------
 //  QPC site table (same shape as the N1/Gate1 probes: the frame site is chosen,
@@ -778,6 +847,79 @@ static void PushProjectile(const ProjRec* rec)
     }
 }
 
+static void RejectHitFrame(const char* why, const unsigned char* payload, unsigned int plen)
+{
+    (void)payload;
+    InterlockedIncrement64(&g_hitRejected);
+    if (g_hit) InterlockedIncrement64(&g_hit->rejected);
+    if (g_logHits) LogFmt("hit REJECT why=%s len=%u\n", why, plen);
+}
+
+static void PushHit(const HitRec* rec)
+{
+    HitShared* s = g_hit;
+    long long i;
+    if (!s) return;
+    i = s->head;
+    memcpy(&s->rec[i % HIT_RECORDS], rec, sizeof(HitRec));   // one producer: under g_wireLock
+    InterlockedIncrement64(&s->head);
+    InterlockedIncrement64(&s->count);
+    InterlockedIncrement64(&g_hitCount);
+    g_lastHitPid = rec->projectileId;
+    g_lastHitOid = rec->objectId;
+    g_lastHitPlayerProj = rec->playerProj;
+    if (g_logHits)
+    {
+        SYSTEMTIME st;
+        GetLocalTime(&st);
+        LogFmt("hit t=%02d:%02d:%02d.%03d pid=%d oid=%d playerproj=%d player=(%.3f,%.3f)\n",
+               (int)st.wHour, (int)st.wMinute, (int)st.wSecond, (int)st.wMilliseconds,
+               rec->projectileId, rec->objectId, rec->playerProj,
+               (double)g_playerX, (double)g_playerY);
+    }
+}
+
+// Parse one `ProjHit` payload (starts at the 2-byte packet id).  `Time` is read
+// because it is part of the walk, but the published age anchor is the receive
+// QPC: the client's own clock and the probe's clock are not the same epoch, and
+// the host already anchors spawns on qpc.
+static void ParseProjHit(const unsigned char* payload, unsigned int plen)
+{
+    ProjReader r;
+    HitRec h;
+    LONG time, pid, oid;
+    int playerProj;
+    LARGE_INTEGER q;
+
+    r.p = payload + 2;
+    r.end = payload + plen;
+    r.ok = 1;
+    time = PrVarint(&r);
+    pid = PrVarint(&r);
+    oid = PrVarint(&r);
+    playerProj = PrBool(&r);
+    (void)time;
+    if (!r.ok || pid < 0 || oid < 0)
+    {
+        RejectHitFrame("walk", payload, plen);
+        return;
+    }
+    if (r.p != r.end)
+    {
+        RejectHitFrame("trailing", payload, plen);
+        return;
+    }
+    QueryPerformanceCounter(&q);
+    memset(&h, 0, sizeof h);
+    h.qpc = (unsigned long long)q.QuadPart;
+    h.projectileId = pid;
+    h.objectId = oid;
+    h.playerProj = playerProj;
+    PushHit(&h);
+    InterlockedIncrement64(&g_hitFrames);
+    if (g_hit) InterlockedIncrement64(&g_hit->frames);
+}
+
 // Parse one `Projectiles` payload (starts at the 2-byte packet id).  Accept the
 // frame only when the walk consumes it exactly and the aoe tail is empty: an
 // AoeProjectile with bomb data cannot be walked yet, and a half-decoded tail
@@ -877,6 +1019,11 @@ static void OnFrame(const char* dir, const unsigned char* frame, unsigned int le
     else if (_stricmp(dir, "R") == 0 && id == 0x56)
     {
         ParseProjectiles(payload, len - 4);
+    }
+    else if (_stricmp(dir, "S") == 0 && id == 0x66)
+    {
+        // ProjHit is client->server: the client resolved a hit for a projectile.
+        ParseProjHit(payload, len - 4);
     }
 }
 
@@ -1139,6 +1286,9 @@ static void Snapshot(double elapsed, double interval)
     LogFmt("projectiles frames=%lld spawns=%lld rejected=%lld last=(%.2f,%.2f) angle=%.3f\n",
            (long long)g_projFrames, (long long)g_projCount, (long long)g_projRejected,
            (double)g_lastProjX, (double)g_lastProjY, (double)g_lastProjAngle);
+    LogFmt("hits frames=%lld hits=%lld rejected=%lld last pid=%d oid=%d playerproj=%d\n",
+           (long long)g_hitFrames, (long long)g_hitCount, (long long)g_hitRejected,
+           (int)g_lastHitPid, (int)g_lastHitOid, (int)g_lastHitPlayerProj);
     LogFmt("discover state=%ld moveangle=0x%llx moving=0x%llx candidates=%ld "
            "steer state=%ld writes=%lld copies=%ld focus=%ld held=%ld angle=%.5f\n",
            (long)g_discoverState, g_moveAngleAddr, g_movingAddr,
@@ -1152,10 +1302,10 @@ static void Snapshot(double elapsed, double interval)
            g_shared ? g_shared->cmdCall : 0LL,
            (double)g_lastAngle, (double)g_lastSpeed, (long)g_lastMoving);
     LogFmt("projmem state=%ld mt=0x%llx count=%d vel=%d nodes=%d layeroff=0x%x listoff=%d "
-           "frames=%lld spawns=%lld votes=%lld costus=%lld maxus=%lld faults=%d\n",
+           "frames=%lld spawns=%lld votes=%lld own=%lld costus=%lld maxus=%lld faults=%d\n",
            (long)g_pmState, g_pmMt, g_pmCount, g_pmVelCount, g_pmNodeCount,
            (unsigned)g_pmLayerFound, g_pmListFound,
-           g_pmFrames, g_pmSpawnsSeen, g_pmVotes,
+           g_pmFrames, g_pmSpawnsSeen, g_pmVotes, g_pmOwnerSkipped,
            g_pmCostUs, g_pmCostMax, g_pmFaults);
 
     // top packet ids, so the log says what the client is actually seeing
@@ -1234,6 +1384,9 @@ static void Publish(void)
         g_shared->lastAngle = g_lastAngle;
         g_shared->lastMoveSpeed = g_lastSpeed;
         g_shared->lastMoving = (int)g_lastMoving;
+        g_shared->inputAngle = g_inputAngle;
+        g_shared->inputMoving = (int)g_inputMoving;
+        g_shared->inputValid = (int)g_inputValid;
     }
     if (!g_shared) return;
     g_shared->frames        = g_frames;
@@ -1417,6 +1570,48 @@ static unsigned long long g_pmNodeXOff = 0;          // 0 = use posxoff
 static int  g_pmMax = PM_MAX_REC;
 static unsigned long long g_pmStride = 1;
 static int  g_pmDump = 0;
+
+// --- the player-projectile filter -------------------------------------------------
+// `Projectile.HitsPlayer` and `Projectile.PlayerOwned` are the two booleans the old
+// managed hook used to drop the player's own (and every other player's) shots before
+// they reached the solver.  They are not on the wire, but they ARE in the live object,
+// in the four-boolean run declared in `Projectile.cs`:
+//
+//     bool HitsPlayer; bool lockRotation; bool PlayerOwned; bool IsAbility;
+//
+// The run has a signature the client itself enforces: `HitsPlayer` is true only for an
+// enemy projectile and `PlayerOwned` only for a player's, so at the true offset the
+// pair is (1,0) on a monster's shot and (0,1) on the player's own, and never (1,1).
+// The old build guessed the offset (`BaseSize - 96`) and scored only that invariant --
+// a zero-filled padding run satisfies it too, so the filter could pick a pair that
+// reads (0,0) on every bullet and discard the whole threat set.  It happened live on
+// 2026-12-09: `count=0 vel=0 own=+2000/s` for 71 s.
+//
+// So the walk **discovers** the run instead of assuming it: every byte offset in
+// `[BaseSize - 0x300, BaseSize - 4)` is a candidate, and a candidate may win only with
+// positive evidence of BOTH kinds of shot -- at least one (1,0) and at least one (0,1)
+// in the same four bytes -- plus no sample where any byte left {0,1} or both were true.
+// Until such a candidate is uniquely proved, bullets are **published unfiltered**; the
+// old code withheld every frame while undecided, which is the same blindness.
+#define PM_OWNER_SCAN        0x300   // window scanned back from the learned BaseSize
+#define PM_OWNER_MIN_SAMPLES 8       // nodes sampled before a candidate may win
+
+static int g_pmOwnerBase = 0;          // BaseSize the window was built from
+static int g_pmOwnerStart = 0;         // first scanned offset (>= 8)
+static int g_pmOwnerCount = 0;         // candidate offsets in the window
+static int g_pmOwnerChosen = -1;       // -1 undecided, >= 0 the resolved offset, -2 off
+static int g_pmOwnerSamples = 0;       // nodes sampled while undecided
+static unsigned short g_pmOwnerSeen[PM_OWNER_SCAN];
+static unsigned short g_pmOwnerBad[PM_OWNER_SCAN];
+static unsigned short g_pmOwnerEnemy[PM_OWNER_SCAN];   // (HitsPlayer,PlayerOwned)=(1,0)
+static unsigned short g_pmOwnerOwn[PM_OWNER_SCAN];     // (0,1): a player-fired shot
+static int g_pmOwnerWalkNodes = 0;     // learned-class nodes with a position this walk
+static int g_pmOwnerWalkDrop = 0;      // of those, discarded by the filter
+static int g_pmOwnerAllDroppedWalks = 0;
+static int g_pmOwnerAmbiguousLogged = 0;
+static int g_pmOwnerDisableLogged = 0;
+
+static void PmOwnerReset(const char* why);
 
 // Runtime state.
 static int  g_pmModeFound = 3;       // 3 = not found
@@ -2320,6 +2515,9 @@ static void PmConsiderMt(unsigned long long nowQpc)
            "watched=%.2fs (of %d tables: %s)\n",
            g_pmMt, g_pmVote[bestIdx].votes, total, g_pmVote[bestIdx].moved,
            g_pmLearningFrames, watched, g_pmVoteUsed, tables);
+    // A new class means a new object layout: the owner run has to be proved again (it
+    // is published unfiltered until then).  A pinned `projmt` never passes through here.
+    PmOwnerReset("projectile class learned");
 }
 
 static void PmPublish(float playerX, float playerY)
@@ -2630,6 +2828,238 @@ static void PmWorldChanged(unsigned long long world)
     }
 }
 
+// Forget everything the discovery learned.  Called when a new projectile class is
+// learned (the MethodTable can change between zones and builds) and on operator
+// request; the walk goes back to publishing unfiltered until the pair is proved again.
+static void PmOwnerReset(const char* why)
+{
+    g_pmOwnerBase = 0;
+    g_pmOwnerStart = 0;
+    g_pmOwnerCount = 0;
+    g_pmOwnerChosen = -1;
+    g_pmOwnerSamples = 0;
+    g_pmOwnerWalkNodes = 0;
+    g_pmOwnerWalkDrop = 0;
+    g_pmOwnerAllDroppedWalks = 0;
+    g_pmOwnerAmbiguousLogged = 0;
+    g_pmOwnerDisableLogged = 0;
+    memset(g_pmOwnerSeen, 0, sizeof g_pmOwnerSeen);
+    memset(g_pmOwnerBad, 0, sizeof g_pmOwnerBad);
+    memset(g_pmOwnerEnemy, 0, sizeof g_pmOwnerEnemy);
+    memset(g_pmOwnerOwn, 0, sizeof g_pmOwnerOwn);
+    if (why && why[0])
+    {
+        LogFmt("projmem owner: restarting discovery (%s); publishing unfiltered for now\n", why);
+    }
+}
+
+// Build the candidate window once the learned BaseSize is known.  Everything the scan
+// reads is inside the object (`off + 3 < BaseSize`), so it cannot fault.
+static void PmOwnerWindow(void)
+{
+    unsigned int baseSize = 0;
+    int start;
+    int count;
+
+    if (g_pmOwnerBase != 0 || g_pmOwnerChosen != -1) return;
+    if (!g_pmMt || !ReadU32(g_pmMt + 4, &baseSize) || baseSize < 0x80)
+    {
+        g_pmOwnerChosen = -2;
+        if (!g_pmOwnerDisableLogged)
+        {
+            g_pmOwnerDisableLogged = 1;
+            Log("projmem owner: the learned type has no readable BaseSize; "
+                "publishing every projectile\n");
+        }
+        return;
+    }
+    start = (int)baseSize - PM_OWNER_SCAN;
+    if (start < 8) start = 8;
+    count = (int)baseSize - 4 - start;
+    if (count < 8 || count > PM_OWNER_SCAN)
+    {
+        g_pmOwnerChosen = -2;
+        return;
+    }
+    g_pmOwnerBase = (int)baseSize;
+    g_pmOwnerStart = start;
+    g_pmOwnerCount = count;
+}
+
+// Read one node's four bytes at every candidate offset and score them.  A sample is
+// only counted for a candidate when all four bytes are booleans; three such failures
+// retire the offset for the run (one is allowed for a node caught while being torn
+// down), and a retired offset is skipped, which keeps a never-armed scan cheap.
+static void PmOwnerSample(unsigned long long node)
+{
+    int i;
+
+    PmOwnerWindow();
+    if (g_pmOwnerChosen != -1 || g_pmOwnerCount == 0) return;
+
+    // Keep the evidence recent.  A zone can spend minutes with nothing but enemy fire;
+    // if the player then fires once, a lifetime-wide "seen" counter would drown that
+    // one (0,1) sample.  Halving the positive counters keeps the last few hundred walks
+    // decisive; `bad` is never forgiven.
+    if (g_pmOwnerSamples >= 400)
+    {
+        for (i = 0; i < g_pmOwnerCount; i++)
+        {
+            g_pmOwnerSeen[i] = (unsigned short)(g_pmOwnerSeen[i] >> 1);
+            g_pmOwnerEnemy[i] = (unsigned short)(g_pmOwnerEnemy[i] >> 1);
+            g_pmOwnerOwn[i] = (unsigned short)(g_pmOwnerOwn[i] >> 1);
+        }
+        g_pmOwnerSamples = 200;
+    }
+
+    for (i = 0; i < g_pmOwnerCount; i++)
+    {
+        unsigned long long off;
+        unsigned char hp;
+        unsigned char lr;
+        unsigned char po;
+        unsigned char ia;
+        // The first sample rejects almost every offset (most object bytes are not in
+        // {0,1}); a rejected offset is dead for the run, which is what keeps the scan
+        // cheap if the player never fires and the filter never arms.
+        if (g_pmOwnerBad[i] > 2) continue;
+        off = (unsigned long long)g_pmOwnerStart + (unsigned long long)i;
+        hp = *(volatile unsigned char*)(node + off);
+        lr = *(volatile unsigned char*)(node + off + 1);
+        po = *(volatile unsigned char*)(node + off + 2);
+        ia = *(volatile unsigned char*)(node + off + 3);
+        if (hp <= 1 && lr <= 1 && po <= 1 && ia <= 1 && (hp & po) == 0)
+        {
+            if (g_pmOwnerSeen[i] < 60000) g_pmOwnerSeen[i]++;
+            if (hp && !po)
+            {
+                if (g_pmOwnerEnemy[i] < 60000) g_pmOwnerEnemy[i]++;
+            }
+            else if (!hp && po)
+            {
+                if (g_pmOwnerOwn[i] < 60000) g_pmOwnerOwn[i]++;
+            }
+        }
+        else
+        {
+            if (g_pmOwnerBad[i] < 60000) g_pmOwnerBad[i]++;
+        }
+    }
+    g_pmOwnerSamples++;
+}
+
+// Pick the offset only when one candidate is the unique one that has seen both a
+// monster shot and a player shot.  Ambiguity is not resolved by preference: the walk
+// keeps publishing unfiltered until the evidence separates the candidates.
+static void PmOwnerTryResolve(void)
+{
+    int i;
+    int eligible = 0;
+    int best = -1;
+
+    if (g_pmOwnerChosen != -1 || g_pmOwnerSamples < PM_OWNER_MIN_SAMPLES) return;
+    for (i = 0; i < g_pmOwnerCount; i++)
+    {
+        unsigned int positive;
+        if (g_pmOwnerBad[i] > 2) continue;
+        if (g_pmOwnerSeen[i] < PM_OWNER_MIN_SAMPLES) continue;
+        if (g_pmOwnerEnemy[i] == 0 || g_pmOwnerOwn[i] == 0) continue;
+        positive = (unsigned int)g_pmOwnerEnemy[i] + (unsigned int)g_pmOwnerOwn[i];
+        // Allow a minority of (0,0) projectiles (a harmless visual), but require that
+        // most samples actually look like one of the two kinds of shot.
+        if (positive * 5u < (unsigned int)g_pmOwnerSeen[i] * 4u) continue;
+        eligible++;
+        if (best < 0 || g_pmOwnerSeen[i] > g_pmOwnerSeen[best]) best = i;
+    }
+    if (eligible == 1 && best >= 0)
+    {
+        g_pmOwnerChosen = g_pmOwnerStart + best;
+        LogFmt("projmem owner filter: hits=0x%x owned=0x%x from %d samples "
+               "(mt base=0x%x, both enemy and player shots seen)\n",
+               (unsigned)g_pmOwnerChosen, (unsigned)(g_pmOwnerChosen + 2),
+               g_pmOwnerSamples, (unsigned)g_pmOwnerBase);
+    }
+    else if (eligible > 1 && !g_pmOwnerAmbiguousLogged)
+    {
+        g_pmOwnerAmbiguousLogged = 1;
+        LogFmt("projmem owner: %d candidate byte runs fit the evidence; "
+               "publishing unfiltered until one is unique\n", eligible);
+    }
+}
+
+// 1 when this node must not be published: a player-owned projectile (own or another
+// player's) or one the client could never test against a player-side entity.  While the
+// offset is undecided this only samples the node and returns 0 -- the bullet is
+// published, because a dodge that cannot see its threats is worse than one that sees
+// the player's own muzzle.
+static int PmOwnerFiltered(unsigned long long node)
+{
+    unsigned char hp;
+    unsigned char lr;
+    unsigned char po;
+    unsigned char ia;
+
+    if (g_pmOwnerChosen == -2) return 0;
+    if (g_pmOwnerChosen < 0)
+    {
+        PmOwnerSample(node);
+        return 0;
+    }
+
+    hp = *(volatile unsigned char*)(node + (unsigned long long)g_pmOwnerChosen);
+    lr = *(volatile unsigned char*)(node + (unsigned long long)g_pmOwnerChosen + 1);
+    po = *(volatile unsigned char*)(node + (unsigned long long)g_pmOwnerChosen + 2);
+    ia = *(volatile unsigned char*)(node + (unsigned long long)g_pmOwnerChosen + 3);
+    if (hp > 1 || lr > 1 || po > 1 || ia > 1 || (hp & po) != 0)
+    {
+        // The offset was proved once and has now stopped reading as the four booleans
+        // (a build change, a recycler race, or a wrong pick).  Never filter again.
+        int badOff = g_pmOwnerChosen;
+        g_pmOwnerChosen = -2;
+        if (!g_pmOwnerDisableLogged)
+        {
+            g_pmOwnerDisableLogged = 1;
+            LogFmt("projmem owner: read %u/%u/%u/%u at 0x%x is not the boolean run; "
+                   "publishing every projectile\n",
+                   (unsigned)hp, (unsigned)lr, (unsigned)po, (unsigned)ia,
+                   (unsigned)badOff);
+        }
+        return 0;
+    }
+    return (po || !hp) ? 1 : 0;
+}
+
+// Per-walk bookkeeping for the discovery and for the "the filter is discarding the
+// whole threat set" guard.  Called once at the end of PmWalk.
+static void PmOwnerEndWalk(void)
+{
+    PmOwnerTryResolve();
+    if (g_pmOwnerChosen >= 0)
+    {
+        if (g_pmOwnerWalkNodes >= 4 && g_pmOwnerWalkDrop == g_pmOwnerWalkNodes)
+        {
+            g_pmOwnerAllDroppedWalks++;
+            // Ninety walks is 1.5 s at 60 Hz.  Holding fire can legitimately drop a
+            // whole muzzle burst for longer than that, so the bar is deliberately high;
+            // the point is to notice a filter that has been discard-everything for long
+            // enough to be the observed failure, not to second-guess one volley.
+            if (g_pmOwnerAllDroppedWalks >= 90 && !g_pmOwnerDisableLogged)
+            {
+                g_pmOwnerChosen = -2;
+                g_pmOwnerDisableLogged = 1;
+                Log("projmem owner: the filter has withheld every projectile for 90 "
+                    "walks; publishing every projectile from now on\n");
+            }
+        }
+        else
+        {
+            g_pmOwnerAllDroppedWalks = 0;
+        }
+    }
+    g_pmOwnerWalkNodes = 0;
+    g_pmOwnerWalkDrop = 0;
+}
+
 static void PmWalk(unsigned long long nowQpc)
 {
     unsigned long long arr = 0;
@@ -2761,6 +3191,22 @@ static void PmWalk(unsigned long long nowQpc)
                     {
                         g_pmVote[voteIdx].moved++;
                     }
+                }
+            }
+
+            // PLAYER-OWNED AND HARMLESS PROJECTILES ARE NOT THREATS -- once the
+            // HitsPlayer/PlayerOwned run has been *proved* from the live objects.  Until
+            // then the node is published (see `PmOwnerFiltered`); withholding while
+            // undecided is what emptied the threat set on 2026-12-09.
+            if (isBullet && havePos)
+            {
+                int ownerState = PmOwnerFiltered(node);
+                if (g_pmOwnerChosen >= 0) g_pmOwnerWalkNodes++;
+                if (ownerState > 0)
+                {
+                    g_pmOwnerSkipped++;
+                    if (g_pmOwnerChosen >= 0) g_pmOwnerWalkDrop++;
+                    isBullet = 0;
                 }
             }
 
@@ -2957,6 +3403,8 @@ static void PmWalk(unsigned long long nowQpc)
             LogFmt("projwalk fault #%d count=%d arr=0x%llx (read aborted, nothing published)\n",
                    g_pmFaults, count, arr);
         }
+        g_pmOwnerWalkNodes = 0;
+        g_pmOwnerWalkDrop = 0;
         return;
     }
 
@@ -3013,6 +3461,7 @@ static void PmWalk(unsigned long long nowQpc)
     PmMoveSurvey(nowQpc, arr, count);
 
     if (learning) PmConsiderMt(nowQpc);
+    PmOwnerEndWalk();
     PmPublish(px, py);
 
     // Identity probe: the first published bullet is dumped once, and again after
@@ -4765,6 +5214,33 @@ static void IntegratorDetour(void* world, float logicDt, float frameDt)
         if (gi) g_gameInputPtr = gi;
         if (gi)
         {
+            // THE PLAYER'S HELD DIRECTION, READ BEFORE THE COMMAND OVERWRITES IT.  The
+            // input poll runs earlier in the frame; its `MoveAngle`/`Moving` are the
+            // request the movement law is about to consume.  Reading them here and
+            // publishing them is what lets the host build the forward goal the old
+            // adapter built (a point in front of the player's hands) while it is also
+            // steering -- after `WriteInput` below, the only angle left is the dodge's.
+            {
+                float heldAngle = 0.0f;
+                unsigned char heldMoving = 0;
+                if (ReadField(gi + g_angleOff, &heldAngle, 4) &&
+                    ReadField(gi + g_movingOff, &heldMoving, 1))
+                {
+                    g_inputAngle = heldAngle;
+                    g_inputMoving = heldMoving ? 1 : 0;
+                    g_inputValid = 1;
+                    // PER TICK, NOT PER WINDOW.  The writer thread publishes the state block
+                    // once a second (`window=1`), and an intent that old is not a goal -- it is
+                    // history.  These three cells are written here, on the client's tick, so
+                    // the host's 50 Hz poll reads the frame the input poll produced.
+                    if (g_shared)
+                    {
+                        g_shared->inputAngle = heldAngle;
+                        g_shared->inputMoving = (int)g_inputMoving;
+                        g_shared->inputValid = 1;
+                    }
+                }
+            }
             // Two requesters, one actuator: a live host's cmdSteer, or the
             // one-shot steer=1 validation.  Both are keyboard-free.
             float angle = 0.0f;
@@ -4898,7 +5374,7 @@ static DWORD WINAPI WriterThread(LPVOID param)
                 "  pid=%lu base=0x%llx clock=%.0f Hz\n"
                 "  frame=0x%llx frame2=0x%llx fnsize=%llu capture=%d dump=%d hexbytes=%u\n"
                 "  anchors: qpc=%s send=%s recv=%s wsasend=%s wsarecv=%s\n"
-                "  discover=%d steer=%d steerangle=%.5f steerseconds=%.1f watch=%d watchms=%llu live=%d focusguard=%d spawnlog=%d\n"
+                "  discover=%d steer=%d steerangle=%.5f steerseconds=%.1f watch=%d watchms=%llu live=%d focusguard=%d spawnlog=%d hitlog=%d\n"
                 "  window=%.1fs limit=%llus\n\n",
                 (unsigned long)GetCurrentProcessId(), g_base, g_qpf,
                 g_frameRva, g_frameRva2, g_frameFnSize, g_captureWire, g_dumpWire,
@@ -4910,7 +5386,7 @@ static DWORD WINAPI WriterThread(LPVOID param)
                 g_anchors[A_WSARECV].slot ? "yes" : "NO",
                 g_wantDiscover, g_wantSteer, g_steerAngle, g_steerSeconds,
                 g_wantWatch, g_watchMs,
-                g_wantLive, g_focusGuard, g_logSpawns,
+                g_wantLive, g_focusGuard, g_logSpawns, g_logHits,
                 (double)g_windowMs / 1000.0, g_seconds);
     Log(header);
 
@@ -5167,6 +5643,7 @@ static void Start(void)
         LogFmt("projmem: pinned layeroff=0x%llx listoff=%lld mode=%d mt=0x%llx (verifying)\n",
                g_pmLayerOff, g_pmListOff, g_pmListMode, g_pmMt);
     }
+    g_logHits         = (int)CfgU64(ini, "hitlog", "DRELAY_STATE_HITLOG", 0);
     {
         char keyName[16];
         CfgStr(ini, "steerkey", "DRELAY_STATE_STEERKEY", keyName, sizeof keyName, "w");
@@ -5221,7 +5698,7 @@ static void Start(void)
         g_proj->pid = (unsigned int)GetCurrentProcessId();
     }
 
-    // The live projectile positions are a third mapping: a snapshot with a
+    // The live projectile positions are their own mapping: a snapshot with a
     // sequence counter, not an event ring, because the host wants "where are
     // they now" every frame rather than a history.
     g_pmMap = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0,
@@ -5237,6 +5714,19 @@ static void Start(void)
         g_pm->listoff = -1;
         g_pm->listmode = 3;
         g_pm->state = 0;
+    }
+
+    // Hits are their own mapping for the same event-queue reason as the spawns:
+    // a hit is a removal, not a field of the state snapshot.
+    g_hitMap = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0,
+                                  (DWORD)sizeof(HitShared), HIT_NAME);
+    if (g_hitMap) g_hit = (HitShared*)MapViewOfFile(g_hitMap, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+    if (g_hit)
+    {
+        ZeroMemory(g_hit, sizeof(HitShared));
+        g_hit->magic = HIT_MAGIC;
+        g_hit->version = 1;
+        g_hit->pid = (unsigned int)GetCurrentProcessId();
     }
 
     RegisterSelfTid();
@@ -5285,6 +5775,8 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
         if (g_projMap) { CloseHandle(g_projMap); g_projMap = NULL; }
         if (g_pm) { UnmapViewOfFile(g_pm); g_pm = NULL; }
         if (g_pmMap) { CloseHandle(g_pmMap); g_pmMap = NULL; }
+        if (g_hit) { UnmapViewOfFile(g_hit); g_hit = NULL; }
+        if (g_hitMap) { CloseHandle(g_hitMap); g_hitMap = NULL; }
     }
     return TRUE;
 }

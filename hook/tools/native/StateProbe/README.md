@@ -102,6 +102,7 @@ fallback writes every one it found; the count is published as `steerCopies`.
 | `steer`, `steerangle`, `steerseconds` | one-shot steering validation |
 | `steerkey`, `steerspeed`, `movespeedoffset` | held key (discovery/watch), speed to write, MoveSpeed offset (only used when the layout was confirmed) |
 | `spawnlog` | write one line per accepted spawn and the reason for each rejected 0x56 frame (default 0; the operator script sets 1) |
+| `hitlog` | write one line per accepted `ProjHit` (0x66) and the reason for each rejected one (default 0; the operator scripts set 1) |
 | `focusguard` | discovery/watch only: take the game's own window back when it is not foreground (default 1). Live `cmdSteer` no longer needs it |
 | `hook`, `hookrva` | detour the movement integrator (default `hook=0`, `hookrva=0x45b350` on 5.9.0) so live steering can write `GameInput` with no key |
 | `sceneoff`, `inputoff`, `angleoff`, `movingoff`, `speedoff`, `playeroff`, `posxoff` | the measured `World → GameScene → GameInput`/`Player` layout the hook reads (5.9.0 defaults) |
@@ -245,6 +246,23 @@ A zone change does **not** always replace `World` (run 6 returned to the Nexus w
 pointer); the layer at the same offset then simply holds the new zone's nodes and the walk
 follows it without a hint — `nodes=` and the bullets change, `frames=` keeps rising.
 
+**Player-owned projectiles are filtered in the walk — but only on proof.** The client
+sets two booleans on every `Projectile`: `HitsPlayer` (the `Hit()` dispatch; false for
+every player-fired shot) and `PlayerOwned` (true only for a player's shot). They are not
+on the wire but they are in the live object as four consecutive bytes, declared
+`HitsPlayer`, `lockRotation`, `PlayerOwned`, `IsAbility`. The offset is **discovered,
+not assumed**: the old build guessed `BaseSize - 96`; against the real client that byte
+is a zero field, and a zero pair satisfies the "never both true" invariant, so the filter
+discarded every threat for a whole run (`count=0 vel=0 own=+2000/s`, 2026-12-09). The
+walk now scans `BaseSize - 0x300 … BaseSize - 4` and a candidate may win only with
+**positive evidence of both kinds of shot** — at least one `(1,0)` (a monster's) and at
+least one `(0,1)` (a player's) in the same four bytes — with no sample outside `{0,1}`
+and never both true. Until one candidate is unique the bullets are **published
+unfiltered**: withholding an unclassified frame is the blindness the bug produced.
+`own=` counts the omissions; `projmem owner filter: …` names the proved offset and
+`projmem owner: … publishing unfiltered` says why the filter is not armed. A filter that
+then withholds every projectile for 90 consecutive walks disables itself and logs it.
+
 **Identity across ticks is published.** `serial` is the node's `+0xD0` value: measured unique
 across the nodes of one class at one tick (run 6: 1866-1869; run 7: 515/520/524; run 8:
 347/349), stable over a node's life (run 8: the whole node unchanged over 20 walks; run 9: a
@@ -292,12 +310,45 @@ may not decide in the walk the votes arrive in; its `projgate` line must also re
 both ways: a good pin arms with `pinned layer verified … (no scan)` and no `projfind FOUND`,
 a wrong pin falls back to the scan.
 
-**Velocity evidence in the log.** `projmem state=... count=N vel=M` says how many published
-bullets carry a measured velocity *on that frame*; `projmem vel ok n=... at=(..) vel=(..)
+**Velocity evidence in the log.** `projmem state=... count=N vel=M own=K` says how many published
+bullets carry a measured velocity *on that frame* and how many player-owned/harmless
+projectiles the `HitsPlayer`/`PlayerOwned` filter withheld; `projmem vel ok n=... at=(..) vel=(..)
 max=..` is the first real measurement (not record 0 — the first bullet of the first frame has
 no previous position yet, which is why the older `projmem bullets` line could look empty);
 `projmem vel NONE` appears after ~2 s of bullets with no measurable velocity and names the
-gate that rejected them (`prevmiss`, `jumps`, `dtzero`, `same`).
+gate that rejected them (`prevmiss`, `jumps`, `dtzero`, `same`). `SH_NOOWNER=1` leaves
+every byte of the synthetic object zero: the walk must log **no** `owner filter` line and
+must still publish a non-zero `count` (the 2026-12-09 live regression); `SH_OWNPROJ=1`
+places the four booleans at an offset the probe is not told, so a passing test cannot be
+passing on the old `BaseSize - 96` guess.
+
+### Hits: the removal evidence (`drelayHits`)
+
+`ProjHit` is decoded in the DLL too, from the send hook, and published to its own
+shared block, `drelayHits`: a ring of 256 records, header 48 bytes then 24 bytes each
+(`qpc`, `ProjectileId`, `ObjectId`, `PlayerProj`). Field order is the one in
+`WIRE-STATE-SPEC.md` §2.7 (`Time` varint → `ProjectileId` varint → `ObjectId` varint →
+`PlayerProj` bool); a frame is accepted only when the walk consumes it exactly.
+
+That matters because the wire never retracts a spawn: without the hit stream the dodge
+host keeps every projectile for `--max-age` and dodges ghosts. The host now prunes the
+bullet a hit names and logs its predicted position at the hit against the player's actual
+position (`pred`, `player`, `gap`) with the family and age — which is the measurement the
+first live verdict asked for.
+
+With `hitlog=1` (the operator scripts) every accepted hit is a durable line:
+
+```
+hit t=HH:MM:SS.mmm pid=123671 oid=454238 playerproj=0 player=(100.250,-49.900)
+```
+
+`pid` is `StartId + bulletIndex`, `playerproj=0` means an enemy shot hit the local player,
+and `player=(x,y)` is the client's last `Move`. With those three, `hit_join.py` and
+`hit_angle.py` run from the probe log alone, no relay needed.
+
+`Test-StateProbe.ps1` pins one real 5.9.0 `ProjHit` frame through the synthetic host
+(ProjectileId 123671, ObjectId 454238, PlayerProj false), so the C++ walk is checked
+against a live capture rather than a hand-built buffer.
 
 ## What this does not do yet
 
@@ -313,9 +364,9 @@ gate that rejected them (`prevmiss`, `jumps`, `dtzero`, `same`).
 ## Offline test
 
 ```powershell
-.\Test-StateProbe.ps1     # 60 checks: framing, parsers (Move/HealthUpdate/Projectiles),
+.\Test-StateProbe.ps1     # 67 checks: framing, parsers (Move/HealthUpdate/Projectiles/ProjHit),
                           # frame band, four-phase scan, Moving-byte offset, slot restore,
-                          # and the projectile memory walk against a fabricated world.
+                          # the hit ring, and the projectile memory walk against a fabricated world.
 ```
 
 ## Direct call (2026-12-09)

@@ -88,6 +88,14 @@ Check 'an aoe tail is skipped, not allowed to discard its projectiles' ($null -n
 $spawnLines = ($text | Select-String -Pattern '^spawn t=\d\d:\d\d:\d\d\.\d\d\d owner=\d+ start=\d+ idx=').Count
 Check 'each decoded spawn is written to the log' ($spawnLines -gt 100) "$spawnLines lines"
 
+$hitLine = $text | Select-String -Pattern 'hits frames=(\d+) hits=(\d+) rejected=(\d+) last pid=(-?\d+) oid=(-?\d+) playerproj=(\d+)' | Select-Object -Last 1
+Check 'a ProjHit frame is decoded from send()' ($hitLine -and [int]$hitLine.Matches[0].Groups[1].Value -gt 0) $(if ($hitLine) { "$($hitLine.Matches[0].Groups[1].Value) frames" } else { '' })
+Check 'the hit parser recovers the projectile id' ($hitLine -and [long]$hitLine.Matches[0].Groups[4].Value -eq 123671) $(if ($hitLine) { "pid=$($hitLine.Matches[0].Groups[4].Value)" } else { '' })
+Check 'the hit parser recovers the object id and PlayerProj' ($hitLine -and [long]$hitLine.Matches[0].Groups[5].Value -eq 454238 -and $hitLine.Matches[0].Groups[6].Value -eq '0') ''
+Check 'no ProjHit frame is rejected' ($hitLine -and [int]$hitLine.Matches[0].Groups[3].Value -eq 0) $(if ($hitLine) { "$($hitLine.Matches[0].Groups[3].Value) rejected" } else { '' })
+$hitLines = ($text | Select-String -Pattern '^hit t=\d\d:\d\d:\d\d\.\d\d\d pid=123671 oid=454238 playerproj=0 player=\(').Count
+Check 'each decoded hit is written to the log' ($hitLines -gt 10) "$hitLines lines"
+
 $cand = $text | Select-String -Pattern 'discover candidates after phase 4: (\d+)' | Select-Object -Last 1
 Check 'the four-phase scan leaves exactly one candidate' ($cand -and [int]$cand.Matches[0].Groups[1].Value -eq 1) $(if ($cand) { $cand.Matches[0].Groups[1].Value + ' candidates' } else { '' })
 $found = $text | Select-String -Pattern 'discover FOUND moveangle=0x([0-9a-f]+) .* moving=0x([0-9a-f]+)'
@@ -166,6 +174,45 @@ Check 'every published bullet carries its velocity in the snapshot' `
     (($wt | Select-String -Pattern 'projmem state=2 .*count=([1-9]\d*) vel=([1-9]\d*)').Count -gt 0)
 Check 'the walk is armed (state=2) and publishes a non-zero count' `
     (($wt | Select-String -Pattern 'projmem state=2 mt=0x[0-9a-f]+ count=[1-9]').Count -gt 0)
+
+# THE PLAYER'S OWN SHOTS ARE NOT THREATS.  The synthetic first bullet carries
+# `HitsPlayer=0, PlayerOwned=1` (the pair the real client sets for a player-owned
+# projectile).  The walk must DISCOVER that four-boolean run inside the object (the
+# fake places it away from the old `BaseSize - 96` guess), having seen both a
+# monster shot and a player shot, and then stop publishing the player's bullet;
+# `own=` counts the omissions.
+Write-Host "`nprojectile memory walk, a player-owned projectile:`n"
+$ownLog = Join-Path $outDir 'world-ownprojectile.log'
+if (Test-Path -LiteralPath $ownLog) { Remove-Item -LiteralPath $ownLog -Force }
+$env:SH_OWNPROJ = '1'
+$ownExit = Invoke-Host @('--world', $dll, $ownLog, '10')
+Remove-Item Env:\SH_OWNPROJ -ErrorAction SilentlyContinue
+$ownt = if (Test-Path -LiteralPath $ownLog) { Get-Content -LiteralPath $ownLog } else { @() }
+$ownFilter = $ownt | Select-String -Pattern 'projmem owner filter: hits=0x[0-9a-f]+ owned=0x[0-9a-f]+ from (\d+) samples' | Select-Object -Last 1
+Check 'the owner booleans are resolved from the learned type' ($null -ne $ownFilter) $(if ($ownFilter) { $ownFilter.Line.Trim() } else { '' })
+$ownCount = $ownt | Select-String -Pattern 'projmem state=2 .* own=(\d+) ' | Select-Object -Last 1
+Check 'a player-owned projectile is not published' `
+    ($ownCount -and [long]$ownCount.Matches[0].Groups[1].Value -gt 0) `
+    $(if ($ownCount) { "own=$($ownCount.Matches[0].Groups[1].Value)" } else { '' })
+
+# THE LIVE REGRESSION OF 2026-12-09.  The old build assumed the booleans were at
+# `BaseSize - 96`; against the real client that offset read a zero field, so the
+# "never both true" check passed on (0,0) and the filter withheld EVERY projectile
+# (dodge.log: threats=0 for 71 s).  Here the object has no boolean run at all.  The
+# walk must publish the bullets, not invent a filter from a zero-filled run.
+Write-Host "`nprojectile memory walk, no discoverable owner run (the 12-09 defect):`n"
+$noLog = Join-Path $outDir 'world-noowner.log'
+if (Test-Path -LiteralPath $noLog) { Remove-Item -LiteralPath $noLog -Force }
+$env:SH_NOOWNER = '1'
+$noExit = Invoke-Host @('--world', $dll, $noLog, '10')
+Remove-Item Env:\SH_NOOWNER -ErrorAction SilentlyContinue
+$not = if (Test-Path -LiteralPath $noLog) { Get-Content -LiteralPath $noLog } else { @() }
+Check 'no owner filter is invented from a zero-filled object' `
+    ($null -eq ($not | Select-String -Pattern 'projmem owner filter: hits=' ))
+$noCount = $not | Select-String -Pattern 'projmem state=2 .* count=([1-9]\d*) ' | Select-Object -Last 1
+Check 'bullets are still published while the owner run is unknown' `
+    ($null -ne $noCount) `
+    $(if ($noCount) { $noCount.Line.Trim() } else { '' })
 
 # The fallback: World.Player points at an object that is not in the layer, which
 # is what a wrong player offset looks like. The position witness must find it.

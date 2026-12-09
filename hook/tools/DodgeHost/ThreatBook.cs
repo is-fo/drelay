@@ -26,6 +26,11 @@
 // THE AGE IS MEASURED, NOT ASSUMED.  `ProjRec.qpc` is written when the relay's `recv` hook
 // sees the frame, so `now - qpc` is the flight age at decision time.  Samples start at `age`,
 // not zero: a bullet 400 ms into its flight must not be re-simulated from its spawn.
+//
+// THE ONE THING THAT REMOVES A THREAT IS A HIT.  `ProjHit` (0x66) says the client resolved a
+// hit for `StartId + bulletIndex`; `IngestHits` marks that bullet dead and `Fill` skips it, so
+// the book holds no ghost for a projectile the wire has already retired.  Expiry by age is the
+// only other removal -- the wire says nothing about a projectile that expires or hits a wall.
 
 using System;
 using System.Collections.Generic;
@@ -42,7 +47,11 @@ namespace Drelay.DodgeHost
         private readonly List<SpawnRec> _spawns = new List<SpawnRec>();
         private readonly List<Candidate> _candidates = new List<Candidate>();
         private readonly List<Trajectory> _pool = new List<Trajectory>();
+        private readonly List<ThreatInfo> _info = new List<ThreatInfo>();
+        private readonly HashSet<int> _deadBullets = new HashSet<int>();
+        private readonly List<HitRec> _newHits = new List<HitRec>();
         private RingCursor _cursor;
+        private RingCursor _hitCursor;
 
         /// <summary>Total spawn records this host has consumed.</summary>
         public long Ingested;
@@ -52,6 +61,18 @@ namespace Drelay.DodgeHost
 
         /// <summary>Records read but rejected before they became threats (owner filter, age).</summary>
         public long Filtered;
+
+        /// <summary>The bullets the wire has reported as hits (and therefore dead).</summary>
+        public long HitsApplied;
+
+        /// <summary>Hit records the ring overwrote before this host read them.</summary>
+        public long HitsDropped;
+
+        /// <summary>The hit records read by the most recent <see cref="IngestHits"/>.</summary>
+        public IReadOnlyList<HitRec> NewHits => _newHits;
+
+        /// <summary>Per-threat metadata, parallel to the last <see cref="Fill"/> (dump-threats).</summary>
+        public IReadOnlyList<ThreatInfo> Info => _info;
 
         public long CursorNext => _cursor.Next;
 
@@ -66,16 +87,35 @@ namespace Drelay.DodgeHost
             _spawns.Add(rec);
         }
 
+        /// <summary>Test seam: mark a bullet id dead without a hit ring.  Offline checks only.</summary>
+        public bool RemoveBullet(int projectileId)
+        {
+            SpawnRec spawn;
+            if (!TryFindSpawn(projectileId, out spawn)) return false;
+            _deadBullets.Add(projectileId);
+            return true;
+        }
+
         public void Clear()
         {
             _spawns.Clear();
+            _deadBullets.Clear();
+            _newHits.Clear();
             _cursor = default(RingCursor);
+            _hitCursor = default(RingCursor);
         }
 
         public void Prime(long head)
         {
             _cursor.Prime(head);
             _spawns.Clear();
+            _deadBullets.Clear();
+        }
+
+        /// <summary>Point the hit cursor at `head` without replaying history.</summary>
+        public void PrimeHits(long head)
+        {
+            _hitCursor.Prime(head);
         }
 
         /// <summary>Reads the ring's new records.  Returns how many were appended.</summary>
@@ -102,6 +142,7 @@ namespace Drelay.DodgeHost
             if (_spawns.Count > MaxSpawns)
             {
                 int drop = _spawns.Count - MaxSpawns;
+                for (int i = 0; i < drop; i++) ForgetBullets(_spawns[i]);
                 _spawns.RemoveRange(0, drop);
                 Filtered += drop;
             }
@@ -117,14 +158,134 @@ namespace Drelay.DodgeHost
             return false;
         }
 
+        /// <summary>
+        /// Reads the hit ring's new records and marks the named bullets dead.  A hit is the
+        /// only removal evidence the wire carries, so this is what stops the host dodging the
+        /// ghost of a bullet that already hit, expired or hit a wall an hour of frames ago.
+        /// Returns how many bullets were newly marked dead (a hit whose spawn has aged out
+        /// removes nothing); `NewHits` holds every record read for the caller's log.
+        /// </summary>
+        public int IngestHits(IHitChannel ring, double qpcFrequency)
+        {
+            _newHits.Clear();
+            if (ring == null) return 0;
+            long first;
+            int count;
+            _hitCursor.Advance(ring.Head, HitRing.Capacity, out first, out count);
+            HitsDropped = _hitCursor.Dropped;
+            if (count <= 0) return 0;
+
+            int applied = 0;
+            for (int i = 0; i < count; i++)
+            {
+                HitRec hit;
+                if (!ring.TryRead(first + i, out hit)) continue;
+                hit.HitSeconds = qpcFrequency > 0.0 ? hit.Qpc / qpcFrequency : 0.0;
+                _newHits.Add(hit);
+                if (RemoveBullet(hit.ProjectileId))
+                {
+                    HitsApplied++;
+                    applied++;
+                }
+            }
+            return applied;
+        }
+
+        /// <summary>
+        /// Finds the spawn a `ProjectileId` belongs to.  The wire's id is `StartId + i` for
+        /// bullet `i` of a fan (`Entity.cs:1918`), so the match is a range, not equality.  The
+        /// newest matching spawn wins: ids are reused after a long enough run.
+        /// </summary>
+        public bool TryFindSpawn(int projectileId, out SpawnRec spawn)
+        {
+            for (int i = _spawns.Count - 1; i >= 0; i--)
+            {
+                SpawnRec s = _spawns[i];
+                int amount = s.Amount < 1 ? 1 : s.Amount;
+                if (projectileId >= s.StartId && projectileId < s.StartId + amount)
+                {
+                    spawn = s;
+                    return true;
+                }
+            }
+            spawn = default(SpawnRec);
+            return false;
+        }
+
+        /// <summary>
+        /// Turns one hit into the numbers the operator asked for: where the host believed the
+        /// bullet was at the hit instant, and where the player (and therefore the collision)
+        /// actually was.  `matched` is false when the spawn is no longer in the book, which is
+        /// itself a measurement (a hit older than `--max-age`).
+        /// </summary>
+        public bool TryDescribeHit(HitRec hit, float playerX, float playerY, HostOptions options,
+                                   out HitReport report)
+        {
+            report = default(HitReport);
+            report.ProjectileId = hit.ProjectileId;
+            report.ObjectId = hit.ObjectId;
+            report.PlayerProj = hit.PlayerProj;
+            report.PlayerX = playerX;
+            report.PlayerY = playerY;
+
+            SpawnRec spawn;
+            if (!TryFindSpawn(hit.ProjectileId, out spawn))
+            {
+                // The spawn has already aged out of the book; the hit is a real event we can
+                // no longer place.  The caller logs it as unmatched rather than guessing.
+                return false;
+            }
+
+            int amount = spawn.Amount < 1 ? 1 : spawn.Amount;
+            int bullet = hit.ProjectileId - spawn.StartId;
+            float gapRadians = GapRadians(spawn.AngleGap, options);
+            float centre = (amount - 1) * 0.5f;
+            float angle = spawn.Angle + gapRadians * (bullet - centre);
+            float speed = SpeedFor(spawn.OwnerType, options);
+            double age = hit.HitSeconds - spawn.SpawnSeconds;
+            if (age < 0.0) age = 0.0;
+
+            float predX = spawn.X + speed * (float)age * (float)Math.Cos(angle);
+            float predY = spawn.Y + speed * (float)age * (float)Math.Sin(angle);
+
+            report.Matched = true;
+            report.OwnerId = spawn.OwnerId;
+            report.OwnerType = spawn.OwnerType;
+            report.StartId = spawn.StartId;
+            report.Index = spawn.Index;
+            report.Amount = amount;
+            report.Bullet = bullet;
+            report.Angle = angle;
+            report.Speed = speed;
+            report.Age = age;
+            report.PredX = predX;
+            report.PredY = predY;
+            report.SpawnX = spawn.X;
+            report.SpawnY = spawn.Y;
+            report.Gap = (float)Math.Sqrt(
+                ((predX - playerX) * (predX - playerX)) + ((predY - playerY) * (predY - playerY)));
+            return true;
+        }
+
         /// <summary>Drops spawns past `--max-age`.  A record is an event, not a state.</summary>
         public void Expire(double nowSeconds, HostOptions options)
         {
             for (int i = _spawns.Count - 1; i >= 0; i--)
             {
                 double age = nowSeconds - _spawns[i].SpawnSeconds;
-                if (age > options.MaxAge || age < -2.0) _spawns.RemoveAt(i);
+                if (age > options.MaxAge || age < -2.0)
+                {
+                    ForgetBullets(_spawns[i]);
+                    _spawns.RemoveAt(i);
+                }
             }
+        }
+
+        /// <summary>Drops the hit flags of a spawn that is leaving the book, so the set is bounded.</summary>
+        private void ForgetBullets(SpawnRec spawn)
+        {
+            int amount = spawn.Amount < 1 ? 1 : spawn.Amount;
+            for (int b = 0; b < amount; b++) _deadBullets.Remove(spawn.StartId + b);
         }
 
         /// <summary>
@@ -135,6 +296,7 @@ namespace Drelay.DodgeHost
         {
             snapshot.Threats.Clear();
             _candidates.Clear();
+            _info.Clear();
 
             float px = snapshot.Player.X;
             float py = snapshot.Player.Y;
@@ -155,6 +317,7 @@ namespace Drelay.DodgeHost
 
                 for (int b = 0; b < amount; b++)
                 {
+                    if (_deadBullets.Contains(spawn.StartId + b)) continue;   // the wire said it hit
                     float angle = spawn.Angle + gap * (b - centre);
                     float x = spawn.X + speed * (float)age * (float)Math.Cos(angle);
                     float y = spawn.Y + speed * (float)age * (float)Math.Sin(angle);
@@ -188,7 +351,38 @@ namespace Drelay.DodgeHost
                 Trajectory t = Rent(i);
                 FillTrajectory(t, _candidates[i], options);
                 snapshot.Threats.Add(t);
+                _info.Add(Describe(t, _candidates[i], px, py));
             }
+        }
+
+        /// <summary>The per-threat facts a `--dump-threats` run needs and a `Trajectory` must not carry.</summary>
+        private static ThreatInfo Describe(Trajectory t, Candidate c, float px, float py)
+        {
+            float min2 = float.MaxValue;
+            for (int s = 0; s < t.Count; s++)
+            {
+                float dx = t.Xs[s] - px;
+                float dy = t.Ys[s] - py;
+                float d2 = (dx * dx) + (dy * dy);
+                if (d2 < min2) min2 = d2;
+            }
+            float liveDx = t.LiveX - px;
+            float liveDy = t.LiveY - py;
+            ThreatInfo info = default(ThreatInfo);
+            info.Key = t.Key;
+            info.Source = SourceWire;
+            info.OwnerId = c.Spawn.OwnerId;
+            info.OwnerType = c.Spawn.OwnerType;
+            info.StartId = c.Spawn.StartId;
+            info.Index = c.Spawn.Index;
+            info.Bullet = c.Bullet;
+            info.Amount = c.Amount;
+            info.Age = c.Age;
+            info.LiveX = t.LiveX;
+            info.LiveY = t.LiveY;
+            info.ToPlayer = (float)Math.Sqrt((liveDx * liveDx) + (liveDy * liveDy));
+            info.MinDistance = min2 == float.MaxValue ? info.ToPlayer : (float)Math.Sqrt(min2);
+            return info;
         }
 
         private static int CompareByDistance(Candidate a, Candidate b)
@@ -203,12 +397,21 @@ namespace Drelay.DodgeHost
         }
 
         /// <summary>
-        /// The one measured speed law this build has: 10 u/s default, 4.8 u/s for owner type
-        /// 1136 (`HANDOFF-...-DODGE.md` §3.5).  `ProjDesc.Speed` is not on the wire, so this
-        /// is a per-owner-type average, not a constant of the game.
+        /// The measured speed law.  `--speed-table` (owner type -> u/s) wins when it has the
+        /// type, because it is measured per family; then the one calibrated slow family
+        /// (type 1136, `HANDOFF-...-DODGE.md` §3.5); then the 10 u/s default.  `ProjDesc.Speed`
+        /// is not on the wire, so every one of these is an average over observed flights.
         /// </summary>
         public static float SpeedFor(int ownerType, HostOptions options)
         {
+            if (options.SpeedTable != null)
+            {
+                float measured;
+                if (options.SpeedTable.TryGetValue(ownerType, out measured) && measured > 0.0f)
+                {
+                    return measured;
+                }
+            }
             return ownerType == options.SlowOwnerType ? (float)options.SlowSpeed : (float)options.Speed;
         }
 
@@ -295,6 +498,55 @@ namespace Drelay.DodgeHost
             public float Angle;
             public float Age;
             public float DistanceSquared;
+        }
+
+        /// <summary>What `--dump-threats` prints for one trajectory in one decision.</summary>
+        public const int SourceWire = 0;
+        public const int SourceLive = 1;
+
+        public struct ThreatInfo
+        {
+            public long Key;
+            public int Source;          // SourceWire or SourceLive
+            public int Serial;          // drelayProjMem node serial (live only)
+            public float Vx;            // measured velocity, u/s (live only)
+            public float Vy;
+            public int OwnerId;
+            public int OwnerType;
+            public int StartId;
+            public int Index;
+            public int Bullet;
+            public int Amount;
+            public float Age;
+            public float LiveX;
+            public float LiveY;
+            public float ToPlayer;
+            public float MinDistance;
+        }
+
+        /// <summary>One hit resolved against the book: predicted vs. actual at the hit.</summary>
+        public struct HitReport
+        {
+            public bool Matched;
+            public int ProjectileId;
+            public int ObjectId;
+            public int PlayerProj;
+            public int OwnerId;
+            public int OwnerType;
+            public int StartId;
+            public int Index;
+            public int Bullet;
+            public int Amount;
+            public float SpawnX;
+            public float SpawnY;
+            public float Angle;
+            public float Speed;
+            public double Age;
+            public float PredX;
+            public float PredY;
+            public float PlayerX;
+            public float PlayerY;
+            public float Gap;
         }
     }
 }
