@@ -188,7 +188,7 @@ Image `DarzasDominionGame.exe`, sha256 `E2566C0F1F6B6B4DC795DDCD5EBA1ABC91B9652E
 | `GameInput.Moving` (bool) | **`+0x17B`** | `movzx edi,[rsi+17Bh]` at `0045b4df`, gates the angle branch |
 | `GameInput.MoveAngle` (float) | **`+0x184`** | `add rsi,184h` … `addss xmm0,[rsi]` at `0045b4f6`, `0045b527` |
 | `World` → `Player` | `+0x3E8` | `mov rdx,[rbx+3E8h]` before every position access |
-| `Player` position | **`+0x14C`** (x), `+0x150` (y) | `movss xmm2,[r9+14Ch]`, store `movss [rcx+4],xmm7` at `0045bb78` |
+| `Player` position | **`+0x148`** (x), `+0x14C` (y), `+0x150` (z) | **corrected 2026-12-09** from a live player-object dump (`projmem-20261209-024725`): `+0x148`=119.5, `+0x14C`=132.5, `+0x150`=0.0 against the client's own `Move` (119.50,132.50). The earlier reading here, `+0x14C/+0x150`, is one float late — it returns `(y, 0)`. See [PROJECTILE-MEMORY.md](PROJECTILE-MEMORY.md) §3.0. |
 | frame anchor (live) | RVA **`0x6e91a1`**, ~90 Hz on this machine | QPC site census; the pinned `0x2c60e5` is **not called** on this build/GPU path |
 | logic-tick rate | ≈52/s while in a world | watch-site hit rate (one hit per tick) |
 | tile rate implied by a call | ≈0.139 units per `dt = 1/60` call | 60 calls → 8.322 units |

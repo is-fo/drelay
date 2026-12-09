@@ -353,7 +353,18 @@ static unsigned long long g_angleOff = 0x184;
 static unsigned long long g_movingOff = 0x17B;
 static unsigned long long g_speedOff = 0x170;
 static unsigned long long g_playerOff = 0x3E8;
-static unsigned long long g_posXOff = 0x14C;
+// `Player.Position` is a Vector3 and the floats begin at +0x148, not +0x14C.
+//
+// THIS WAS MEASURED THE HARD WAY. The first live projectile run (2026-12-09,
+// projmem-20261209-024725) dumped the live player object and read its position at
+// +0x14C/+0x150 -- the offset DIRECT-CALL.md records -- and got (132.5, 0.0) where
+// the client's own `Move` packet said (119.5, 132.5). The dump shows +0x148 = 119.5
+// (x), +0x14C = 132.5 (y), +0x150 = 0.0 (z): the documented offset was one float
+// late, and the discovery's `playerdist=133.14` was exactly the arithmetic
+// consequence. `projfind` now calibrates against the client's own Move sample
+// (`PmCalibratePosOff`), so a build that moves the field is found rather than
+// misread.
+static unsigned long long g_posXOff = 0x148;
 static float g_callDt = 1.0f / 60.0f;
 
 static unsigned long long g_worldPtr = 0;
@@ -1416,6 +1427,8 @@ static int  g_pmWorldDumped = 0;
 static int  g_pmDiscoverTries = 0;
 static int  g_pmGiveUpLogged = 0;
 static int  g_pmLooseLogged = 0;
+static int  g_pmLocateFails = 0;
+static int  g_pmSkipVotes = 0;
 static unsigned long long g_pmLastWalkQpc = 0;   // for the velocity's dt
 static float g_pmWalkDtSec = 0.0f;
 static int  g_pmBulletsLogged = 0;
@@ -1584,17 +1597,23 @@ static int PmExamArray(unsigned long long arr, int count, int layerOff, int list
     int i;
     int idx = -1;
     int posMatch = -1;
-    int valid = 0;
+    int invalid = 0;
 
     if (!PmObjectMt(arr, NULL)) return 0;
-    if (count < 2 || count > 8192) return 0;
+    if (count < 2 || count > 2048) return 0;
 
     for (i = 0; i < count; i++)
     {
         unsigned long long node = 0;
         if (!ReadField(arr + 16 + (unsigned long long)i * 8, &node, 8)) return 0;
         if (node == player) idx = i;
-        if (PmObjectMt(node, NULL)) valid++;
+        // A live list may contain a node that was removed mid-walk, but a list
+        // that is not a list of objects must be rejected early: the first run's
+        // scan spent 6.5 s inside one tick on large arrays of non-nodes.
+        if (!PmObjectMt(node, NULL))
+        {
+            if (++invalid > 2) return 0;
+        }
         if (posMatch < 0)
         {
             float nx = 0.0f;
@@ -1606,7 +1625,6 @@ static int PmExamArray(unsigned long long arr, int count, int layerOff, int list
             }
         }
     }
-    if (valid < count) return 0;
     if (idx < 0 && posMatch < 0)
     {
         // A structurally valid child list with neither witness is still the most
@@ -1701,6 +1719,45 @@ static void PmLogCandidate(const PmCandidate* c, int index)
            c->arr, sample, smt, (double)sx, (double)sy);
 }
 
+// Resolve `Player.Position` against the client's own Move sample instead of
+// trusting a documented offset. The first live run is why: the field begins at
+// +0x148, not +0x14C, and reading four bytes late returned (y, z) -- plausible
+// floats, a 133-unit "distance", and not one learned projectile.
+static void PmCalibratePosOff(unsigned long long player, float wx, float wy)
+{
+    unsigned long long off;
+    float x = 0.0f;
+    float y = 0.0f;
+    unsigned long long current = g_pmNodeXOff ? g_pmNodeXOff : g_posXOff;
+
+    // The configured offset wins when it already agrees with the wire.
+    if (PmReadPos(player, &x, &y) &&
+        fabs((double)(x - wx)) < 0.1 && fabs((double)(y - wy)) < 0.1)
+    {
+        if (!g_pmDiscoverLogged)
+        {
+            LogFmt("projfind posxoff 0x%llx agrees with wire=(%.2f,%.2f)\n",
+                   current, (double)wx, (double)wy);
+        }
+        return;
+    }
+    for (off = 0x40; off <= 0x300; off += 4)
+    {
+        if (!ReadF32(player + off, &x) || !ReadF32(player + off + 4, &y)) continue;
+        if (fabs((double)(x - wx)) < 0.1 && fabs((double)(y - wy)) < 0.1)
+        {
+            g_pmNodeXOff = off;
+            LogFmt("projfind posxoff CALIBRATED 0x%llx against wire=(%.2f,%.2f); "
+                   "the configured 0x%llx read (%.2f,%.2f)\n",
+                   off, (double)wx, (double)wy, current,
+                   (double)x, (double)y);
+            return;
+        }
+    }
+    LogFmt("projfind posxoff NOT calibrated (no float pair matches wire=(%.2f,%.2f)); "
+           "keeping 0x%llx\n", (double)wx, (double)wy, current);
+}
+
 // Ranking: the strict witness beats the positional one, and a larger list beats a
 // smaller one only when the witnesses tie.
 static int PmBetter(const PmCandidate* a, const PmCandidate* b)
@@ -1719,14 +1776,22 @@ static int PmDiscover(void)
     unsigned long long player = 0;
     unsigned long long playerMt = 0;
     unsigned long long containers = 0;
+    unsigned long long nowQpc;
+    DWORD64 budgetMs;
     float px = 0.0f;
     float py = 0.0f;
     int layerOff;
     int listOff;
     int found = 0;
     int logged = 0;
+    int budgetHit = 0;
     PmCandidate best;
     PmCandidate cand;
+    LARGE_INTEGER qpcNow;
+
+    QueryPerformanceCounter(&qpcNow);
+    nowQpc = (unsigned long long)qpcNow.QuadPart;
+    budgetMs = GetTickCount64();
 
     memset(&best, 0, sizeof best);
     world = g_worldPtr ? g_worldPtr : g_pmWorldAddr;
@@ -1757,28 +1822,46 @@ static int PmDiscover(void)
                player, (unsigned long long)g_posXOff);
         return 0;
     }
-    // Prefer the client's own `Move` sample as the witness, so the candidate is
-    // validated against an independent observation. Before the first Move
-    // arrives the object's own position is all there is.
-    if (g_moveSeq > 0 && PmPlausibleCoord(g_playerX) && PmPlausibleCoord(g_playerY))
     {
-        px = g_playerX;
-        py = g_playerY;
-    }
-
-    if (!g_pmDiscoverLogged)
-    {
-        g_pmDiscoverLogged = 1;
-        LogFmt("projfind start world=0x%llx player=0x%llx playermt=0x%llx "
-               "playerpos=(%.2f,%.2f) image=[0x%llx,0x%llx)\n",
-               world, player, playerMt, (double)px, (double)py,
-               g_base, g_base + (g_imageSize ? g_imageSize : 0x10000000ull));
-        PmDumpObject("player", player, 0x180);
+        float objX = px;
+        float objY = py;
+        int wireFresh = (g_moveSeq > 0) &&
+                        (nowQpc - (unsigned long long)g_lastMoveQpc) < (unsigned long long)(0.6 * g_qpf);
+        // The client's own `Move` sample is the independent witness -- but only
+        // while it is FRESH. The first run used a login-time sample after a zone
+        // change and reported a 133-unit "player distance" from a player who had
+        // not moved: a stale sample is not a witness, it is a second unknown.
+        if (wireFresh && PmPlausibleCoord(g_playerX) && PmPlausibleCoord(g_playerY))
+        {
+            px = g_playerX;
+            py = g_playerY;
+            PmCalibratePosOff(player, px, py);
+        }
+        if (!g_pmDiscoverLogged)
+        {
+            g_pmDiscoverLogged = 1;
+            LogFmt("projfind start world=0x%llx player=0x%llx playermt=0x%llx "
+                   "objpos=(%.2f,%.2f) wire=(%.2f,%.2f) wirefresh=%d posxoff=0x%llx "
+                   "image=[0x%llx,0x%llx)\n",
+                   world, player, playerMt, (double)objX, (double)objY,
+                   (double)px, (double)py, wireFresh,
+                   (unsigned long long)(g_pmNodeXOff ? g_pmNodeXOff : g_posXOff),
+                   g_base, g_base + (g_imageSize ? g_imageSize : 0x10000000ull));
+            PmDumpObject("player", player, 0x180);
+        }
     }
 
     for (layerOff = 8; layerOff < 0x1000; layerOff += 8)
     {
         unsigned long long container = 0;
+        // A scan is a diagnostic, not a stall: the first live run spent 6.5 s
+        // inside one tick (maxus=6559286) and froze the client. The budget bounds
+        // the work per tick; discovery simply tries again on a later one.
+        if (((layerOff >> 3) & 31) == 0 && GetTickCount64() - budgetMs > 120)
+        {
+            budgetHit = 1;
+            break;
+        }
         if (!ReadField(world + (unsigned long long)layerOff, &container, 8)) continue;
         if (!PmObjectMt(container, NULL)) continue;
         containers++;
@@ -1813,9 +1896,9 @@ static int PmDiscover(void)
 
     if (!found)
     {
-        LogFmt("projfind none: world=0x%llx containers=%llu player=0x%llx playerscanned=1\n",
-               world, containers, player);
-        if (!g_pmWorldDumped)
+        LogFmt("projfind none: world=0x%llx containers=%llu player=0x%llx budget=%s\n",
+               world, containers, player, budgetHit ? "exhausted" : "not hit");
+        if (!g_pmWorldDumped && !budgetHit)
         {
             // One dump of the World's own fields, so a failed discovery on a new
             // build still says what is in there instead of only that it failed.
@@ -2006,7 +2089,26 @@ static void PmWalk(unsigned long long nowQpc)
     float px = 0.0f;
     float py = 0.0f;
 
-    if (!PmLocate(&arr, &count)) return;
+    if (!PmLocate(&arr, &count))
+    {
+        // A zone change replaces the layer (the first run's walk froze after one).
+        // After a few seconds of failure, discover again instead of staying blind.
+        g_pmLocateFails++;
+        if (g_pmLocateFails > 150 && g_pmState == 2)
+        {
+            g_pmState = 1;
+            g_pmDiscoverTries = 0;
+            g_pmGiveUpLogged = 0;
+            g_pmLocateFails = 0;
+            g_pmSkipVotes = 3;
+            PmPrevClear();
+            g_pmNodeCount = 0;
+            g_pmCount = 0;
+            Log("projmem: the layer moved (zone change?); rediscovering\n");
+        }
+        return;
+    }
+    g_pmLocateFails = 0;
     if (count > PM_MAX_NODES) count = PM_MAX_NODES;
 
     if (learning) spawnCount = PmRecentSpawns(nowQpc, spawns, 8);
@@ -2090,7 +2192,7 @@ static void PmWalk(unsigned long long nowQpc)
             }
 
             if (learning && isNew && havePos && spawnCount > 0 && votesHere < 8 &&
-                g_pmFrames > 0)
+                g_pmFrames > 0 && g_pmSkipVotes == 0)
             {
                 int s;
                 for (s = 0; s < spawnCount; s++)
@@ -2147,6 +2249,7 @@ static void PmWalk(unsigned long long nowQpc)
     g_pmNodeCount = nodeCount;
     g_pmCount = bullets;
     g_pmFrames++;
+    if (g_pmSkipVotes > 0) g_pmSkipVotes--;
 
     if (learning) PmConsiderMt();
     PmPublish(px, py);
@@ -4144,7 +4247,7 @@ static void Start(void)
     g_movingOff      = CfgU64(ini, "movingoff", "DRELAY_STATE_MOVINGOFF", 0x17B);
     g_speedOff       = CfgU64(ini, "speedoff", "DRELAY_STATE_SPEEDOFF", 0x170);
     g_playerOff      = CfgU64(ini, "playeroff", "DRELAY_STATE_PLAYEROFF", 0x3E8);
-    g_posXOff        = CfgU64(ini, "posxoff", "DRELAY_STATE_POSXOFF", 0x14C);
+    g_posXOff        = CfgU64(ini, "posxoff", "DRELAY_STATE_POSXOFF", 0x148);
     g_callDt         = (float)CfgDouble(ini, "calldt", "DRELAY_STATE_CALLDT", 1.0 / 60.0);
     g_useLayout      = (int)CfgU64(ini, "layout", "DRELAY_STATE_LAYOUT", 1);
     g_steerAngle     = CfgDouble(ini, "steerangle", "DRELAY_STATE_STEERANGLE", 0.0);

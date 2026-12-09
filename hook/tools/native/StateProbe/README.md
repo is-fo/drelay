@@ -161,13 +161,16 @@ bullet is. The old JIT hook read the live `Projectile` objects instead
 build where no type name survives.
 
 **How it finds the layer on an obfuscated image.** `World -> Player` (+0x3E8) and
-`Player.Position` (+0x14C) are measured facts (`DIRECT-CALL.md` §3). The player is itself a
+`Node.Position` (x at +0x148, y at +0x14C) are measured facts (`DIRECT-CALL.md` §3, corrected
+by the first live run — reading +0x14C as x returns the bullet's y). The player is itself a
 child of the game-object layer, so the probe scans `World`'s own field space for a container
 whose `List<Node>`/`Node[]` **contains the player pointer**, and cross-checks the player
 node's position against the client's own `Move` packet. A wrong offset fails both witnesses.
 A second, weaker witness (an element positioned where `Move` says the player is) still finds
 the layer when `World.Player` itself is at an unexpected offset. The winning
-`layeroff`/`listoff`/`listmode` are logged and can be pinned in the ini.
+`layeroff`/`listoff`/`listmode` are logged and can be pinned in the ini. The position field is
+also calibrated against the `Move` sample on every discovery (`posxoff CALIBRATED`), so a
+build that moves it is found rather than misread.
 
 **How it identifies a projectile without a type name.** The Projectile MethodTable is
 **learned**: a wire spawn carries a position, and a node that was not in the layer on the
@@ -199,13 +202,13 @@ Measured cost on the fabricated graph: tens of microseconds per walk.
 | `layeroff` / `listoff` / `listmode` | 0 / -1 / 0 | pin a discovery result (0 = discover) |
 | `listmode` | 0 | 0 `List` field, 1 `Node[]` field, 2 `List` at `World+layeroff` |
 | `projmt` | 0 | pin the Projectile MethodTable instead of learning it |
-| `nodexoff` | 0 | the node position offset (0 = `posxoff`, 0x14C) |
+| `nodexoff` | 0 | the node position offset (0 = `posxoff`, `0x148`; auto-calibrated against the client's `Move` sample) |
 | `projmax` / `projstride` | 512 / 1 | record cap, walk every Nth tick |
 | `projdump` | 0 | hex-dump the player object and the first bullets (layout work) |
 | `worldaddr` | 0 | absolute `World*` (the offline host's seam) |
 
 Offline, `Test-StateProbe.ps1` builds the same shape in `StateHost --world` (World at
-`+0x3E8`/`+0x400`, a `List` at `+0x18`, nodes with their position at `+0x14C`) and checks
+`+0x3E8`/`+0x400`, a `List` at `+0x18`, nodes with their position at `+0x148`) and checks
 that discovery finds those exact offsets, that the MethodTable is learned from the wire, and
 that a moving node is published with its measured velocity — including a run where
 `World.Player` is deliberately wrong, which only the position witness can survive.

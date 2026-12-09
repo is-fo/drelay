@@ -33,7 +33,7 @@ This change rebuilds that read natively, in `hook/tools/native/StateProbe`:
 
 Nothing is guessed by name: the 5.9.0 image is obfuscated, so `metablob.py find Projectile`
 is `ABSENT` and there is no type name to look up. Nothing is guessed by offset either: only
-`World+0x3E8` and `+0x14C` are measured facts; everything else is found by a witness.
+`World+0x3E8` and the position field are measured facts; everything else is found by a witness.
 
 **What is proven, offline.** `Test-StateProbe.ps1` (31 checks) builds the same object shape in
 `StateHost --world` and asserts: discovery returns the fabricated offsets exactly
@@ -44,7 +44,7 @@ wrong player offset produces.
 
 **What is not proven.** That the real layer contains the local player at a field inside
 `World`'s first 0x1000 bytes, that the real `Node._children` is at a `List<T>`-shaped offset
-inside the layer, and that the real nodes carry `Node.Position` at +0x14C. Those are
+inside the layer, and that the real nodes carry `Node.Position` at the same offset. Those are
 assumptions with a witness for each; the live log states which one failed if any did.
 
 ---
@@ -77,7 +77,7 @@ frame boundary.
 | fact | value | source |
 |---|---|---|
 | `World → Player` | `+0x3E8` | integrator disassembly, `DIRECT-CALL.md` §3 |
-| `Player.Position.X/Y` | `+0x14C / +0x150` | same |
+| `Node.Position` (x, y, z) | `+0x148 / +0x14C / +0x150` | live object dump, first live run (below) |
 | `World*` | the integrator detour's `rcx` | `IntegratorDetour`, `StateProbe.cpp` |
 | player position, 5 Hz | client's own `Move` (0x4a) | wire hook |
 
@@ -146,6 +146,34 @@ waits for the integrator hook. Then, in game:
 Nothing is typed into the game, no key is pressed (discovery is off), and `cmdSteer` is never
 set — the probe only reads.
 
+### 3.0 What the first live run found (2026-12-09 02:47, `projmem-20261209-024725`)
+
+The run answered three things and falsified one:
+
+1. **The layer is reachable exactly as designed.** `projfind FOUND layeroff=0x728 listoff=8
+   mode=0 count=376` with the player at index 41 — the strict identity witness. The same
+   container also held 75- and 252-node lists that contain the player: that is
+   `GameObjectLayer` with its `_children`, `_staticList` and `_dynamicList`, which is the shape
+   `PHASE2-SCOPE.md` describes. So `World+0x728` is the game-object layer and `+8` is its
+   child list.
+2. **`Player.Position` begins at `+0x148`, not `+0x14C`.** The player dump shows
+   `+0x148 = 119.5`, `+0x14C = 132.5`, `+0x150 = 0.0` — a `Vector3` whose x/y are the wire's
+   `player=(119.50,132.50)`. The probe read `+0x14C/+0x150` = `(132.5, 0.0)`, and its reported
+   `playerdist=133.14` is exactly `√((132.5−119.5)² + (0−132.5)²)`. That four-byte error is why
+   `votes=0`: every candidate position was `(y, 0)`, so no node was ever near a spawn.
+   `posxoff` now defaults to `0x148`, and `PmCalibratePosOff` re-derives it from the `Move`
+   sample on every discovery, so a build that moves the field is found instead of misread.
+3. **A discovery pass can stall the client.** `maxus=6559286` — 6.5 s inside one logic tick —
+   because the scan examined large arrays element by element. The pass now has a 120 ms
+   budget, a 2048-element cap and an early reject for a list whose third element is not an
+   object.
+4. **The layer is replaced on a zone change.** After the dungeon transition the walk stopped
+   updating (`frames=1478`, then frozen, `costus` 7-39 µs: `PmLocate` rejecting every tick).
+   The walk now counts consecutive locate failures and rediscovers after ~150 (~3 s).
+
+The 1166 spawn lines and 700 wire frames in that run are a good corpus: the wire side of the
+learning pass was healthy throughout, only the position offset was wrong.
+
 ### 3.1 Reading the log
 
 The evidence directory is printed; the log is `<evidence>\state.log`. In order of what a run
@@ -153,13 +181,15 @@ proves:
 
 | line | meaning |
 |---|---|
-| `projfind start world=... player=... playermt=... playerpos=(..) image=[..)` | the World and Player were resolved; `player`/`playermt` must not be `0x0` |
+| `projfind start world=... player=... playermt=... objpos=(..) wire=(..) wirefresh=... posxoff=0x...` | the World and Player were resolved; `objpos` is the object's own read, `wire` the client's `Move` sample, and `wirefresh=1` means it is recent enough to be the witness |
+| `projfind posxoff CALIBRATED 0x...` | the position field did not agree with the configured offset and was re-derived; `... agrees` means the default was right |
 | `projfind cand ...` | one candidate child collection each: `layeroff`, `listoff`, `mode`, `count`, `playeridx`, `posmatch` |
 | `projfind FOUND layeroff=... listoff=... mode=... count=...` | the layer; `count` is the number of nodes (a real zone is 200-300) |
-| `projfind none: ...` + `objdump world` | nothing matched — the dump says which hop failed |
+| `projfind none: ... budget=...` + `objdump world` | nothing matched — the dump says which hop failed |
 | `projvote ...` / `projfind mt=... LEARNED` | the Projectile MethodTable, and the evidence for it |
 | `projmem bullets n=... first=(..) vel=(..)` | the first published bullet; the velocity should be ~5-15 u/s and point away from the spawn |
 | `projmem state=2 mt=... count=... nodes=... costus=...` | every snapshot: armed, bullet count, node count, walk cost |
+| `projmem: the layer moved (zone change?); rediscovering` | the redetection fired |
 
 **Success** = `state=2`, `count` rising with visible bullets, `nodes` in the hundreds, and
 `costus` well inside a frame (tens of µs). **Failure modes and their signatures:**
@@ -168,7 +198,7 @@ proves:
   `World[0..0x1000]`; raise the bound or look at the `objdump world` for a nested scene.
 - `projfind none` with `containers` in the tens → the layer was scanned but no candidate had a
   witness: either `World.Player` is wrong (then no `playeridx`, and the position witness also
-  failed, so `+0x14C` may be wrong for nodes) or the list layout is not the CoreCLR one (the
+  failed, so the position field may be wrong for nodes) or the list layout is not the CoreCLR one (the
   `projfind cand` lines will show `count`/`element` nonsense).
 - `state=2` but `count=0` forever with `nodes>0` and no `projvote` → the layer is the wrong
   list, or spawns are not reaching the ring (`spawns=` in the snapshot).

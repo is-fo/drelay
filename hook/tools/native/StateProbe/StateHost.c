@@ -128,7 +128,7 @@ static FakeInput g_fake;
 #define FAKE_PLAYEROFF 0x3E8
 #define FAKE_LAYEROFF  0x400
 #define FAKE_LISTOFF   0x18
-#define FAKE_NODEOFF   0x14C
+#define FAKE_NODEOFF   0x148
 #define FAKE_MAXBULLETS 32
 
 // A MethodTable stand-in: the probe checks `u32 flags, u32 baseSize` at the MT,
