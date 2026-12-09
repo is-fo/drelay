@@ -174,10 +174,20 @@ build that moves it is found rather than misread.
 
 **How it identifies a projectile without a type name.** The Projectile MethodTable is
 **learned**: a wire spawn carries a position, and a node that was not in the layer on the
-previous tick and appears within a few units of that spawn is a bullet. After six agreeing
-observations the majority MethodTable becomes the filter; every vote is logged. The
-MethodTable's own `u32 flags, u32 baseSize` are range-checked, which is what rejects a World
-field that merely looks like a pointer.
+previous tick and appears within a few units of a *young* spawn announcement (age < 0.35 s,
+`1.5 + 8·age` units) votes for its MethodTable. Votes alone are not enough — a static class
+sitting at the spawn point collects them too, which is how runs 3 and B learned a class whose
+positions never changed. So the walk also counts, per table, the frames in which one of its
+nodes was seen to move, and a table needs `moved >= 3` (plus one vote) to win; the vote
+majority only applies as a fallback after ~600 walks without movement, and its line says
+`moved=0`. The MethodTable's own `u32 flags, u32 baseSize` are range-checked, which is what
+rejects a World field that merely looks like a pointer.
+
+**The layer offsets are the default.** `layeroff=0x728 listoff=8 listmode=0` has been the
+result of every run on this build, so a run verifies those offsets on its first walk (the
+local player must be an element of the list) and starts armed in one frame; a pin that keeps
+failing the witness falls back to the scan, and `layeroff=0` forces scan-first. Run B spent
+45 s slicing a scan for an offset it already knew.
 
 **What is published.** A third mapping, `drelayProjMem` (magic `DRPM`), a snapshot with a
 sequence counter — not a ring: the host wants "where are they now". Header 128 bytes:
@@ -204,12 +214,12 @@ keeps the learned MethodTable, which is per-process. It logs `projmem world chan
 | key | default | meaning |
 |---|---|---|
 | `projmem` | 0 | enable the walk |
-| `projfind` | 1 | discover the layer if not pinned |
-| `layeroff` / `listoff` / `listmode` | 0 / -1 / 0 | pin a discovery result (0 = discover) |
+| `projfind` | 1 | scan for the layer if the pin does not verify |
+| `layeroff` / `listoff` / `listmode` | `0x728` / 8 / 0 | the layer layout, verified by the player witness on the first walk; `layeroff=0` = scan-first |
 | `listmode` | 0 | 0 `List` field, 1 `Node[]` field, 2 `List` at `World+layeroff` |
 | `projmt` | 0 | pin the Projectile MethodTable instead of learning it |
 | `nodexoff` | 0 | the node position offset (0 = `posxoff`, `0x148`; auto-calibrated against the client's `Move` sample) |
-| `projidoff` | `0x15C` | where the first-bullet line reads a candidate per-object serial from (reported only; nothing matches on it yet) |
+| `projidoff` | `0x15C` | where the first-bullet line reads a candidate serial from — refuted (`1.0f` on every bullet), kept as a tripwire |
 | `projmax` / `projstride` | 512 / 1 | record cap, walk every Nth tick |
 | `projdump` | 0 | hex-dump the player object and the first bullets (layout work) |
 | `worldaddr` | 0 | absolute `World*` (the offline host's seam) |
@@ -218,21 +228,26 @@ Offline, `Test-StateProbe.ps1` builds the same shape in `StateHost --world` (Wor
 `+0x3E8`/`+0x400`, a `List` at `+0x18`, nodes with their position at `+0x148`) and checks
 that discovery finds those exact offsets, that the MethodTable is learned from the wire, and
 that a moving node is published with its measured velocity — including a run where
-`World.Player` is deliberately wrong, which only the position witness can survive.
+`World.Player` is deliberately wrong, which only the position witness can survive. Each spawn
+also creates a **decoy** node of a different MethodTable at the same position that never
+moves: the shape that fooled runs 3 and B. The learned filter must be the class whose nodes
+move (`moved>=3`), not the more-voted decoy.
 
-Two more scenarios pin the parts a live run is slow to reproduce: `SH_WORLDHOOK=1` drives the
-walk from a real detour on a host function with a `World*` argument (the game path, not the
-frame-anchor fallback), and `SH_WORLDSWAP=1` then hands the detour a **second** World object
-partway through — the zone change that blinded run 3. `SH_FROZEN=1` freezes the bullets, so
-the log must say `vel=0` and `projmem vel NONE: ... (prevmiss= jumps= dtzero=)` rather than
-staying silent.
+Three more scenarios pin the parts a live run is slow to reproduce: `SH_WORLDHOOK=1` drives
+the walk from a real detour on a host function with a `World*` argument (the game path, not
+the frame-anchor fallback), and `SH_WORLDSWAP=1` then hands the detour a **second** World
+object partway through — the zone change that blinded run 3. `SH_FROZEN=1` (with
+`SH_NODECOY=1`) freezes the bullets, so the log must say `vel=0` and
+`projmem vel NONE: ... (… same=…)` rather than staying silent. A pinned layer is checked
+both ways: a good pin arms with `pinned layer verified … (no scan)` and no `projfind FOUND`,
+a wrong pin falls back to the scan.
 
 **Velocity evidence in the log.** `projmem state=... count=N vel=M` says how many published
-bullets carry a measured velocity *on that frame*; `projmem vel ok n=... at=(..) vel=(..)`
-is the first real measurement (not record 0 — the first bullet of the first frame has no
-previous position yet, which is why the older `projmem bullets` line could look empty);
+bullets carry a measured velocity *on that frame*; `projmem vel ok n=... at=(..) vel=(..)
+max=..` is the first real measurement (not record 0 — the first bullet of the first frame has
+no previous position yet, which is why the older `projmem bullets` line could look empty);
 `projmem vel NONE` appears after ~2 s of bullets with no measurable velocity and names the
-gate that rejected them.
+gate that rejected them (`prevmiss`, `jumps`, `dtzero`, `same`).
 
 ## What this does not do yet
 

@@ -1433,6 +1433,11 @@ static int  g_pmNoPlayerLogs = 0;
 static int  g_pmBadPosLogs = 0;
 static int  g_pmLocateFails = 0;
 static int  g_pmSkipVotes = 0;
+static int  g_pmPinned = 0;         // offsets came from config, still unverified
+static int  g_pmPinFails = 0;
+static int  g_pmPinLogged = 0;
+static int  g_pmLearnProbeLogged = 0;
+static long long g_pmLearningFrames = 0;  // walks spent looking for the projectile type
 // The discovery scan is incremental across ticks: `g_pmScanOff` is where the next
 // attempt resumes, so a 50 ms budget cannot cost the pass its progress.
 static int  g_pmScanOff = 8;
@@ -1462,10 +1467,12 @@ static float g_pmVelSampleX = 0.0f;
 static float g_pmVelSampleY = 0.0f;
 static float g_pmVelSampleVx = 0.0f;
 static float g_pmVelSampleVy = 0.0f;
+static float g_pmVelMax = 0.0f;         // fastest bullet this walk, u/s
 static long long g_pmVelNoneSince = 0;  // frame at which a zero-velocity streak began
 static long long g_pmPrevMiss = 0;      // bullets with no previous frame entry
 static long long g_pmPrevJump = 0;      // bullets whose previous entry was >4 u away
 static long long g_pmDtZero = 0;        // bullets skipped because dt was unusable
+static long long g_pmSame = 0;          // bullets whose position did not change at all
 
 // A candidate per-object serial, for the consumer's "same bullet across ticks"
 // identity (the pointer is stable within a zone but the wire ring has no node
@@ -1476,7 +1483,11 @@ static unsigned long long g_pmIdOff = 0x15C;
 static unsigned int g_pmBulletId[8];    // read inside the walk's SEH block
 
 // Vote tally for the MethodTable, so one odd node cannot define the filter.
-typedef struct { unsigned long long mt; int votes; } PmVote;
+// `moved` counts the frames in which a node of that table was seen to move: a
+// static class sitting at the spawn point collects votes exactly like a bullet
+// (runs 3 and B learned such a class, then published positions that never
+// changed), so movement is the discriminator the votes alone cannot be.
+typedef struct { unsigned long long mt; int votes; int moved; } PmVote;
 static PmVote g_pmVote[4];
 static int g_pmVoteUsed = 0;
 
@@ -1977,6 +1988,7 @@ static int PmDiscover(void)
     g_pmLayerFound = best.layerOff;
     g_pmListFound = best.listOff;
     g_pmModeFound = best.mode;
+    g_pmPinned = 0;             // these offsets are now measured, not assumed
     g_pmState = 2;
     g_pmCount = best.count;
     LogFmt("projfind FOUND layeroff=0x%x listoff=%d mode=%d count=%d playeridx=%d "
@@ -1988,7 +2000,8 @@ static int PmDiscover(void)
 
 // Re-read the live child list.  The World and the layer can both be replaced
 // between frames (a zone change), so nothing here is cached across one.
-static int PmLocate(unsigned long long* arrOut, int* countOut)
+static int PmResolve(int layerOff, int listOff, int mode,
+                     unsigned long long* arrOut, int* countOut)
 {
     unsigned long long world = g_worldPtr ? g_worldPtr : g_pmWorldAddr;
     unsigned long long container = 0;
@@ -1996,26 +2009,26 @@ static int PmLocate(unsigned long long* arrOut, int* countOut)
     unsigned long long arr = 0;
     unsigned int size = 0;
 
-    if (world == 0 || g_pmLayerFound < 0) return 0;
-    if (g_pmModeFound == 2)
+    if (world == 0 || layerOff < 0) return 0;
+    if (mode == 2)
     {
-        if (!ReadField(world + (unsigned long long)g_pmLayerFound, &list, 8)) return 0;
+        if (!ReadField(world + (unsigned long long)layerOff, &list, 8)) return 0;
         if (!PmObjectMt(list, NULL)) return 0;
         if (!ReadField(list + 8, &arr, 8)) return 0;
         if (!ReadU32(list + 16, &size)) return 0;
     }
     else
     {
-        if (!ReadField(world + (unsigned long long)g_pmLayerFound, &container, 8)) return 0;
+        if (!ReadField(world + (unsigned long long)layerOff, &container, 8)) return 0;
         if (!PmObjectMt(container, NULL)) return 0;
-        if (g_pmModeFound == 1)
+        if (mode == 1)
         {
-            if (!ReadField(container + (unsigned long long)g_pmListFound, &arr, 8)) return 0;
+            if (!ReadField(container + (unsigned long long)listOff, &arr, 8)) return 0;
             if (!ReadU32(arr + 8, &size)) return 0;
         }
         else
         {
-            if (!ReadField(container + (unsigned long long)g_pmListFound, &list, 8)) return 0;
+            if (!ReadField(container + (unsigned long long)listOff, &list, 8)) return 0;
             if (!PmObjectMt(list, NULL)) return 0;
             if (!ReadField(list + 8, &arr, 8)) return 0;
             if (!ReadU32(list + 16, &size)) return 0;
@@ -2025,6 +2038,57 @@ static int PmLocate(unsigned long long* arrOut, int* countOut)
     if (size > 8192u) return 0;
     *arrOut = arr;
     *countOut = (int)size;
+    return 1;
+}
+
+static int PmLocate(unsigned long long* arrOut, int* countOut)
+{
+    return PmResolve(g_pmLayerFound, g_pmListFound, g_pmModeFound, arrOut, countOut);
+}
+
+// The pinned layer is trusted only after its own witness: the local player must
+// still be an element of that list (the same identity witness discovery uses).
+// A pin that stops verifying falls back to the scan, so a build with a moved
+// field cannot publish garbage -- it just pays for the scan.
+static int PmVerifyPinned(void)
+{
+    unsigned long long world = g_worldPtr ? g_worldPtr : g_pmWorldAddr;
+    unsigned long long arr = 0;
+    unsigned long long player = 0;
+    unsigned long long node = 0;
+    int count = 0;
+    int n;
+    int i;
+    int idx = -1;
+
+    if (world == 0) return 0;
+    if (!PmResolve(g_pmLayerFound, g_pmListFound, g_pmModeFound, &arr, &count)) return 0;
+    if (!ReadField(world + g_playerOff, &player, 8)) return 0;
+    if (player == 0 || !PmObjectMt(player, NULL)) return 0;
+
+    n = count;
+    if (n > PM_MAX_NODES) n = PM_MAX_NODES;
+    for (i = 0; i < n; i++)
+    {
+        if (!ReadField(arr + 16 + (unsigned long long)i * 8, &node, 8)) break;
+        if (node == player)
+        {
+            idx = i;
+            break;
+        }
+    }
+    if (idx < 0) return 0;
+
+    g_pmState = 2;
+    g_pmCount = 0;
+    g_pmDiscoverLogged = 1;     // the `projfind start` dump is for a scan
+    if (!g_pmPinLogged)
+    {
+        g_pmPinLogged = 1;
+        LogFmt("projmem pinned layer verified layeroff=0x%x listoff=%d mode=%d "
+               "count=%d playeridx=%d (no scan)\n",
+               (unsigned)g_pmLayerFound, g_pmListFound, g_pmModeFound, count, idx);
+    }
     return 1;
 }
 
@@ -2066,6 +2130,7 @@ static void PmVoteMt(unsigned long long mt, unsigned long long node,
     {
         g_pmVote[g_pmVoteUsed].mt = mt;
         g_pmVote[g_pmVoteUsed].votes = 1;
+        g_pmVote[g_pmVoteUsed].moved = 0;
         g_pmVoteUsed++;
     }
     g_pmVotes++;
@@ -2083,26 +2148,75 @@ static void PmVoteMt(unsigned long long mt, unsigned long long node,
     }
 }
 
-// If one MethodTable has a clear majority, that is the projectile filter.
+// Which vote table this MethodTable belongs to, or -1.  While learning, the walk
+// reads the position of every node of a voted table (not only the new ones) so a
+// table can be credited with movement.
+static int PmVoteIndexForMt(unsigned long long mt)
+{
+    int i;
+    for (i = 0; i < g_pmVoteUsed; i++)
+    {
+        if (g_pmVote[i].mt == mt) return i;
+    }
+    return -1;
+}
+
+// If one MethodTable is the projectile filter, learn it.  Two signals, in order:
+//   * MOVEMENT -- a table whose nodes are seen to move is a live object class,
+//     which is what a projectile is.  It needs only one corroborating vote.
+//   * VOTES -- the old rule, kept as the fallback for the case where nothing ever
+//     moves within the observation window (then the log says so, and the filter
+//     may be a static class: runs 3 and B learned exactly that).
 static void PmConsiderMt(void)
 {
     int i;
     int bestIdx = -1;
+    int bestMoved = 0;
     int total = 0;
+    char tables[256];
+    char one[48];
+
+    for (i = 0; i < g_pmVoteUsed; i++) total += g_pmVote[i].votes;
+
     for (i = 0; i < g_pmVoteUsed; i++)
     {
-        total += g_pmVote[i].votes;
-        if (bestIdx < 0 || g_pmVote[i].votes > g_pmVote[bestIdx].votes) bestIdx = i;
+        if (g_pmVote[i].votes < 1 || g_pmVote[i].moved < 3) continue;
+        if (g_pmVote[i].moved > bestMoved)
+        {
+            bestMoved = g_pmVote[i].moved;
+            bestIdx = i;
+        }
     }
-    if (bestIdx < 0 || total < 6) return;
-    if (g_pmVote[bestIdx].votes * 4 < total * 3) return;
+    if (bestIdx < 0)
+    {
+        // Nothing has moved yet: keep watching, then fall back to the vote
+        // majority so a run on a quiet zone still arms eventually.
+        if (g_pmLearningFrames < 600) return;
+        if (total < 6) return;
+        for (i = 0; i < g_pmVoteUsed; i++)
+        {
+            if (bestIdx < 0 || g_pmVote[i].votes > g_pmVote[bestIdx].votes) bestIdx = i;
+        }
+        if (bestIdx < 0 || g_pmVote[bestIdx].votes * 4 < total * 3) return;
+    }
+
+    tables[0] = 0;
+    for (i = 0; i < g_pmVoteUsed; i++)
+    {
+        _snprintf_s(one, sizeof one, _TRUNCATE, "%s0x%llx:%d/%d",
+                    i ? " " : "", g_pmVote[i].mt, g_pmVote[i].votes, g_pmVote[i].moved);
+        strcat_s(tables, sizeof tables, one);
+    }
+
     g_pmMt = g_pmVote[bestIdx].mt;
     if (g_pm)
     {
         g_pm->mt = (int)(g_pmMt & 0xFFFFFFFFull);
     }
-    LogFmt("projfind mt=0x%llx LEARNED from %d/%d votes (of %d tables)\n",
-           g_pmMt, g_pmVote[bestIdx].votes, total, g_pmVoteUsed);
+    LogFmt("projfind mt=0x%llx LEARNED from %d/%d votes moved=%d after %lld frames "
+           "(of %d tables: %s)\n",
+           g_pmMt, g_pmVote[bestIdx].votes, total, g_pmVote[bestIdx].moved,
+           g_pmLearningFrames, g_pmVoteUsed, tables);
 }
 
 static void PmPublish(float playerX, float playerY)
@@ -2166,6 +2280,7 @@ static void PmWorldChanged(unsigned long long world)
     g_pmCount = 0;
     g_pmLastWalkQpc = 0;            // no bogus dt across the transition
     g_pmVelCount = 0;
+    g_pmVelMax = 0.0f;
     g_pmLocateFails = 0;
     g_pmBulletsLogged = 0;          // one evidence line per zone
     g_pmVelLogged = 0;
@@ -2216,10 +2331,15 @@ static void PmWalk(unsigned long long nowQpc)
             g_pmScanOff = 8;
             g_pmScanPasses = 0;
             g_pmWorldDumped = 0;
+            // The pinned offsets just failed to resolve for 150 walks, so they are
+            // not this world's layout: let the scan find it again.
+            g_pmPinned = 0;
+            g_pmPinFails = 0;
             PmPrevClear();
             g_pmNodeCount = 0;
             g_pmCount = 0;
             g_pmVelCount = 0;
+    g_pmVelMax = 0.0f;
             Log("projmem: the layer moved (zone change?); rediscovering\n");
         }
         return;
@@ -2227,8 +2347,13 @@ static void PmWalk(unsigned long long nowQpc)
     g_pmLocateFails = 0;
     if (count > PM_MAX_NODES) count = PM_MAX_NODES;
     g_pmVelCount = 0;
+    g_pmVelMax = 0.0f;
 
-    if (learning) spawnCount = PmRecentSpawns(nowQpc, spawns, 8);
+    if (learning)
+    {
+        spawnCount = PmRecentSpawns(nowQpc, spawns, 8);
+        g_pmLearningFrames++;
+    }
     g_pmSpawnsSeen += spawnCount;
 
     if (PmReadPlayerPos(&px, &py)) { /* best effort: published with the frame */ }
@@ -2253,6 +2378,7 @@ static void PmWalk(unsigned long long nowQpc)
             unsigned long long mt;
             int isBullet;
             int isNew;
+            int voteIdx;
             float x = 0.0f;
             float y = 0.0f;
             int havePos = 0;
@@ -2264,8 +2390,9 @@ static void PmWalk(unsigned long long nowQpc)
 
             isBullet = (g_pmMt != 0 && mt == g_pmMt);
             isNew = (PmPrevFind(node, NULL, NULL) < 0);
+            voteIdx = learning ? PmVoteIndexForMt(mt) : -1;
 
-            if (isBullet || (learning && isNew))
+            if (isBullet || (learning && isNew) || voteIdx >= 0)
             {
                 float nx = *(volatile float*)(node + g_posXOff);
                 float ny = *(volatile float*)(node + g_posXOff + 4);
@@ -2274,6 +2401,25 @@ static void PmWalk(unsigned long long nowQpc)
                     x = nx;
                     y = ny;
                     havePos = 1;
+                }
+            }
+
+            // Credit movement to the vote table this node belongs to.  The >4 u
+            // guard rejects the "no previous position" sentinel (0,0) a node has
+            // on the first frame its table is watched.
+            if (voteIdx >= 0 && havePos)
+            {
+                float ox2 = 0.0f;
+                float oy2 = 0.0f;
+                if (PmPrevFind(node, &ox2, &oy2) >= 0)
+                {
+                    float sx = x - ox2;
+                    float sy = y - oy2;
+                    if (sx > -4.0f && sx < 4.0f && sy > -4.0f && sy < 4.0f &&
+                        (sx > 0.001f || sx < -0.001f || sy > 0.001f || sy < -0.001f))
+                    {
+                        g_pmVote[voteIdx].moved++;
+                    }
                 }
             }
 
@@ -2305,6 +2451,7 @@ static void PmWalk(unsigned long long nowQpc)
                     // rather than claiming 9000 u/s.
                     if (moveDist < 4.0f)
                     {
+                        if (moveDist == 0.0f) g_pmSame++;
                         vx = ddx / g_pmWalkDtSec;
                         vy = ddy / g_pmWalkDtSec;
                         if (vx * vx + vy * vy > 3600.0f) { vx = 0.0f; vy = 0.0f; }
@@ -2316,7 +2463,9 @@ static void PmWalk(unsigned long long nowQpc)
                 }
                 if (vx != 0.0f || vy != 0.0f)
                 {
+                    float speed = (float)sqrt((double)(vx * vx + vy * vy));
                     g_pmVelCount++;
+                    if (speed > g_pmVelMax) g_pmVelMax = speed;
                     g_pmVelSampleX = x;
                     g_pmVelSampleY = y;
                     g_pmVelSampleVx = vx;
@@ -2348,12 +2497,25 @@ static void PmWalk(unsigned long long nowQpc)
                     float dx = x - spawns[s].x;
                     float dy = y - spawns[s].y;
                     float dist = (float)sqrt((double)(dx * dx + dy * dy));
-                    // A newly seen node near a recent spawn is a bullet.  The
-                    // tolerance grows with the spawn's age because the node may
-                    // have been observed a frame or two after the packet, and a
-                    // 12 u/s bullet covers 0.2 u in one 60 Hz frame.
-                    float tol = 1.5f + 14.0f * (float)age;
-                    if (age >= 0.0 && age < 1.5 && dist <= tol)
+                    // A node that appears where a spawn was just announced is a
+                    // bullet -- but only while the announcement is YOUNG.  The
+                    // old window grew 14 u per second of age (17 u at 1.15 s), so
+                    // a static class sitting 16 u from a spawn was voted in and
+                    // runs 3 and B learned it.  A real bullet is seen within a few
+                    // ticks of its spawn, so 1.5 u + 8 u/s over 350 ms is enough.
+                    float tol = 1.5f + 8.0f * (float)age;
+                    if (s == 0 && !g_pmLearnProbeLogged)
+                    {
+                        // One line from the first candidate the learning pass ever
+                        // looks at: "votes never start" was otherwise a silent
+                        // failure (the numbers say which gate rejected it).
+                        g_pmLearnProbeLogged = 1;
+                        LogFmt("projlearn first new node=0x%llx pos=(%.2f,%.2f) "
+                               "age=%.3f dist=%.2f tol=%.2f spawns=%d\n",
+                               node, (double)x, (double)y, age, (double)dist,
+                               (double)tol, spawnCount);
+                    }
+                    if (age >= 0.0 && age < 0.35 && dist <= tol)
                     {
                         PmVoteMt(mt, node, &spawns[s], x, y, (float)age, dist);
                         votesHere++;
@@ -2425,10 +2587,10 @@ static void PmWalk(unsigned long long nowQpc)
     if (g_pmVelCount > 0 && !g_pmVelLogged)
     {
         g_pmVelLogged = 1;
-        LogFmt("projmem vel ok n=%d at=(%.2f,%.2f) vel=(%.2f,%.2f) dt=%.4f\n",
+        LogFmt("projmem vel ok n=%d at=(%.2f,%.2f) vel=(%.2f,%.2f) max=%.2f dt=%.4f\n",
                g_pmVelCount, (double)g_pmVelSampleX, (double)g_pmVelSampleY,
                (double)g_pmVelSampleVx, (double)g_pmVelSampleVy,
-               (double)g_pmWalkDtSec);
+               (double)g_pmVelMax, (double)g_pmWalkDtSec);
     }
     if (bullets > 0)
     {
@@ -2447,9 +2609,9 @@ static void PmWalk(unsigned long long nowQpc)
             // missing log line (which is exactly what run 3 looked like).
             g_pmVelNoneLogged = 1;
             LogFmt("projmem vel NONE: %lld frames of %d bullets with no velocity "
-                   "(dt=%.4f prevmiss=%lld jumps=%lld dtzero=%lld)\n",
+                   "(dt=%.4f prevmiss=%lld jumps=%lld dtzero=%lld same=%lld)\n",
                    g_pmFrames - g_pmVelNoneSince, bullets, (double)g_pmWalkDtSec,
-                   g_pmPrevMiss, g_pmPrevJump, g_pmDtZero);
+                   g_pmPrevMiss, g_pmPrevJump, g_pmDtZero, g_pmSame);
         }
     }
 }
@@ -2478,25 +2640,50 @@ static void ProjMemFrame(void)
         g_pmAttempts++;
         if (g_pmAttempts == 1 || (g_pmAttempts % 30) == 0)
         {
-            if (g_pmScanPasses < 8)
+            // A pinned layer is verified against its own witness before it is
+            // trusted, and only then does the (expensive) scan run.  Run B spent
+            // 45 s slicing a scan while the client sat in a live zone; with the
+            // offsets this build has shown in every run, that wait is avoidable.
+            if (g_pmPinned)
             {
-                g_pmDiscoverTries++;
-                if (!PmDiscover())
+                if (!PmVerifyPinned())
                 {
-                    g_pmState = 1;
-                    if (strcmp(g_pmWhy, "discovering") != 0)
+                    if (++g_pmPinFails >= 3)
                     {
-                        strcpy_s(g_pmWhy, sizeof g_pmWhy, "discovering");
-                        Log("projmem: discovering the game-object layer\n");
+                        g_pmPinned = 0;
+                        LogFmt("projmem: the pinned layer (0x%x/%d/%d) did not verify "
+                               "%d times; scanning for it instead\n",
+                               (unsigned)g_pmLayerFound, g_pmListFound, g_pmModeFound,
+                               g_pmPinFails);
                     }
                 }
+                else
+                {
+                    g_pmPinFails = 0;
+                }
             }
-            else if (!g_pmGiveUpLogged)
+            if (g_pmState != 2 && g_pmFind)
             {
-                g_pmGiveUpLogged = 1;
-                g_pmState = 3;
-                Log("projmem: eight full scans found no layer; the walk is off "
-                    "(see the projfind lines and the world dump above)\n");
+                if (g_pmScanPasses < 8)
+                {
+                    g_pmDiscoverTries++;
+                    if (!PmDiscover())
+                    {
+                        g_pmState = 1;
+                        if (strcmp(g_pmWhy, "discovering") != 0)
+                        {
+                            strcpy_s(g_pmWhy, sizeof g_pmWhy, "discovering");
+                            Log("projmem: discovering the game-object layer\n");
+                        }
+                    }
+                }
+                else if (!g_pmGiveUpLogged)
+                {
+                    g_pmGiveUpLogged = 1;
+                    g_pmState = 3;
+                    Log("projmem: eight full scans found no layer; the walk is off "
+                        "(see the projfind lines and the world dump above)\n");
+                }
             }
         }
     }
@@ -4483,8 +4670,12 @@ static void Start(void)
     // host's seam for a fabricated object graph.
     g_pmWant          = (int)CfgU64(ini, "projmem", "DRELAY_STATE_PROJMEM", 0);
     g_pmFind          = (int)CfgU64(ini, "projfind", "DRELAY_STATE_PROJFIND", 1);
-    g_pmLayerOff      = CfgU64(ini, "layeroff", "DRELAY_STATE_LAYEROFF", 0);
-    g_pmListOff       = (long long)CfgU64(ini, "listoff", "DRELAY_STATE_LISTOFF", 0xFFFFFFFFull);
+    // The layer offsets are measured facts on this build (`projfind FOUND
+    // layeroff=0x728 listoff=8` in every live run), so they are the default and a
+    // run starts in one verified frame instead of a 45 s scan.  `layeroff=0`
+    // restores scan-first, and a pin that stops verifying falls back to it.
+    g_pmLayerOff      = CfgU64(ini, "layeroff", "DRELAY_STATE_LAYEROFF", 0x728);
+    g_pmListOff       = (long long)CfgU64(ini, "listoff", "DRELAY_STATE_LISTOFF", 8);
     g_pmListMode      = (int)CfgU64(ini, "listmode", "DRELAY_STATE_LISTMODE", 0);
     g_pmMtWanted      = CfgU64(ini, "projmt", "DRELAY_STATE_PROJMT", 0);
     g_pmWorldAddr     = CfgU64(ini, "worldaddr", "DRELAY_STATE_WORLDADDR", 0);
@@ -4502,12 +4693,14 @@ static void Start(void)
     }
     if (g_pmLayerOff)
     {
-        // A pinned discovery result: skip the scan.
+        // A pinned discovery result: verified by its player witness on the first
+        // walk, not trusted blindly, and the scan stays available as the fallback.
         g_pmLayerFound = (int)g_pmLayerOff;
         g_pmListFound = (int)g_pmListOff;
         g_pmModeFound = g_pmListMode;
-        g_pmState = 2;
-        LogFmt("projmem: pinned layeroff=0x%llx listoff=%lld mode=%d mt=0x%llx\n",
+        g_pmPinned = 1;
+        g_pmState = 0;
+        LogFmt("projmem: pinned layeroff=0x%llx listoff=%lld mode=%d mt=0x%llx (verifying)\n",
                g_pmLayerOff, g_pmListOff, g_pmListMode, g_pmMt);
     }
     {

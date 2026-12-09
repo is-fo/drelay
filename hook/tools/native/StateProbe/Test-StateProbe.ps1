@@ -106,8 +106,15 @@ Check 'the discovered layer offset is the one the host fabricated (0x400)' ($fou
 Check 'the discovered children offset is the fabricated 0x18 (24)' ($found -and [int]$found.Matches[0].Groups[2].Value -eq 24)
 Check 'the player is found at its index in the child list' (($wt | Select-String -Pattern 'playeridx=0 playerpos=1').Count -gt 0)
 
-$learn = $wt | Select-String -Pattern 'projfind mt=0x([0-9a-f]+) LEARNED from (\d+)/(\d+) votes' | Select-Object -Last 1
+$learn = $wt | Select-String -Pattern 'projfind mt=0x([0-9a-f]+) LEARNED from (\d+)/(\d+) votes moved=(\d+)' | Select-Object -Last 1
 Check 'the Projectile MethodTable is learned from wire spawns' ($null -ne $learn) $(if ($learn) { $learn.Line.Trim() } else { '' })
+# The fabricated world holds a second class at the same spawn positions that never
+# moves -- the shape runs 3 and B actually learned. The filter must be the class
+# whose nodes move, not the one with the most votes at the spawn point.
+Check 'the learned filter is the class that moves, not the static decoy' `
+    ($learn -and [int]$learn.Matches[0].Groups[4].Value -ge 3 -and `
+             ($learn.Line -match 'of 2 tables')) `
+    $(if ($learn) { "moved=$($learn.Matches[0].Groups[4].Value)" } else { '' })
 
 $bul = $wt | Select-String -Pattern 'projmem bullets n=(\d+) first=\(([-0-9.]+),([-0-9.]+)\) vel=\(([-0-9.]+),([-0-9.]+)\)'
 Check 'a live bullet is published with its position' ($null -ne $bul) $(if ($bul) { $bul.Line.Trim() } else { '' })
@@ -170,6 +177,37 @@ if ($wc) { $after = $zst[(($zst.IndexOf($wc.Line)) + 1)..($zst.Count - 1)] }
 $rearmed = $after | Select-String -Pattern 'projmem state=2 mt=0x[0-9a-f]+ count=[1-9] vel=[1-9]' | Select-Object -Last 1
 Check 'the walk re-arms in the new zone with a measured velocity' ($null -ne $rearmed) $(if ($rearmed) { $rearmed.Line.Trim() } else { '' })
 
+# The layer offsets are the default now (they have been 0x728/8 in every live run),
+# so a run must start armed instead of spending tens of seconds scanning: run B
+# spent 45 s in 50 ms slices while the client sat in a live zone. A pin is only
+# trusted after its own player witness, and a wrong pin must fall back to the scan.
+Write-Host "`nprojectile memory walk, a pinned layer:`n"
+$pinLog = Join-Path $outDir 'world-pinned.log'
+if (Test-Path -LiteralPath $pinLog) { Remove-Item -LiteralPath $pinLog -Force }
+$env:DRELAY_STATE_LAYEROFF = '0x400'
+$env:DRELAY_STATE_LISTOFF = '24'
+$pin = Start-Process -FilePath $hostExe -ArgumentList @('--world', $dll, $pinLog, '6') -PassThru -Wait -NoNewWindow
+Remove-Item Env:\DRELAY_STATE_LAYEROFF -ErrorAction SilentlyContinue
+Remove-Item Env:\DRELAY_STATE_LISTOFF -ErrorAction SilentlyContinue
+$pint = if (Test-Path -LiteralPath $pinLog) { Get-Content -LiteralPath $pinLog } else { @() }
+
+Check 'the pinned-layer host exits 0' ($pin.ExitCode -eq 0) "exit $($pin.ExitCode)"
+$verified = $pint | Select-String -Pattern 'projmem pinned layer verified layeroff=0x400 listoff=24 .*playeridx=0' | Select-Object -First 1
+Check 'a pinned layer verifies itself by its player witness' ($null -ne $verified) $(if ($verified) { $verified.Line.Trim() } else { '' })
+Check 'the verified pin needs no scan (no projfind FOUND)' `
+    (($pint | Select-String -SimpleMatch 'projfind FOUND').Count -eq 0)
+
+$badLog = Join-Path $outDir 'world-pin-bad.log'
+if (Test-Path -LiteralPath $badLog) { Remove-Item -LiteralPath $badLog -Force }
+$env:DRELAY_STATE_LAYEROFF = '0x408'
+$env:DRELAY_STATE_LISTOFF = '24'
+$bad = Start-Process -FilePath $hostExe -ArgumentList @('--world', $dll, $badLog, '8') -PassThru -Wait -NoNewWindow
+Remove-Item Env:\DRELAY_STATE_LAYEROFF -ErrorAction SilentlyContinue
+Remove-Item Env:\DRELAY_STATE_LISTOFF -ErrorAction SilentlyContinue
+$badt = if (Test-Path -LiteralPath $badLog) { Get-Content -LiteralPath $badLog } else { @() }
+Check 'a pin that does not verify falls back to the scan' `
+    (($badt | Select-String -Pattern 'projfind FOUND layeroff=0x400').Count -gt 0)
+
 # The negative control for the velocity evidence: bullets that never move must be
 # reported as `vel=0` with a `projmem vel NONE` line naming the reason, instead of
 # printing nothing (which is what run 3's log looked like).
@@ -178,9 +216,11 @@ $frLog = Join-Path $outDir 'world-frozen.log'
 if (Test-Path -LiteralPath $frLog) { Remove-Item -LiteralPath $frLog -Force }
 $env:SH_WORLDHOOK = '1'
 $env:SH_FROZEN = '1'
-$fr = Start-Process -FilePath $hostExe -ArgumentList @('--world', $dll, $frLog, '12') -PassThru -Wait -NoNewWindow
+$env:SH_NODECOY = '1'
+$fr = Start-Process -FilePath $hostExe -ArgumentList @('--world', $dll, $frLog, '16') -PassThru -Wait -NoNewWindow
 Remove-Item Env:\SH_WORLDHOOK -ErrorAction SilentlyContinue
 Remove-Item Env:\SH_FROZEN -ErrorAction SilentlyContinue
+Remove-Item Env:\SH_NODECOY -ErrorAction SilentlyContinue
 $frt = if (Test-Path -LiteralPath $frLog) { Get-Content -LiteralPath $frLog } else { @() }
 
 Check 'the frozen-bullet host exits 0' ($fr.ExitCode -eq 0) "exit $($fr.ExitCode)"

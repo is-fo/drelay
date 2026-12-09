@@ -1,12 +1,12 @@
 # PROJECTILE-MEMORY — reading live projectiles from the 5.9.0 client
 
-**Date:** 2026-12-09. **Branch:** `feat/autododge`. **Status:** the reader is built, proven
-offline against a fabricated object graph, and **has published live bullets in a real
-dungeon** (`projmem3`, 2026-12-09 03:09 — 13 bullets, MethodTable learned from 6/6 votes).
-What is still missing is a run that carries that through a zone change: the world object was
-replaced at the transition and the reader (which had latched the first `World*`) went blind
-for the rest of the session. That is fixed and pinned offline; the next run is the acceptance
-test. This page is the design, the algorithm and the reading instructions for that run.
+**Date:** 2026-12-09. **Branch:** `feat/autododge`. **Status:** the reader **works live**.
+Run `projmem4` (03:46) is the acceptance pass: the layer was found, the Projectile
+MethodTable was learned in a real dungeon, and **49 live bullets were published, every one
+with a measured velocity**, across two zone changes. The second run of the pair then learned
+a *static* class (`vel=0`) and spent 45 s scanning; both causes are fixed (§2.2, §2.3) and
+pinned offline. This page is the design, the algorithm and the reading instructions for the
+next run.
 
 Read with: [`HANDOFF-20261209-AUTODODGE-LIVE.md`](HANDOFF-20261209-AUTODODGE-LIVE.md) §4 (why
 the wire cannot answer "where is the bullet"), [`DIRECT-CALL.md`](DIRECT-CALL.md) (the
@@ -111,14 +111,38 @@ Candidates are logged with `layeroff`, `listoff`, `mode`, `count`, `playeridx`,
 the one with the strongest witness (playerpos > identity > position > larger list). If nothing
 is found, the World object is hex-dumped once, so a failed run still yields a layout.
 
+**The scan is now the fallback, not the route.** The offsets have been `layeroff=0x728`,
+`listoff=8`, `listmode=0` in every run on this build, so they are the default and are
+**verified** on the first walk: the local player must still be an element of that list. A
+verified pin arms the walk in one frame (`projmem pinned layer verified … (no scan)`); a pin
+that keeps failing verification falls back to the scan (run B spent 45 s, in 50 ms slices with
+one 192 ms stall, scanning for an offset it already knew). `layeroff=0` restores scan-first.
+
 ### 2.3 Learning the Projectile MethodTable
 
 The wire already tells us a spawn happened and where. On each tick the walk records
-`(pointer, position)` for every node, so "new this tick" is exact. A new node within
-`1.5 + 14·age` units of a spawn younger than 1.5 s votes for its MethodTable. The first
-MethodTable with six votes and a 75 % majority wins; votes are logged
-(`projvote mt=... node=... pos=... spawn=... age=... dist=...`), so a wrong filter is visible
-rather than silent. The vote is skipped on the first walked tick (every node is "new" then).
+`(pointer, position)` for every node, so "new this tick" is exact. A node that appears within
+`1.5 + 8·age` units of a spawn **younger than 0.35 s** votes for its MethodTable — that is
+what "a node materialised where a projectile was just announced" means. (The first version
+allowed 1.5 s of age and 14 u/s of tolerance, so a static class sitting 11-16 u from the
+announcement was voted in; runs 3 and B learned exactly such a class and then published
+positions that never changed.)
+
+**Movement, not votes, decides.** A static class can collect more votes than the real one just
+by having more instances near the spawn point, so the walk also counts, per table, the frames
+in which one of its nodes was seen to move (`moved` in the tally). A table with at least one
+corroborating vote and `moved >= 3` wins, most movement first. The old rule (six votes and a
+75 % majority) survives only as the fallback after ~600 walks (6.7 s) with no movement at all,
+and its line says `moved=0` so a static filter is visible instead of silent:
+
+```
+projfind mt=0x... LEARNED from 1/2 votes moved=3 after 84 frames (of 2 tables: 0x..:1/0 0x..:1/3)
+```
+
+Every vote is logged (`projvote mt=... node=... pos=... spawn=... age=... dist=...`) and one
+`projlearn first new node=... age=... dist=... tol=...` line is emitted for the first
+candidate the pass ever sees, so "votes never start" is diagnosable. The vote is skipped on
+the first walked tick (every node is "new" then).
 
 ### 2.4 Publishing
 
@@ -226,7 +250,37 @@ a real detour on a host function with a `World*` argument (`SH_WORLDHOOK=1`, the
 not the frame-anchor fallback), and the detour is then handed a second World object
 (`SH_WORLDSWAP=1`) — the zone change — after which the walk must re-arm and publish a
 measured velocity from the new zone. `SH_FROZEN=1` is the negative control: bullets that
-never move must log `vel=0` plus `projmem vel NONE`. 45 checks, 0 failed.
+never move must log `vel=0` plus `projmem vel NONE`. 50 checks, 0 failed.
+
+### 3.0.2 The fourth pair (2026-12-09 03:46 and 03:48, both `projmem4`)
+
+**Run A (`…-034626`) is the acceptance pass.** In a real dungeon:
+
+```
+projfind mt=0x7ff63c3b0db0 LEARNED from 10/12 votes (of 2 tables)
+projmem bullets n=10 first=(1221.131,603.817) vel=(0.00,0.00) … dt=0.0112
+projmem vel ok n=6 at=(1195.63,597.20) vel=(-1.70,0.98) dt=0.0112
+projmem state=2 mt=0x7ff63c3b0db0 count=49 vel=49 nodes=544 … costus=363
+```
+
+49 bullets, all with a measured velocity, and two `projmem world changed` transitions that the
+walk survived (`frames=` kept rising). The magnitudes are the game's slow families; `max=` in
+the `vel ok` line is the fastest of that walk.
+
+**Run B (`…-034826`) exposed two defects.**
+
+1. **It learned a static class.** `projfind mt=0x7ff63c3ab1b0 LEARNED from 5/6 votes (of 2
+   tables)` — the same class run 3 learned. Its nodes never move, so every bullet carried
+   `vel=0` and the walk finally said so: `projmem vel NONE: … (prevmiss=4 jumps=7 dtzero=0
+   same=…)`. Run 3's votes had been cast 11-16 u from the spawn, which the old gate
+   (`1.5 + 14·age`, 1.5 s) allowed. Fixed in §2.3: a young-announcement gate plus the
+   per-table movement counter.
+2. **Discovery cost 45 s and one 192 ms tick.** The scan sliced in 50 ms pieces, `maxus=192788`,
+   for an offset every run had already found. Fixed in §2.2: the layer offsets are the
+   default, verified by the player witness.
+
+Also refuted: `+0x15C` is not a per-object serial — it is `1.0f` (`0x3f800000`) for every
+bullet in both runs, so the `ids=` field is a dead end and identity needs another source.
 
 ### 3.1 Reading the log
 
@@ -235,18 +289,20 @@ proves:
 
 | line | meaning |
 |---|---|
+| `projmem: pinned layeroff=0x728 listoff=8 … (verifying)` then `projmem pinned layer verified … (no scan)` | the configured layout resolved and its player witness held: armed in one frame |
 | `projfind start world=... player=... playermt=... objpos=(..) wire=(..) wirefresh=... posxoff=0x...` | the World and Player were resolved; `objpos` is the object's own read, `wire` the client's `Move` sample, and `wirefresh=1` means it is recent enough to be the witness |
 | `projfind posxoff CALIBRATED 0x...` | the position field did not agree with the configured offset and was re-derived; `... agrees` means the default was right |
 | `projfind cand ...` | one candidate child collection each: `layeroff`, `listoff`, `mode`, `count`, `playeridx`, `posmatch` |
-| `projfind FOUND layeroff=... listoff=... mode=... count=...` | the layer; `count` is the number of nodes (a real zone is 200-300) |
+| `projfind FOUND layeroff=... listoff=... mode=... count=...` | the layer was found by the **fallback scan**; `count` is the number of nodes (a real zone is 200-500) |
 | `projfind none: ... budget=...` + `objdump world` | nothing matched — the dump says which hop failed |
-| `projvote ...` / `projfind mt=... LEARNED` | the Projectile MethodTable, and the evidence for it |
-| `projmem bullets n=... first=(..) vel=(..) mt=0x.. dt=.. ids=0x..` | the first published bullet. Its `vel` may legitimately be `(0,0)` on the first observed frame; `dt` is the walk's tick interval (~0.011 s live); `ids` are the candidate per-object serials read at `+0x15C` (see §4 item 5) |
-| `projmem vel ok n=... at=(..) vel=(..)` | the first **measured** velocity: `n` bullets had one on that walk, and the sample is a real bullet (normally 5-15 u/s, pointing away from the spawn) |
-| `projmem vel NONE: ... (prevmiss= jumps= dtzero=)` | after ~2 s of bullets with no velocity: which gate rejected them — no previous-frame entry, a previous entry more than 4 u away, or an unusable `dt` |
+| `projlearn first new node=… age=… dist=… tol=… spawns=…` | the first candidate the learning pass ever saw. `age` must be well under 0.35 s; a large `age` means the announcement was stale before the node was first seen |
+| `projvote ...` / `projfind mt=... LEARNED from V/T votes moved=M after F frames (of K tables: …)` | the Projectile MethodTable. `moved=M` is the discriminator: **M must be ≥ 3**, and a `LEARNED` with `moved=0` means the fallback picked a static class |
+| `projmem bullets n=... first=(..) vel=(..) mt=0x.. dt=.. ids=0x..` | the first published bullet. Its `vel` may legitimately be `(0,0)` on the first observed frame; `dt` is the walk's tick interval (~0.011 s live). `ids` is a refuted candidate serial (`1.0f`), kept only as a tripwire |
+| `projmem vel ok n=... at=(..) vel=(..) max=.. dt=..` | the first **measured** velocity: `n` bullets had one that walk, `max` is the fastest (5-15 u/s for most families) |
+| `projmem vel NONE: ... (prevmiss= jumps= dtzero= same=)` | after ~2 s of bullets with no velocity: which gate rejected them — no previous-frame entry, a previous entry more than 4 u away, an unusable `dt`, or a position that did not change at all (`same=`, the signature of a static class) |
 | `projmem world changed 0x.. -> 0x.. (state=2 layeroff=0x728 mt=0x..)` | a zone change: the World object was replaced and the walk re-read the layer in the new one |
 | `projmem state=2 mt=... count=... vel=... nodes=... costus=...` | every snapshot: armed, bullets published, of which how many carry a measured velocity, node count, walk cost |
-| `projmem: the layer moved (zone change?); rediscovering` | the redetection fired (the layer no longer resolves after ~150 failed walks) |
+| `projmem: the layer moved (zone change?); rediscovering` | the redetection fired (the layer no longer resolves after ~150 failed walks); the pin is dropped so the scan can run |
 
 **Success** = `state=2`, `count` rising with visible bullets, `nodes` in the hundreds, and
 `costus` well inside a frame (tens of µs). **Success across a zone change** = a
@@ -260,24 +316,31 @@ proves:
   failed, so the position field may be wrong for nodes) or the list layout is not the CoreCLR one (the
   `projfind cand` lines will show `count`/`element` nonsense).
 - `state=2` but `count=0` forever with `nodes>0` and no `projvote` → the layer is the wrong
-  list, or spawns are not reaching the ring (`spawns=` in the snapshot).
+  list, or spawns are not reaching the ring (`spawns=` in the snapshot); `projlearn first new
+  node … age=` says whether the announcement was fresh when the node was first seen.
+- `LEARNED … moved=0`, or `count>0` with `vel NONE … (same=…)` → the filter is a **static**
+  class: the layer/list holds spawn anchors rather than live nodes. Next lever:
+  `listoff=392` (`_dynamicList`) or `listoff=384`.
 - `projwalk fault` → a node pointer went bad between the array read and the field read; counted,
   not fatal.
 
 ### 3.2 Pinning what was found
 
-Once a run prints `FOUND`, the next one can skip the scan:
+The layer offsets are **already pinned by default** (`layeroff=0x728`, `listoff=8`,
+`listmode=0`) and verified on the first walk against the player-in-the-list witness, so a run
+does not scan at all while the layout holds. Set `layeroff=0` to force scan-first (a new
+build), or point the values elsewhere to try a different list:
 
 ```ini
 projmem=1
-layeroff=0x<...>     ; from projfind FOUND
-listoff=<...>
-listmode=<...>
+layeroff=0x728       ; 0 = scan
+listoff=8            ; 392 = GameObjectLayer._dynamicList
+listmode=0
 projmt=0x<...>       ; optional; the MethodTable address is per-process due to ASLR
 ```
 
-`projmt` is only useful within one process; the layer offsets are build-stable and are the
-ones worth pinning.
+A wrong pin is not silent: it fails the witness and falls back to the scan, which prints its
+own `FOUND`. `projmt` is only useful within one process; the layer offsets are build-stable.
 
 ---
 
@@ -295,9 +358,9 @@ ones worth pinning.
    once their offsets are derived the same way (a hex dump of a bullet, plus the wire's own
    owner/anchor behaviour, is the input to that derivation).
 5. **Identity across ticks.** The published record has no node identity, and the consumer needs
-   one ("still the same bullet", "gone from the live set"). The run-3 bullet dumps carry what
-   looks like a per-object serial at `+0x15C` (player node `0x36`; four bullets in spawn order
-   `0x2ce, 0x2d1, 0x2d2, 0x2d3`). The first-bullet line now prints the first four of those
-   (`ids=0x...`), so the next run can check that they are distinct and constant per bullet over
-   several frames before anything depends on them. `projidoff` re-points the read if they turn
-   out not to be.
+   one ("still the same bullet", "gone from the live set"). The `+0x15C` candidate from run 3
+   was **refuted**: it reads `1.0f` (`0x3f800000`) for every bullet in the 03:4x runs, so it is
+   a float, not a serial. The `ids=` field stays in the first-bullet line only as a tripwire.
+   The next probe of a bullet node must diff the node's `0x180` bytes between two ticks — the
+   field that changes *with* the position and is unique per node is the identity, and
+   `HitsPlayer`/`LocalSeedDerived` are booleans in the same dump.

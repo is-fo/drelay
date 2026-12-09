@@ -147,6 +147,11 @@ static FakeMt g_mtList       = { 0x50000000u, 0x20u, 0 };
 static FakeMt g_mtArray      = { 0x50000000u, 0x18u, 0 };
 static FakeMt g_mtPlayer     = { 0x50000000u, 0x200u, 0 };
 static FakeMt g_mtProjectile = { 0x50000000u, 0x180u, 0 };
+// A second, STATIC class placed exactly where each spawn is announced: it collects
+// learning votes just like a bullet (that is what runs 3 and B learned and why they
+// published positions that never changed).  The probe must prefer the table whose
+// nodes MOVE.
+static FakeMt g_mtDecoy      = { 0x50000000u, 0x190u, 0 };
 
 typedef struct
 {
@@ -197,6 +202,7 @@ static FakeArray g_array;
 static FakeNode  g_playerNode;
 static FakeNode  g_dummyNode;    /* stands in for World.Player when SH_NOPLAYER=1 */
 static FakeNode  g_bullets[FAKE_MAXBULLETS];
+static FakeNode  g_decoys[FAKE_MAXBULLETS];   /* static; same position as each bullet */
 static volatile LONG g_bulletCount;
 static volatile float g_spawnX = 117.8510f;   /* the captured spawn's position */
 static volatile float g_spawnY = 116.1129f;
@@ -216,6 +222,7 @@ static volatile LONG g_bulletCount2;
 static FakeWorld* g_activeWorld = &g_world;
 static volatile LONG g_worldSwaps;
 static int g_frozen = 0;         // SH_FROZEN=1: bullets never move (velocity must read 0)
+static int g_noDecoy = 0;        // SH_NODECOY=1: no static competing class
 
 // The probe hooks this exactly like the client's movement integrator when
 // `SH_WORLDHOOK=1`: the world it is handed is the world the walk must read.
@@ -270,6 +277,9 @@ static void InitFakeWorld(void)
         g_bullets[i].y = -1000.0f;
         g_bullets[i].vx = 0.0f;
         g_bullets[i].vy = 0.0f;
+        g_decoys[i].mt = (unsigned long long)(ULONG_PTR)&g_mtDecoy;
+        g_decoys[i].x = -1000.0f;
+        g_decoys[i].y = -1000.0f;
     }
 }
 
@@ -283,9 +293,25 @@ static void FakeAddBullet(void)
     g_bullets[n].y = g_spawnY;
     g_bullets[n].vx = 8.0f;
     g_bullets[n].vy = 3.0f;
-    g_array.elem[n + 1] = &g_bullets[n];
-    g_array.len = (int)n + 2;
-    g_list.size = (int)n + 2;
+    /* The decoy sits exactly at the spawn point and never moves: it is the shape
+       that fooled runs 3 and B into learning a static MethodTable. */
+    g_decoys[n].x = g_spawnX;
+    g_decoys[n].y = g_spawnY;
+    g_decoys[n].vx = 0.0f;
+    g_decoys[n].vy = 0.0f;
+    if (g_noDecoy)
+    {
+        /* Control runs: no static class to compete with the real one. */
+        g_array.elem[n + 1] = &g_bullets[n];
+        g_array.len = (int)n + 2;
+        g_list.size = (int)n + 2;
+        InterlockedIncrement(&g_bulletCount);
+        return;
+    }
+    g_array.elem[(n * 2) + 1] = &g_decoys[n];
+    g_array.elem[(n * 2) + 2] = &g_bullets[n];
+    g_array.len = (int)(n * 2) + 3;
+    g_list.size = (int)(n * 2) + 3;
     InterlockedIncrement(&g_bulletCount);
 }
 
@@ -592,7 +618,10 @@ static DWORD WINAPI WireThread(LPVOID param)
         g_fake.y = -50.0f + (float)i * 0.10f;
         len = BuildMove(out, g_fake.x, g_fake.y);
         if (send(client, (const char*)out, len, 0) <= 0) break;
-        if ((i % 10) == 0) recv(client, drain, sizeof drain, 0);
+        /* Drain every iteration: the probe only decodes a spawn frame when it is
+           inside recv(), and a 500 ms drain made the newest spawn record 0.6 s old
+           when the node appeared -- older than the learning pass's age window. */
+        recv(client, drain, sizeof drain, 0);
         i++;
         Sleep(50);
     }
@@ -632,8 +661,14 @@ static DWORD WINAPI FrameThread(LPVOID param)
             if (g_worldHook) HostIntegrator((void*)g_activeWorld, dt, dt);
             FakeStep(dt);
             ticks++;
-            /* one new bullet every ~0.4 s, at the position the wire announced */
-            if ((ticks % 80) == 0) FakeAddBullet();
+            if ((ticks % 80) == 0)
+            {
+                /* The spawn is announced by the peer thread's reply (drained every
+                   ~50 ms by the wire thread), and the node is created here: the
+                   node is then seen for the first time within ~0.1 s of a spawn
+                   record, which is the real relationship. */
+                FakeAddBullet();
+            }
             if (g_worldSwap && ticks == g_swapTick) FakeSwapWorld();
         }
         Sleep(5);
@@ -769,6 +804,7 @@ int main(int argc, char** argv)
         }
         if (EnvFlag("SH_WORLDSWAP")) g_worldSwap = 1;
         if (EnvFlag("SH_FROZEN")) g_frozen = 1;
+        if (EnvFlag("SH_NODECOY")) g_noDecoy = 1;
     }
     else
     {
