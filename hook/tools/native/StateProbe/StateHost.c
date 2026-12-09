@@ -37,6 +37,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <intrin.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -107,6 +108,7 @@ typedef struct
     unsigned char      pad4[37];
     float              x;
     float              y;
+    float              speed;      // the MoveSpeed stand-in (the dodge's scale lands here)
 } FakeInput;
 
 static FakeInput g_fake;
@@ -189,16 +191,29 @@ typedef struct
     unsigned char tail[64];
 } FakeLayer;
 
+// The scene hop the movement integrator walks: `World+0x278 -> GameScene+0x2D0 -> GameInput`.
+// The AOT build has no reflection, so the probe reads the player's own input through these
+// two hops; the offline host fabricates them so the read (and the shared-block publish) is
+// covered without a client. `FakeScene.input` sits at the measured `GameScene+0x2D0`.
+typedef struct
+{
+    unsigned char pad[0x2D0];
+    void* input;
+} FakeScene;
+
 typedef struct
 {
     unsigned long long mt;
-    unsigned char pad0[FAKE_PLAYEROFF - 8];
+    unsigned char pad0[0x278 - 8];
+    void* scene;                           // +0x278: World.GameScene
+    unsigned char pad1[FAKE_PLAYEROFF - 0x278 - 8];
     void* player;                          // +0x3E8: World.Player
-    unsigned char pad1[FAKE_LAYEROFF - FAKE_PLAYEROFF - 8];
+    unsigned char pad2[FAKE_LAYEROFF - FAKE_PLAYEROFF - 8];
     void* layer;                           // +0x400: World.GameObjectLayer
 } FakeWorld;
 
 static FakeWorld g_world;
+static FakeScene g_scene;
 static FakeLayer g_layer;
 static FakeList  g_list;
 static FakeArray g_array;
@@ -255,6 +270,10 @@ static void InitFakeWorld(void)
     g_world.mt = (unsigned long long)(ULONG_PTR)&g_mtWorld;
     g_world.player = &g_playerNode;
     g_world.layer = &g_layer;
+    // The input chain the detour resolves, with known values so the log says what was read.
+    g_scene.input = &g_fake;
+    g_fake.speed = 0.7f;             /* the MoveSpeed stand-in */
+    g_world.scene = &g_scene;
 
     g_layer.mt = (unsigned long long)(ULONG_PTR)&g_mtLayer;
     g_layer.list = &g_list;
@@ -366,6 +385,7 @@ static void FakeInitWorld2(void)
     g_world2.mt = (unsigned long long)(ULONG_PTR)&g_mtWorld;
     g_world2.player = &g_playerNode2;
     g_world2.layer = &g_layer2;
+    g_world2.scene = &g_scene;
 
     g_layer2.mt = (unsigned long long)(ULONG_PTR)&g_mtLayer;
     g_layer2.list = &g_list2;
@@ -830,6 +850,13 @@ int main(int argc, char** argv)
             g_worldHook = 1;
             SetEnvironmentVariableA("DRELAY_STATE_HOOK", "1");
             SetEnvU64("DRELAY_STATE_HOOKRVA", RvaOfPtr((const void*)&HostIntegrator));
+            // The fake input's own field offsets: the probe reads the player's input through
+            // World+0x278 -> scene+0x2D0 -> these three, exactly as it does live.
+            g_fake.angle = 1.25f;    /* 0x3F A0 00 00 */
+            g_fake.moving = 1;
+            SetEnvU64("DRELAY_STATE_ANGLEOFF", (unsigned long long)offsetof(FakeInput, angle));
+            SetEnvU64("DRELAY_STATE_MOVINGOFF", (unsigned long long)offsetof(FakeInput, moving));
+            SetEnvU64("DRELAY_STATE_SPEEDOFF", (unsigned long long)offsetof(FakeInput, speed));
         }
         if (EnvFlag("SH_WORLDSWAP")) g_worldSwap = 1;
         if (EnvFlag("SH_FROZEN")) g_frozen = 1;

@@ -205,6 +205,17 @@ $zst = if (Test-Path -LiteralPath $zsLog) { Get-Content -LiteralPath $zsLog } el
 Check 'the world host exits 0 after a zone change' ($zsExit -eq 0) "exit $zsExit"
 $hookLine = $zst | Select-String -Pattern 'hook: integrator 0x[0-9a-f]+ hooked' | Select-Object -First 1
 Check 'the walk is driven by the integrator detour, as in the game' ($null -ne $hookLine) $(if ($hookLine) { $hookLine.Line.Trim() } else { '' })
+# The dodge's intent source: the player's own input, read through the same two hops the
+# integrator walks (`World+0x278 -> GameScene+0x2D0 -> MoveAngle/Moving/MoveSpeed`) BEFORE
+# the probe writes any command, and published with a validity flag so a failed read is not
+# mistaken for "the player asked for due east".
+$inputLine = $zst | Select-String -Pattern 'input angle=([-0-9.]+) moving=(\d) speed=([-0-9.]+) valid=(\d)' | Select-Object -First 1
+Check 'the detour reads the players own input (the dodges intent source)' `
+    ($inputLine -and $inputLine.Matches[0].Groups[4].Value -eq '1' -and `
+     [math]::Abs([double]$inputLine.Matches[0].Groups[1].Value - 1.25) -lt 0.001 -and `
+     $inputLine.Matches[0].Groups[2].Value -eq '1' -and `
+     [math]::Abs([double]$inputLine.Matches[0].Groups[3].Value - 0.7) -lt 0.001) `
+    $(if ($inputLine) { $inputLine.Line.Trim() } else { '' })
 $wc = $zst | Select-String -Pattern 'projmem world changed 0x([0-9a-f]+) -> 0x([0-9a-f]+) \(state=(\d+) layeroff=0x([0-9a-f]+)'
 Check 'a replaced World pointer is noticed' ($null -ne $wc) $(if ($wc) { $wc.Line.Trim() } else { '' })
 Check 'the change is to a different object, with the layer offset reused' `

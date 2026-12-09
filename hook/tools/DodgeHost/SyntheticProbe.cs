@@ -40,6 +40,9 @@ namespace Drelay.DodgeHost
 
         public float LastAngle { get; private set; }
 
+        /// <summary>The last `MoveSpeed` multiplier the host asked the actuator for.</summary>
+        public float LastScale { get; private set; }
+
         public long Commands { get; private set; }
 
         private double Now => Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency;
@@ -89,10 +92,11 @@ namespace Drelay.DodgeHost
             _records.Add(rec);
         }
 
-        public void SetCommand(float angleRadians, bool steer)
+        public void SetCommand(float angleRadians, bool steer, float speedScale)
         {
             Commands++;
             LastAngle = angleRadians;
+            LastScale = speedScale;
             SteerAtEnd = steer;
             if (steer) SteerEver = true;
         }

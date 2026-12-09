@@ -157,14 +157,23 @@ namespace Drelay.DodgeHost
                     && Math.Abs(ThreatBook.GapRadians(90.0f, new HostOptions { GapIsDegrees = false }) - 90.0f) < 1e-5;
             });
 
-            Check("only Move becomes a command", () =>
+            Check("only Move and a StandStops stand become commands", () =>
             {
                 DodgeDecision move = default(DodgeDecision); move.Action = DodgeAction.Move;
                 DodgeDecision none = default(DodgeDecision); none.Action = DodgeAction.None;
+                DodgeDecision stand = default(DodgeDecision);
+                stand.Action = DodgeAction.None;
+                stand.Reason = DodgeReason.StandSafe;
                 DodgeDecision escape = default(DodgeDecision); escape.Action = DodgeAction.Escape;
                 DodgeDecision degraded = default(DodgeDecision); degraded.Action = DodgeAction.Degraded;
                 return DodgeLoop.ShouldSteer(move) && !DodgeLoop.ShouldSteer(none)
-                    && !DodgeLoop.ShouldSteer(escape) && !DodgeLoop.ShouldSteer(degraded);
+                    && !DodgeLoop.ShouldSteer(escape) && !DodgeLoop.ShouldSteer(degraded)
+                    // `stand` is a Stop only when the preset says so -- balanced/evasive do,
+                    // assist does not (the "never take the wheel" policy).
+                    && DodgeLoop.ShouldStop(stand, true)
+                    && !DodgeLoop.ShouldStop(stand, false)
+                    && !DodgeLoop.ShouldStop(none, true)
+                    && !DodgeLoop.ShouldStop(move, true);
             });
 
             Check("the preset is a real preset", () =>
@@ -225,16 +234,116 @@ namespace Drelay.DodgeHost
             {
                 HostOptions o = new HostOptions();
                 ProjMemThreats live = new ProjMemThreats();
-                DodgeSnapshot s = NewSnapshot(o, now);
-                ProjMemSnapshot snap = LiveSnapshot(3, 0, 1);
-                snap.Records[0] = Live(4.0f, 1.0f, 0.0f, 0.0f, 0x1458);
-                live.Fill(s, snap, o);
-                Trajectory t = s.Threats[0];
+                // Filled directly: the admission test would (correctly) drop a stationary
+                // record that is not already on the player, which is not what this checks.
+                ProjMemThreats.Candidate c = new ProjMemThreats.Candidate
+                {
+                    X = 4.0f, Y = 1.0f, Vx = 0.0f, Vy = 0.0f, Serial = 0x1458, Index = 0,
+                };
+                Trajectory t = new Trajectory();
+                live.FillTrajectory(t, c, o);
                 for (int i = 0; i < t.Count; i++)
                 {
                     if (Math.Abs(t.Xs[i] - 4.0f) > 1e-5f || Math.Abs(t.Ys[i] - 1.0f) > 1e-5f) return false;
                 }
-                return live.Frozen == 1 && t.Alive[0];
+                // A stationary trace has no direction to project along: the old sampler's
+                // linearity gate must say so rather than let a blind tail invent a lane.
+                return live.Frozen == 1 && t.Alive[0] && !t.Projectable;
+            });
+
+            Check("a moving record is projectable and a stationary one is not", () =>
+            {
+                HostOptions o = new HostOptions();
+                ProjMemThreats live = new ProjMemThreats();
+                Trajectory straight = new Trajectory();
+                live.FillTrajectory(straight, new ProjMemThreats.Candidate
+                {
+                    X = 5.0f, Y = 0.0f, Vx = -10.0f, Vy = 0.0f, Serial = 1, Index = 0,
+                }, o);
+                Trajectory still = new Trajectory();
+                live.FillTrajectory(still, new ProjMemThreats.Candidate
+                {
+                    X = 5.0f, Y = 0.0f, Vx = 0.0f, Vy = 0.0f, Serial = 2, Index = 1,
+                }, o);
+                return straight.Projectable && !still.Projectable;
+            });
+
+            Check("CouldReach admits a crossing bullet and refuses a passing one", () =>
+            {
+                HostOptions o = new HostOptions();
+                ProjMemThreats live = new ProjMemThreats();
+                Trajectory crossing = new Trajectory();
+                live.FillTrajectory(crossing, new ProjMemThreats.Candidate
+                {
+                    X = 5.0f, Y = 0.0f, Vx = -10.0f, Vy = 0.0f, Serial = 3, Index = 0,
+                }, o);
+                Trajectory passing = new Trajectory();
+                live.FillTrajectory(passing, new ProjMemThreats.Candidate
+                {
+                    X = 5.0f, Y = 3.0f, Vx = -10.0f, Vy = 0.0f, Serial = 4, Index = 1,
+                }, o);
+                float pr = (float)o.PlayerRadius;
+                return ProjMemThreats.CouldReach(crossing, 0.0f, 0.0f, pr)
+                    && !ProjMemThreats.CouldReach(passing, 0.0f, 0.0f, pr);
+            });
+
+            Check("the speed is measured from consecutive positions", () =>
+            {
+                PlayerMotion m = new PlayerMotion();
+                m.Update(0.0f, 0.0f, 0.05f, 1.0f);       // primes; no measurement yet
+                bool primed = Math.Abs(m.Speed - PlayerMotion.NominalSpeed) < 1e-4f;
+                m.Update(0.5f, 0.0f, 0.05f, 1.0f);       // 0.5 u in 50 ms = 10 u/s
+                return primed && Math.Abs(m.Speed - 10.0f) < 0.01f
+                    && m.CourseValid && Math.Abs(m.CourseRadians) < 1e-5f
+                    && m.ObservedFrames == 1;
+            });
+
+            Check("a slowed step is divided by the multiplier the actuator wrote", () =>
+            {
+                PlayerMotion m = new PlayerMotion();
+                m.Update(0.0f, 0.0f, 0.05f, 0.7f);
+                m.Update(0.35f, 0.0f, 0.05f, 0.7f);      // 0.35 u at 0.7x = 10 u/s
+                return Math.Abs(m.Speed - 10.0f) < 0.01f;
+            });
+
+            Check("a blocked frame keeps the speed and holds the course six frames", () =>
+            {
+                PlayerMotion m = new PlayerMotion();
+                m.Update(0.0f, 0.0f, 0.05f, 1.0f);
+                m.Update(0.5f, 0.0f, 0.05f, 1.0f);       // 10 u/s, course 0
+                float speed = m.Speed;
+                bool blockedCounted = false;
+                for (int i = 0; i < PlayerMotion.CourseHoldFrames; i++)
+                {
+                    m.Update(0.5f, 0.0f, 0.05f, 1.0f);   // pinned
+                }
+                blockedCounted = m.BlockedFrames == PlayerMotion.CourseHoldFrames;
+                bool held = m.CourseValid;
+                m.Update(0.5f, 0.0f, 0.05f, 1.0f);       // seventh frame: course expires
+                return blockedCounted && held && !m.CourseValid
+                    && Math.Abs(m.Speed - speed) < 1e-5f;
+            });
+
+            Check("intent is normalized into the world frame", () =>
+            {
+                float a = DodgeLoop.Normalize((float)(Math.PI + 0.1));
+                float b = DodgeLoop.Normalize((float)(-Math.PI - 0.1));
+                return Math.Abs(a - (float)(-Math.PI + 0.1)) < 1e-4f
+                    && Math.Abs(b - (float)(Math.PI - 0.1)) < 1e-4f
+                    && Math.Abs(DodgeLoop.Normalize(0.5f) - 0.5f) < 1e-6f;
+            });
+
+            Check("the command is the mirror of the intent conversion", () =>
+            {
+                // world + rotation on the way out, intent - rotation on the way in: the client
+                // walks `MoveAngle - WorldRotation`, so the two must round-trip.
+                float world = 0.7f;
+                float rotation = 0.25f;
+                float command = DodgeLoop.CommandHeading(world, rotation);
+                float readBack = DodgeLoop.Normalize(command - rotation);
+                return Math.Abs(command - (world + rotation)) < 1e-5f
+                    && Math.Abs(readBack - world) < 1e-5f
+                    && Math.Abs(DodgeLoop.CommandHeading(world, 0.0) - world) < 1e-6f;
             });
 
             Check("the key is (zone, serial), so two zones cannot collide", () =>
@@ -243,11 +352,11 @@ namespace Drelay.DodgeHost
                 ProjMemThreats live = new ProjMemThreats();
                 DodgeSnapshot s = NewSnapshot(o, now);
                 ProjMemSnapshot one = LiveSnapshot(3, 0, 1);
-                one.Records[0] = Live(5.0f, 0.0f, -1.0f, 0.0f, 0x1457);
+                one.Records[0] = Live(5.0f, 0.0f, -10.0f, 0.0f, 0x1457);
                 live.Fill(s, one, o);
                 long first = s.Threats[0].Key;
                 ProjMemSnapshot two = LiveSnapshot(4, 0, 1);
-                two.Records[0] = Live(5.0f, 0.0f, -1.0f, 0.0f, 0x1457);
+                two.Records[0] = Live(5.0f, 0.0f, -10.0f, 0.0f, 0x1457);
                 live.Fill(s, two, o);
                 long second = s.Threats[0].Key;
                 return first == ProjMemThreats.KeyOf(3, 0x1457, 0)

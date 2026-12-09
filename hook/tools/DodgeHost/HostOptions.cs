@@ -21,9 +21,31 @@ namespace Drelay.DodgeHost
         /// <summary>Decide and log, but never write `cmdAngle`/`cmdSteer`.</summary>
         public bool DryRun;
 
-        /// <summary>Player walk speed, u/s.  Measured 20.21 u in 2.03 s = 9.96
-        /// (`HANDOFF-20261209-AOT-MERGE-AND-DODGE.md` §2, waypoint walk).</summary>
+        /// <summary>
+        /// The default projectile speed for the WIRE model (`ThreatBook.SpeedFor`), u/s:
+        /// measured 10.4 u/s p50 over 34 joined enemy hits (§3.5).  The live memory model
+        /// does not use it -- it has a measured velocity per bullet.
+        /// </summary>
         public double Speed = 10.0;
+
+        /// <summary>
+        /// The player's walk speed BEFORE the first measured step, u/s.  `PlayerMotion`
+        /// measures the real one from consecutive positions (the old adapter's
+        /// `UpdateSpeed`); this is only what the solver budgets with until then, and it is
+        /// `PlayerMotion.NominalSpeed` (8.2, the managed build's own starting estimate)
+        /// rather than the projectile default above -- the two are different quantities.
+        /// </summary>
+        public double PlayerSpeed = PlayerMotion.NominalSpeed;
+
+        /// <summary>
+        /// `World.WorldRotation`, radians.  The managed adapter read this class static and
+        /// converted the player's intent into the world frame with it; the AOT build cannot
+        /// reach the static, and the measurement on record is **0.0 on every logged frame**
+        /// (`INPUT-ACTUATION-SPEC.md` §6.3, `PHASE3-HANDOFF.md`).  Set it if the camera was
+        /// rotated: intent = MoveAngle - rotation, and the probe writes the commanded world
+        /// heading unconverted, so this is also the frame the command lands in.
+        /// </summary>
+        public double Rotation = 0.0;
 
         /// <summary>Speed for the one slow family measured so far, u/s.  §3.5:
         /// owner type 1136 averaged 4.8 u/s.</summary>
@@ -109,6 +131,8 @@ namespace Drelay.DodgeHost
                     case "--quiet": o.Quiet = true; break;
                     case "--seconds": if (!Num(next, out o.Seconds)) { error = Bad(a); return o; } i++; break;
                     case "--speed": if (!Num(next, out o.Speed)) { error = Bad(a); return o; } i++; break;
+                    case "--player-speed": if (!Num(next, out o.PlayerSpeed)) { error = Bad(a); return o; } i++; break;
+                    case "--rotation": if (!Num(next, out o.Rotation)) { error = Bad(a); return o; } i++; break;
                     case "--slow-speed": if (!Num(next, out o.SlowSpeed)) { error = Bad(a); return o; } i++; break;
                     case "--slow-owner": if (!Int(next, out o.SlowOwnerType)) { error = Bad(a); return o; } i++; break;
                     case "--player-radius": if (!Num(next, out o.PlayerRadius)) { error = Bad(a); return o; } i++; break;
@@ -151,6 +175,7 @@ namespace Drelay.DodgeHost
 
             if (o.Hz < 5.0 || o.Hz > 240.0) { error = "--hz must be 5..240"; return o; }
             if (o.Speed <= 0.0) { error = "--speed must be positive"; return o; }
+            if (o.PlayerSpeed <= 0.0) { error = "--player-speed must be positive"; return o; }
             if (o.Samples < 2 || o.Samples > Drelay.Bootstrap.Trajectory.MaxSamples)
             {
                 error = "--samples must be 2.." + Drelay.Bootstrap.Trajectory.MaxSamples;
@@ -186,7 +211,9 @@ options
   --seconds N          stop after N seconds (0: until Ctrl+C / the probe stops)
   --dry-run            decide and log, never write the command cells
   --preset NAME        balanced (default) | assist | evasive
-  --speed N            player walk speed, u/s                         [10.0]
+  --speed N            default projectile speed, wire model only, u/s   [10.0]
+  --player-speed N     player walk speed before the first measurement   [8.2]
+  --rotation N         WorldRotation, radians (the AOT build cannot read it) [0.0]
   --player-radius N    player collision radius                        [0.25]
   --bullet-radius N    projectile collision radius                    [0.16]
   --slow-speed N       speed of the measured slow family, u/s          [4.8]

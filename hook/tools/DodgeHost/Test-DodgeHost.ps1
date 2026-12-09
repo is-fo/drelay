@@ -257,6 +257,12 @@ try {
     $state2.Write(80, [uint32]420)
     $state2.Write(84, [uint32]500)
     $state2.Write(216, [int]1)
+    # The player's own input, as StateProbe reads it at the integrator entry: east, moving,
+    # full speed, and the read resolved. The host must report it and use it as the intent.
+    Write-F32 $state2 320 ([math]::PI / 2)   # MoveAngle
+    $state2.Write(324, [int]1)              # Moving
+    Write-F32 $state2 328 1.0               # MoveSpeed
+    $state2.Write(336, [int]1)              # the read resolved
 
     $pmMap2 = [System.IO.MemoryMappedFiles.MemoryMappedFile]::CreateNew('drelayProjMem', 12416)
     $pm2 = $pmMap2.CreateViewAccessor()
@@ -296,17 +302,30 @@ try {
     Check 'the key carries the zone and the node serial' ($mr.Text -match 'key=0x300001457') ''
     Check 'the solver decides on the live bullet' `
         ($mr.Text -match 'decision' -and $mr.Text -match '(Move|Escape|NoAdmissible)') ''
+    Check 'read reports the player s own input (the old adapter s intent source)' `
+        ($mr.Text -match 'input\s+angle 1\.5708 moving 1 speed 1\.000 valid 1') ''
 
     # The production loop, on the same blocks.  One second is shorter than the liveness
-    # window, so a static fabricated state block is not "stale" -- what this asserts is the
-    # source switch and the shutdown path, not the clock.
-    $lv = Invoke-Host @('live', '--dry-run', '--seconds', '1', '--quiet', '--source', 'mem')
+    # window, so a static fabricated state block is not "stale".  It runs WITHOUT
+    # `--dry-run` on purpose: the command path (heading, `MoveSpeed` scale, and the release
+    # on exit) is part of the ported algorithm, and this is the only place it can be
+    # asserted without a game.
+    $lv = Invoke-Host @('live', '--seconds', '1', '--quiet', '--source', 'mem')
     $lvFile = Join-Path $ev 'live-mem.txt'
     Set-Content -LiteralPath $lvFile -Value $lv.Text
     Write-Host $lv.Text
     Check 'the live loop runs on the memory walk' ($lv.Code -eq 0) "exit=$($lv.Code)"
     Check 'every live frame took its threats from memory' `
         ($lv.Text -match 'dodge source mem=([1-9]\d*) ring=0') ''
+    # The command the host left in the block: a release (cmdSteer 0) and, from the last Move,
+    # a `MoveSpeed` multiplier the probe can write. A scale of 0 or 1.0-only would mean the
+    # solver's 0.35/0.7 steps are being dropped on the way to the actuator.
+    $scaleBits = $state2.ReadInt32(332)
+    $leftScale = [BitConverter]::ToSingle([BitConverter]::GetBytes($scaleBits), 0)
+    $leftSteer = $state2.ReadInt32(192)
+    Check 'the host released the command and wrote a real speed scale' `
+        ($leftSteer -eq 0 -and ($leftScale -eq 1.0 -or $leftScale -eq 0.7 -or $leftScale -eq 0.35)) `
+        "cmdSteer=$leftSteer cmdScale=$leftScale"
 } finally {
     if ($state2) { $state2.Dispose() }
     if ($pm2) { $pm2.Dispose() }

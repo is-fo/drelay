@@ -1,5 +1,10 @@
 # HANDOFF 2026-12-09 — the decision path reads the live bullets
 
+> **The sensor's player model has moved on.** [`HANDOFF-20261209-DODGE-ALGORITHM-PORT.md`](HANDOFF-20261209-DODGE-ALGORITHM-PORT.md)
+> ports the managed dodge's remaining sensor half: the measured speed and course, the player's
+> own input as intent, the `MoveSpeed` multiplier and the `stand` → `Stop` policy. §2.2/§2.3
+> below describe the host as it was before that pass.
+
 **Branch:** `feat/autododge`. **This page supersedes** the decision-path sections (§3 and §5.1)
 of [`HANDOFF-20261209-PROJECTILE-MEMORY.md`](HANDOFF-20261209-PROJECTILE-MEMORY.md). Read the
 design in [`PROJECTILE-MEMORY.md`](PROJECTILE-MEMORY.md) (§2.4 is the published layout) and the
@@ -156,8 +161,8 @@ anchor rule without `ProjDesc`. Specifics that are decisions, not details:
 ```powershell
 cd C:\Users\isvac\drelaysuite\src
 .\hook\tools\native\StateProbe\build.ps1
-.\hook\tools\native\StateProbe\Test-StateProbe.ps1 -NoBuild     # expect 0 failed (62)
-.\hook\tools\DodgeHost\Test-DodgeHost.ps1                       # expect 0 failed (25)
+.\hook\tools\native\StateProbe\Test-StateProbe.ps1 -NoBuild     # expect 0 failed (63)
+.\hook\tools\DodgeHost\Test-DodgeHost.ps1                       # expect 0 failed (27)
 .\hook\tools\agent\Start-LiveRun.ps1 -Tag projmem11 -Seconds 900
 ```
 

@@ -40,10 +40,13 @@ namespace Drelay.DodgeHost
     {
         private readonly HostOptions _options;
         private readonly DodgeSolver _solver;
+        private readonly DodgeConfig _config;
         private readonly DodgeSnapshot _snapshot = new DodgeSnapshot();
         private readonly ThreatBook _book = new ThreatBook();
         private readonly ProjMemThreats _live = new ProjMemThreats();
+        private readonly PlayerMotion _motion = new PlayerMotion();
         private readonly double _epoch;
+        private float _lastScale = 1.0f;
 
         private IStateChannel _state;
         private ISpawnChannel _ring;
@@ -72,7 +75,9 @@ namespace Drelay.DodgeHost
         public DodgeLoop(HostOptions options)
         {
             _options = options;
-            _solver = new DodgeSolver(ConfigFor(options));
+            _config = ConfigFor(options);
+            _solver = new DodgeSolver(_config);
+            _motion.Speed = (float)options.PlayerSpeed;
             _epoch = Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency;
         }
 
@@ -99,14 +104,29 @@ namespace Drelay.DodgeHost
         }
 
         /// <summary>
-        /// The host's half of `DodgeAction`: only `Move` is a command.  `stand`/`StandSafe`/
-        /// `StandWalkOn` mean "hold no heading" so the client's own input is untouched, and
-        /// `Escape`/`Degraded` must not be turned into a heading either.  This is a static
-        /// because the offline checks assert it without a memory map.
+        /// The host's half of `DodgeAction`, ported from `DodgeAdapter.Publish` (lines
+        /// 1688-1720), including the `StandStops` policy that the presets carry:
+        ///
+        ///   Move                          -> a heading and a speed multiplier
+        ///   None + StandSafe + StandStops -> Stop: the probe clears `Moving`, because leaving
+        ///                                    the player's own heading in place is walking on
+        ///   anything else                 -> no command; the player's own input is untouched
+        ///
+        /// `balanced` and `evasive` set `StandStops`; `assist` does not, which is the
+        /// "never take the wheel for a stand" policy.  It is a preset, not a code path --
+        /// exactly as in the managed build.
         /// </summary>
         public static bool ShouldSteer(DodgeDecision decision)
         {
             return decision.Action == DodgeAction.Move;
+        }
+
+        /// <summary>True when the solver's `stand` must clear the input (`StandStops` on).</summary>
+        public static bool ShouldStop(DodgeDecision decision, bool standStops)
+        {
+            return standStops
+                && decision.Action == DodgeAction.None
+                && decision.Reason == DodgeReason.StandSafe;
         }
 
         private double NowSeconds => Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency;
@@ -252,6 +272,13 @@ namespace Drelay.DodgeHost
                 Console.WriteLine("  driveWrites  {0}", st.DriveWrites);
                 Console.WriteLine("  cmdAngle     {0:N4}  cmdSteer {1}", st.CmdAngle, st.CmdSteer);
                 Console.WriteLine("  steerCopies  {0}  playerPosOk {1}", st.SteerCopies, st.PlayerPosOk);
+                Console.WriteLine(
+                    "  input        angle {0:N4} moving {1} speed {2:N3} valid {3}  (--rotation {4:N4})",
+                    st.InputAngle, st.InputMoving, st.InputSpeed, st.InputValid, _options.Rotation);
+                Console.WriteLine(
+                    "  measured     speed {0:N2} u/s course {1}",
+                    _motion.Speed,
+                    _motion.CourseValid ? _motion.CourseRadians.ToString("N3", CultureInfo.InvariantCulture) : "none");
 
                 if (_ring == null)
                 {
@@ -337,6 +364,11 @@ namespace Drelay.DodgeHost
                 last = now;
                 if (dt < 1.0 / 240.0) dt = 1.0 / 240.0;
                 if (dt > 1.0 / 30.0) dt = 1.0 / 30.0;
+                // The measurement comes FIRST, because it describes the frame that has just
+                // ended: the displacement between this tick and the last was produced by the
+                // input written one tick ago, at the magnitude published one tick ago
+                // (`DodgeAdapter.OnFrame`'s order, and for the same reason).
+                _motion.Update(st.PlayerX, st.PlayerY, (float)dt, _lastScale);
                 if (_ring != null)
                 {
                     _book.Ingest(_ring, Stopwatch.Frequency, _options);
@@ -396,18 +428,56 @@ namespace Drelay.DodgeHost
             }
         }
 
+        /// <summary>
+        /// The world→input-frame conversion the managed pilot applies on the way to
+        /// `GameInput.MoveAngle` (`SteeringPilot.cs:76-95`): the client reads
+        /// `world = MoveAngle - WorldRotation`, so the actuator is handed
+        /// `world + WorldRotation`. Static so the offline checks can assert the mirror of
+        /// the intent conversion without a memory map.
+        /// </summary>
+        public static float CommandHeading(float worldRadians, double rotation)
+        {
+            return Normalize(worldRadians + (float)rotation);
+        }
+
         private void Publish(DodgeDecision decision)
         {
             if (_options.DryRun) return;
-            bool steer = ShouldSteer(decision);
-            if (steer)
+            // THE MIRROR OF THE INTENT CONVERSION. The solver decides in world headings; the
+            // client's movement law reads `MoveAngle` as `world = MoveAngle - WorldRotation`
+            // (`World.cs:12692`), so the actuator must be handed `world + rotation`. With the
+            // measured rotation of 0.0 it is the identity, which is why it is one expression
+            // and not a branch.
+            float command = CommandHeading(decision.HeadingRadians, _options.Rotation);
+            if (ShouldSteer(decision))
             {
-                _state.SetCommand(decision.HeadingRadians, true);
+                // The solver's `SpeedScale` is `GameInput.MoveSpeed`'s multiplier; the probe
+                // writes it and `PlayerMotion` divides it back out of the next displacement.
+                _lastScale = (float)decision.SpeedScale;
+                _state.SetCommand(command, true, _lastScale);
+            }
+            else if (ShouldStop(decision, _config.StandStops))
+            {
+                // A scale at or below the probe's floor is its `Stop`: it clears `Moving`.
+                _lastScale = 1.0f;
+                _state.SetCommand(command, true, 0.0f);
             }
             else
             {
+                // Not steering means the actuator applies no multiplier at all, so the next
+                // displacement is measured at full speed. Holding the last written scale here
+                // would divide the player's own walk by 0.35 and inflate the estimate.
+                _lastScale = 1.0f;
                 _state.StopSteering();
             }
+        }
+
+        /// <summary>Folds an angle into [-pi, pi] (ported from `DodgeAdapter.Normalize`).</summary>
+        public static float Normalize(float radians)
+        {
+            while (radians > Math.PI) radians -= (float)(2.0 * Math.PI);
+            while (radians < -Math.PI) radians += (float)(2.0 * Math.PI);
+            return radians;
         }
 
         private void BuildSnapshot(SharedState st, double nowSeconds, double dt, bool stale)
@@ -424,11 +494,20 @@ namespace Drelay.DodgeHost
             p.Y = st.PlayerY;
             p.Radius = (float)_options.PlayerRadius;
             p.Health = st.Health;
-            p.SpeedPerSecond = (float)_options.Speed;
-            p.Moving = true;          // the host is the steering; the client's own poll is irrelevant
-            p.IntentValid = false;    // no player intent on this seam, and zero is a legal heading
-            p.IntentRadians = 0.0f;
-            p.CourseValid = false;
+            // THE MEASURED SPEED, NOT THE CONFIGURED ONE. `--speed` is only the estimate the
+            // solver uses until the first measured step (`PlayerMotion.NominalSpeed`); the
+            // budget it spends is the speed the character was seen to have.
+            p.SpeedPerSecond = _motion.Speed;
+            // THE PLAYER'S OWN INPUT, THE OLD ADAPTER'S `Moving`/`IntentValid`/course. `Moving`
+            // is the client's own flag; the intent is a world heading, so the camera frame is
+            // removed -- with `--rotation`, because the AOT build cannot reach the
+            // `World.WorldRotation` class static the managed build reflected (`0.0` on every
+            // logged JIT-run frame, `INPUT-ACTUATION-SPEC.md` §6.3).
+            p.Moving = st.InputMoving != 0;
+            p.IntentValid = st.InputValid != 0 && st.InputMoving != 0;
+            p.IntentRadians = Normalize(st.InputAngle - (float)_options.Rotation);
+            p.CourseRadians = _motion.CourseRadians;
+            p.CourseValid = _motion.CourseValid;
             p.Dead = st.Health == 0;  // the wire's health is the honest death gate; a dead player cannot steer
             p.SafeWorld = false;
             _snapshot.Player = p;
@@ -556,8 +635,14 @@ namespace Drelay.DodgeHost
             _log.Write(st.PlayerY.ToString("0.000", CultureInfo.InvariantCulture));
             _log.Write(" hp=");
             _log.Write(st.Health.ToString(CultureInfo.InvariantCulture));
+            _log.Write(" spd=");
+            _log.Write(_motion.Speed.ToString("0.00", CultureInfo.InvariantCulture));
+            _log.Write(" course=");
+            _log.Write(_snapshot.Player.CourseValid
+                ? _snapshot.Player.CourseRadians.ToString("0.000", CultureInfo.InvariantCulture)
+                : "-");
             _log.Write(" steer=");
-            _log.Write((! _options.DryRun && ShouldSteer(d)) ? "1" : "0");
+            _log.Write((! _options.DryRun && (ShouldSteer(d) || ShouldStop(d, _config.StandStops))) ? "1" : "0");
             _log.Write('\n');
             _logLines++;
             if ((_logLines % 50) == 0) _log.Flush();
@@ -567,14 +652,17 @@ namespace Drelay.DodgeHost
         {
             string line = string.Format(
                 CultureInfo.InvariantCulture,
-                "dodge {0,7:0.0}s threats={1,2} {2,-8} {3,-18} heading={4,7:0.0}deg hp={5,4} frames={6} moves={7} stand={8} escape={9} degraded={10} src={11} zone={12} frozen={13} pos=({14:0.00},{15:0.00})",
+                "dodge {0,7:0.0}s threats={1,2} {2,-8} {3,-18} heading={4,7:0.0}deg hp={5,4} frames={6} moves={7} stand={8} escape={9} degraded={10} src={11} zone={12} frozen={13} spd={16:0.0} intent={17} course={18} pos=({14:0.00},{15:0.00})",
                 RelSeconds, _snapshot.Threats.Count, d.Action, d.Reason,
                 d.HeadingRadians * (180.0 / Math.PI), st.Health, _frames, _moves, _stands,
                 _escapes, _degraded,
                 UseMem() ? "mem" : (_ring != null ? "ring" : "none"),
                 _projSnap != null ? _projSnap.Zone : 0,
                 _live.FrozenLast,
-                st.PlayerX, st.PlayerY);
+                st.PlayerX, st.PlayerY,
+                _motion.Speed,
+                _snapshot.Player.IntentValid ? (_snapshot.Player.IntentRadians * (180.0 / Math.PI)).ToString("0.0", CultureInfo.InvariantCulture) : "-",
+                _snapshot.Player.CourseValid ? (_snapshot.Player.CourseRadians * (180.0 / Math.PI)).ToString("0.0", CultureInfo.InvariantCulture) : "-");
             Console.WriteLine(line);
         }
 

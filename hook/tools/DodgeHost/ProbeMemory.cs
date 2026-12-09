@@ -55,6 +55,24 @@ namespace Drelay.DodgeHost
         public int PlayerPosOk;
         public int SteerCopies;
 
+        /// <summary>
+        /// The player's own movement input, as the probe read it at the integrator entry
+        /// before it wrote anything: `GameInput.MoveAngle` (radians, input frame),
+        /// `Moving`, `MoveSpeed`, and whether that read resolved (`InputValid`).
+        ///
+        /// THIS IS THE AOT REPLACEMENT FOR `DodgeAdapter`'s REFLECTION READ. The managed
+        /// build filled `DodgeSnapshot.Player.IntentRadians` from the same three fields and
+        /// converted with `World.WorldRotation`; the AOT build has no reflection, and the
+        /// rotation is a class static this probe cannot reach (measured 0.0 on every logged
+        /// frame of the JIT runs — `INPUT-ACTUATION-SPEC.md` §6.3), so the host converts with
+        /// a configurable `--rotation` whose default is that measurement.
+        /// </summary>
+        public float InputAngle;
+        public int InputMoving;
+        public float InputSpeed;
+        public float CmdScale;
+        public int InputValid;
+
         public bool Valid => Magic == MagicValue;
     }
 
@@ -86,7 +104,10 @@ namespace Drelay.DodgeHost
     public interface IStateChannel
     {
         SharedState Read();
-        void SetCommand(float angleRadians, bool steer);
+
+        /// <summary>Writes a world heading and the solver's speed multiplier (`MoveSpeed`).</summary>
+        void SetCommand(float angleRadians, bool steer, float speedScale);
+
         void StopSteering();
     }
 
@@ -125,6 +146,11 @@ namespace Drelay.DodgeHost
         private const int OffDriveWrites = 248;
         private const int OffPlayerPosOk = 268;
         private const int OffSteerCopies = 272;
+        private const int OffInputAngle = 320;
+        private const int OffInputMoving = 324;
+        private const int OffInputSpeed = 328;
+        private const int OffCmdScale = 332;
+        private const int OffInputValid = 336;
 
         private MemoryMappedFile _map;
         private MemoryMappedViewAccessor _view;
@@ -202,18 +228,29 @@ namespace Drelay.DodgeHost
             s.DriveWrites = _view.ReadInt64(OffDriveWrites);
             s.PlayerPosOk = _view.ReadInt32(OffPlayerPosOk);
             s.SteerCopies = _view.ReadInt32(OffSteerCopies);
+            s.InputAngle = ReadF32(_view, OffInputAngle);
+            s.InputMoving = _view.ReadInt32(OffInputMoving);
+            s.InputSpeed = ReadF32(_view, OffInputSpeed);
+            s.CmdScale = ReadF32(_view, OffCmdScale);
+            s.InputValid = _view.ReadInt32(OffInputValid);
             return s;
         }
 
         /// <summary>
-        /// The host's only write.  Angle first, then the flag: the probe's detour reads
-        /// `cmdSteer` and then `cmdAngle`, and the flag is what makes the pair a command,
-        /// so a value written after the flag would be consumed one tick late.
+        /// The host's command: a world heading, the flag that makes the pair a command, and
+        /// the speed multiplier the solver asked for.  The scale is written BEFORE the flag
+        /// for the same reason the angle is: the probe reads the payload after the flag.
         /// </summary>
-        public void SetCommand(float angleRadians, bool steer)
+        public void SetCommand(float angleRadians, bool steer, float speedScale)
         {
             WriteF32(_view, OffCmdAngle, angleRadians);
+            WriteF32(_view, OffCmdScale, speedScale);
             _view.Write(OffCmdSteer, steer ? 1 : 0);
+        }
+
+        public void SetCommand(float angleRadians, bool steer)
+        {
+            SetCommand(angleRadians, steer, 1.0f);
         }
 
         public void StopSteering()

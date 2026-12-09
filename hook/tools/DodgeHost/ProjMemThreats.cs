@@ -69,6 +69,10 @@ namespace Drelay.DodgeHost
         /// <summary>Records dropped by `--max-threats` (the nearest win).</summary>
         public long Dropped;
 
+        /// <summary>Records whose sampled path never reaches the player's disc (the old
+        /// adapter's `CouldReach` admission test).</summary>
+        public long Unreachable;
+
         /// <summary>Zone generations seen, i.e. World/layer changes plus the first adoption.</summary>
         public long ZoneChanges;
 
@@ -163,6 +167,16 @@ namespace Drelay.DodgeHost
                 Candidate c = _candidates[i];
                 Trajectory t = Rent(i);
                 FillTrajectory(t, c, options);
+                // THE OLD ADAPTER'S ADMISSION TEST (`DodgeAdapter.CouldReach`, line 1405): a
+                // bullet that never comes within the player's disc plus its own radius inside
+                // the sampled horizon is not a threat, and the solver must not spend a
+                // candidate set on it. Samples past `--lifetime` are frozen, so a stationary
+                // record is admitted only when it is already on the player.
+                if (!CouldReach(t, into.Player.X, into.Player.Y, into.Player.Radius))
+                {
+                    Unreachable++;
+                    continue;
+                }
                 into.Threats.Add(t);
             }
 
@@ -190,7 +204,6 @@ namespace Drelay.DodgeHost
         {
             bool moving = c.Vx != 0.0f || c.Vy != 0.0f;
             if (!moving) { Frozen++; FrozenLast++; }
-
             int n = options.Samples;
             if (n > Trajectory.MaxSamples) n = Trajectory.MaxSamples;
             if (n < 1) n = 1;
@@ -234,11 +247,44 @@ namespace Drelay.DodgeHost
             into.Damage = 0.0f;              // not read: the node's damage is not on the walk yet
             into.DamagePercent = 0.0f;
             into.ManaDamage = 0;
-            into.Projectable = true;
+            // THE OLD SAMPLER'S LINEARITY GATE (`TrajectorySampler.FillSamples`'s last line,
+            // `LinearityGate.IsLinear`). It is the same shared source file the managed build
+            // ran. A stiff prediction is projectable; a stationary one is not -- there is no
+            // direction to extend -- and saying "projectable" about it would let a blind tail
+            // paint danger along a lane that does not exist.
+            into.Projectable = moving
+                && LinearityGate.IsLinear(into.Xs, into.Ys, n, LinearityGate.DefaultTolerance);
             into.HitsPlayer = true;          // see the class comment: the memory walk cannot say
             into.LocalSeedDerived = false;
             into.Key = KeyOf(Zone, c.Serial, c.Index);
             into.StartTime = 0;
+        }
+
+        /// <summary>
+        /// Whether a bullet's sampled path could reach the player's disc.
+        ///
+        /// PORTED VERBATIM FROM `DodgeAdapter.CouldReach` (lines 1405-1422), including its
+        /// second clause: a path whose FIRST sample is within `radius + 2 u` is admitted even
+        /// when no later sample comes inside the disc, because a bullet that is already on top
+        /// of the player must not be culled by a sampling grid that straddles it.
+        /// </summary>
+        public static bool CouldReach(Trajectory t, float px, float py, float playerRadius)
+        {
+            float r = playerRadius + t.Radius;
+            float r2 = r * r;
+            for (int sample = 0; sample < t.Count; sample++)
+            {
+                float dx = t.Xs[sample] - px;
+                float dy = t.Ys[sample] - py;
+                if ((dx * dx) + (dy * dy) <= r2)
+                {
+                    return true;
+                }
+            }
+            float cx = t.Xs[0] - px;
+            float cy = t.Ys[0] - py;
+            float near = r + 2.0f;
+            return (cx * cx) + (cy * cy) <= (near * near);
         }
 
         public struct Candidate

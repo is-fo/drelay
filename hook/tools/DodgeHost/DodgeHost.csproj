@@ -37,6 +37,10 @@
     <Compile Include="..\..\managed\Drelay.Bootstrap\DodgeSnapshot.cs" Link="Solver\DodgeSnapshot.cs" />
     <Compile Include="..\..\managed\Drelay.Bootstrap\DodgeSolver.cs" Link="Solver\DodgeSolver.cs" />
     <Compile Include="..\..\managed\Drelay.Bootstrap\PathPlanner.cs" Link="Solver\PathPlanner.cs" />
+    <!-- The threat bookkeeping and the linearity gate: pure functions of plain data, the
+         same source the managed dodge compiled. `LinearityGate` is what `Projectable`
+         means, so the AOT host must not substitute its own answer. -->
+    <Compile Include="..\..\managed\Drelay.Bootstrap\ThreatSet.cs" Link="Solver\ThreatSet.cs" />
   </ItemGroup>
 
 </Project>

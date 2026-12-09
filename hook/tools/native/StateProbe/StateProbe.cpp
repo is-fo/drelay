@@ -291,6 +291,19 @@ typedef struct
     volatile int   projListOff;                // 304: layer -> children offset (-1 = direct)
     volatile int   projZone;                   // 308: zone generation (World or layer replaced)
     volatile long long projCostUs;             // 312: last walk, microseconds
+    // --- the player's own movement input (appended; every field above keeps its offset) ---
+    // THE DODGE NEEDS TO KNOW WHAT THE PLAYER ASKED FOR. `DodgeAdapter` (the managed build)
+    // read `GameInput.MoveAngle`/`Moving` at the frame tick and converted it to a world
+    // heading with `World.WorldRotation`; the AOT host has no reflection, so the same three
+    // fields are read here, at the movement-integrator entry -- BEFORE this probe writes any
+    // command into them -- which is the point in the frame where the client's own input poll
+    // has already run. `inputValid` is 0 until that read succeeds, so a host that fills
+    // `IntentValid` from it never obeys a plausible zero.
+    volatile float inputAngle;                 // 320: GameInput.MoveAngle (radians, input frame)
+    volatile int   inputMoving;                // 324: GameInput.Moving (0/1)
+    volatile float inputSpeed;                 // 328: GameInput.MoveSpeed (the multiplier)
+    volatile float cmdScale;                   // 332: host -> MoveSpeed while driving (1 = normal)
+    volatile int   inputValid;                 // 336: the read above resolved this tick
 } Shared;
 
 // The hosts read the block by offset (Steer-Live.ps1, Walk-To.ps1,
@@ -312,6 +325,11 @@ static_assert(offsetof(Shared, projMt)    == 292, "projMt offset is read by the 
 static_assert(offsetof(Shared, projNodes) == 296, "projNodes offset is read by the dodge host");
 static_assert(offsetof(Shared, projZone)  == 308, "projZone offset is read by the dodge host");
 static_assert(offsetof(Shared, projCostUs) == 312, "projCostUs offset is read by the dodge host");
+static_assert(offsetof(Shared, inputAngle)  == 320, "inputAngle offset is read by the dodge host");
+static_assert(offsetof(Shared, inputMoving) == 324, "inputMoving offset is read by the dodge host");
+static_assert(offsetof(Shared, inputSpeed)  == 328, "inputSpeed offset is read by the dodge host");
+static_assert(offsetof(Shared, cmdScale)    == 332, "cmdScale offset is read by the dodge host");
+static_assert(offsetof(Shared, inputValid)  == 336, "inputValid offset is read by the dodge host");
 
 #define SHARED_MAGIC 0x44525354u   // "DRST"
 #define SHARED_NAME  "drelayState"
@@ -331,6 +349,14 @@ static volatile LONG   g_steerState = 0;
 static volatile LONG   g_discoverState = 0;
 static volatile LONG   g_discoverStep = 0;
 static volatile float  g_steerAngleLive = 0.0f;
+// The player's own input, read at the integrator entry before any command is written.
+// `DodgeAdapter` resolved these by reflection on the managed build; here they are the
+// three offsets `DIRECT-CALL.md` §3 measured from the 5.9.0 integrator's own disassembly.
+static volatile float  g_inputAngle  = 0.0f;   // GameInput.MoveAngle, radians (input frame)
+static volatile int    g_inputMoving = 0;      // GameInput.Moving
+static volatile float  g_inputSpeed  = 0.0f;   // GameInput.MoveSpeed
+static volatile int    g_inputValid  = 0;      // the read above resolved
+static int             g_inputLogged = 0;      // one evidence line
 static unsigned long long g_moveAngleAddr = 0;
 static unsigned long long g_movingAddr = 0;
 static volatile LONG   g_candidateCount = 0;
@@ -1167,6 +1193,12 @@ static void Snapshot(double elapsed, double interval)
            (long long)g_driveWrites, (long long)g_callCount,
            g_shared ? g_shared->cmdCall : 0LL,
            (double)g_lastAngle, (double)g_lastSpeed, (long)g_lastMoving);
+    // The player's own input, as the dodge host reads it. `cmdScale` is what the actuator
+    // will write as MoveSpeed, so a full-speed-only run is visible here rather than inferred
+    // from a character that never walks slowly.
+    LogFmt("input angle=%.5f moving=%ld speed=%.4f valid=%ld cmdScale=%.2f\n",
+           (double)g_inputAngle, (long)g_inputMoving, (double)g_inputSpeed,
+           (long)g_inputValid, (double)(g_shared ? g_shared->cmdScale : 0.0f));
     LogFmt("projmem state=%ld mt=0x%llx count=%d vel=%d nodes=%d layeroff=0x%x listoff=%d "
            "frames=%lld spawns=%lld votes=%lld costus=%lld maxus=%lld faults=%d zone=%d\n",
            (long)g_pmState, g_pmMt, g_pmCount, g_pmVelCount, g_pmNodeCount,
@@ -4828,15 +4860,69 @@ static void IntegratorDetour(void* world, float logicDt, float frameDt)
         // correct answer if a collection ever moves the world.
         unsigned long long gi = ResolveGameInput((unsigned long long)world);
         if (gi) g_gameInputPtr = gi;
+        if (!gi)
+        {
+            // No input object this tick: the last reading is not evidence of the player's
+            // input now. A stale `valid` would let the host obey a heading from before the
+            // world changed.
+            g_inputValid = 0;
+            if (g_shared) g_shared->inputValid = 0;
+        }
         if (gi)
         {
+            // THE PLAYER'S OWN INPUT, READ BEFORE THIS PROBE WRITES ANYTHING. This is the
+            // AOT replacement for `DodgeAdapter`'s `GameInput.MoveAngle`/`Moving` read: the
+            // client's input poll has already run this tick, and the command below has not
+            // been written yet, so the values are the player's. `inputValid` says the read
+            // resolved; the host must not turn a failed read into a heading of zero.
+            {
+                float inAngle = 0.0f;
+                float inSpeed = 0.0f;
+                unsigned char inMoving = 0;
+                int ok = ReadField(gi + g_angleOff, &inAngle, 4)
+                      && ReadField(gi + g_movingOff, &inMoving, 1);
+                if (ok) { if (!ReadField(gi + g_speedOff, &inSpeed, 4)) inSpeed = 0.0f; }
+                g_inputAngle = inAngle;
+                g_inputMoving = (int)inMoving;
+                g_inputSpeed = inSpeed;
+                g_inputValid = ok ? 1 : 0;
+                if (g_shared)
+                {
+                    g_shared->inputAngle = inAngle;
+                    g_shared->inputMoving = (int)inMoving;
+                    g_shared->inputSpeed = inSpeed;
+                    g_shared->inputValid = ok ? 1 : 0;
+                }
+                if (ok && !g_inputLogged)
+                {
+                    g_inputLogged = 1;
+                    LogFmt("input read angle=%.5f moving=%d speed=%.4f "
+                           "(MoveAngle=+0x%llx Moving=+0x%llx MoveSpeed=+0x%llx)\n",
+                           (double)inAngle, (int)inMoving, (double)inSpeed,
+                           g_angleOff, g_movingOff, g_speedOff);
+                }
+            }
             // Two requesters, one actuator: a live host's cmdSteer, or the
             // one-shot steer=1 validation.  Both are keyboard-free.
             float angle = 0.0f;
+            float scale = 1.0f;
+            int moving = 1;
             int drive = 0;
             if (g_shared && g_shared->cmdSteer)
             {
                 angle = g_shared->cmdAngle;
+                // The solver's `SpeedScale` (0.35 / 0.7 / 1.0) is `MoveSpeed`'s multiplier --
+                // the managed pilot wrote it there and `DodgeAdapter.UpdateSpeed` divided by
+                // it to recover the real speed. A scale at or below the floor is the solver's
+                // `stand` (`DodgeCommand.Stop`): the managed pilot CLEARED the input, because
+                // leaving the player's own heading in place is walking on, not standing still.
+                scale = g_shared->cmdScale;
+                if (scale > 1.0f) scale = 1.0f;
+                if (!(scale > 0.05f))
+                {
+                    moving = 0;     // the stop: not moving, whatever the heading says
+                    scale = 1.0f;
+                }
                 drive = 1;
             }
             else if (g_runSteerActive)
@@ -4846,7 +4932,7 @@ static void IntegratorDetour(void* world, float logicDt, float frameDt)
             }
             if (drive)
             {
-                WriteInput(gi, angle, 1, 1.0f);
+                WriteInput(gi, angle, moving, scale);
                 g_steerAngleLive = angle;
                 g_steerState = 1;
                 InterlockedIncrement64(&g_steerWrites);

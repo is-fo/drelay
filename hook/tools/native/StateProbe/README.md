@@ -78,10 +78,13 @@ $g = ..\..\agent\Enter-World.ps1 -DllPath .\bin\DrelayState.dll   # launch, reac
 
 The decision-host seam is the shared block `drelayState` (layout documented in
 `Steer-Live.ps1` and in `StateProbe.cpp`'s `Shared`). The probe publishes `playerX`,
-`playerY`, `health`, `moveSeq`, `steerWrites`; the host writes **`cmdAngle`** (float) and
-**`cmdSteer`** (int). That is the whole interface: a solver only has to say where to walk.
-`cmdSteer` is applied by the movement-integrator detour, so it works with the client
-unfocused.
+`playerY`, `health`, `moveSeq`, `steerWrites` and — since the dodge port — the player's own
+input (`inputAngle`/`inputMoving`/`inputSpeed`/`inputValid`, read at the integrator's entry
+before it writes anything). The host writes **`cmdAngle`** (float), **`cmdSteer`** (int) and
+**`cmdScale`** (float, the `MoveSpeed` multiplier; `<= 0.05` means the managed `Stop`, which
+clears `Moving`). That is the whole interface: a solver only has to say where to walk and how
+fast the step is. `cmdSteer` is applied by the movement-integrator detour, so it works with the
+client unfocused.
 
 `steerkey` selects which key discovery/watch hold when no `Moving` byte was found (default
 `w`; the agent scripts use `d`, so a commanded north/south/west cannot be confused with the
@@ -338,14 +341,18 @@ the instrument.
 | **watchpoint** (`watch=1`) | arms Dr0-Dr3 on the discovered angle copies (and, with `watchpos`, on player-position hits), catches `EXCEPTION_SINGLE_STEP` in a VEH, and logs every distinct `Rip` with its register file -- the read is the movement integrator, the write is the input poll |
 | **object dump** (`objdump=1`) | dumps the object around the discovered field, held vs idle, so the layout can be read offline |
 | **integrator detour** (`hook=1`, `hookrva=0x45b350`) | MinHook detour; `this = World*` is captured at entry and `GameInput` is resolved through `World+0x278` -> `GameScene+0x2D0` |
-| **drive** (`cmdSteer=1`, `cmdAngle=A`) | every logic tick writes `MoveAngle +0x184`, `Moving +0x17B`, `MoveSpeed +0x170`, then lets the client's own call run. This is the live actuator: no key, no focus |
+| **drive** (`cmdSteer=1`, `cmdAngle=A`, `cmdScale=S`) | every logic tick writes `MoveAngle +0x184`, `Moving +0x17B`, `MoveSpeed +0x170`, then lets the client's own call run. This is the live actuator: no key, no focus. `cmdScale` is the solver's `SpeedScale` (the `MoveSpeed` multiplier); at or below `0.05` it is the managed `DodgeCommand.Stop` and the probe writes `Moving = 0` |
+| **input read** (`hook=1`) | at the same entry and *before* any write, reads the player's own `MoveAngle`/`Moving`/`MoveSpeed` and publishes them with a `valid` flag. This is the AOT replacement for the managed adapter's reflection read (the dodge's intent source), and the read-before-write order is what stops the probe from reading its own command back as the player's intent |
 | **call** (`cmdCall=N`) | at the frame anchor: set the input, invoke the trampoline with `calldt` (default 1/60), clear `Moving`. N explicit calls; the displacement is measured from the client's own Move packets |
 | **wall picker** | before a watch, tries W/A/S/D and keeps the direction that actually moves (a wall looks exactly like a broken write) |
 
 The shared block gained the direct-call fields after the older ones: `worldPtr` (200),
 `gameInputPtr` (208), `hookState` (216), `hookHits` (224), `cmdCall` (232), `callCount` (240),
 `driveWrites` (248), `lastAngle`/`lastMoveSpeed`/`lastMoving` (256/260/264), `playerPosOk` (268);
-the steering diagnostics `steerCopies`/`focus`/`held` moved to 272/276/280. Hosts:
+the steering diagnostics `steerCopies`/`focus`/`held` moved to 272/276/280, and the projectile
+summary to `projState` 284 … `projZone` 308/`projCostUs` 312. The dodge's input channel is
+appended at 320-336: `inputAngle` 320, `inputMoving` 324, `inputSpeed` 328, `cmdScale` 332,
+`inputValid` 336. Hosts:
 `hook/tools/agent/Drive-Live.ps1` (`-Read|-Drive|-Call|-Cardinals|-Stop`) and the unchanged
 `Steer-Live.ps1`, whose `cmdSteer` now reaches the same keyboard-free actuator.
 
