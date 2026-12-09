@@ -130,9 +130,9 @@ node (`delay=0.1x`), the moving class is still the one learned, and the survey s
 ## 2.2 The 04:34 run (`projmem6-20261209-043434`) — acceptance, and the fallback's last trap
 
 The pin armed in the first frame (`count=396 playeridx=50 (no scan)`), and the client then
-spent 28 s in the Nexus (no spawns, no votes). The first dungeon spawn burst (six live bullets
-on the wire) produced **twelve votes in one walk**, all for one table, `dist=1.00`,
-`age=0.026`, `delay=0.000`:
+spent 28 s in the Nexus (no spawns, no votes). The first dungeon spawn burst (two `0x56`
+records, both `type=1824 amount=6`) produced **twelve votes in one walk**, all for one table,
+`dist=1.00`, `age=0.026`, `delay=0.000`:
 
 ```
 projfind mt=0x7ff63c3b0db0 LEARNED from 12/12 votes moved=0 after 1378 frames (of 1 tables: …:12/0)

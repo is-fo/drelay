@@ -326,7 +326,8 @@ bullet in both runs, so the `ids=` field is a dead end and identity needs anothe
 
 The pin armed in the first frame (`projmem pinned layer verified layeroff=0x728 listoff=8
 mode=0 count=396 playeridx=50 (no scan)`). After 28 s of Nexus with no spawns the client
-entered the dungeon, and the first spawn burst (six live bullets on the wire) produced twelve
+entered the dungeon, and the first spawn burst there (two `0x56` records, both `type=1824
+amount=6`) produced twelve
 votes in one walk, all for one table, at `dist=1.00`, `age=0.026`, `delay=0.000`:
 
 ```
