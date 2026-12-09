@@ -60,8 +60,7 @@ namespace Drelay.DodgeHost
         private long _logLines;
         private long _threatFrames;
         private double _lastSummarySeconds;
-        private long _lastProbeFrames;
-        private double _lastProbeFrameSeconds;
+        private readonly Liveness _liveness = new Liveness();
 
         public DodgeLoop(HostOptions options)
         {
@@ -212,6 +211,7 @@ namespace Drelay.DodgeHost
                 Console.WriteLine("  magic        0x{0:X8} {1}", st.Magic, st.Valid ? "(DRST)" : "(NOT THE PROBE)");
                 Console.WriteLine("  pid          {0}", st.Pid);
                 Console.WriteLine("  frames       {0}", st.Frames);
+                Console.WriteLine("  wire frames  send {0}  recv {1}   (monotonic; the liveness counters)", st.SendFrames, st.RecvFrames);
                 Console.WriteLine("  player       ({0:N3}, {1:N3})", st.PlayerX, st.PlayerY);
                 Console.WriteLine("  moveSeq      {0}", st.MoveSeq);
                 Console.WriteLine("  health       {0}/{1}", st.Health, st.MaxHealth);
@@ -275,8 +275,7 @@ namespace Drelay.DodgeHost
             // replays at most the two seconds the ring still holds, not the run before it.
             long head = _ring == null ? 0 : _ring.Head;
             _book.Prime(Math.Max(0, head - ProjectileRing.Capacity));
-            _lastProbeFrames = first.Frames;
-            _lastProbeFrameSeconds = start;
+            _liveness.Prime(start, first.MoveSeq, first.SendFrames, first.RecvFrames);
             _lastSummarySeconds = start;
             Console.CancelKeyPress += OnCancel;
 
@@ -291,15 +290,11 @@ namespace Drelay.DodgeHost
                     return 4;
                 }
 
-                if (st.Frames != _lastProbeFrames)
+                LivenessState live = _liveness.Update(now, st.MoveSeq, st.SendFrames, st.RecvFrames);
+                bool stale = live == LivenessState.Stale;
+                if (live == LivenessState.Abort)
                 {
-                    _lastProbeFrames = st.Frames;
-                    _lastProbeFrameSeconds = now;
-                }
-                bool stale = (now - _lastProbeFrameSeconds) > 2.0;
-                if ((now - _lastProbeFrameSeconds) > 6.0)
-                {
-                    Console.Error.WriteLine("the probe has published no frame for 6 s; stopping and releasing");
+                    Console.Error.WriteLine("the probe has published nothing for 6 s; stopping and releasing");
                     Release();
                     return 5;
                 }
@@ -393,7 +388,7 @@ namespace Drelay.DodgeHost
             p.IntentValid = false;    // no player intent on this seam, and zero is a legal heading
             p.IntentRadians = 0.0f;
             p.CourseValid = false;
-            p.Dead = false;           // the wire's health is the gate; a dead player cannot be steered anyway
+            p.Dead = st.Health == 0;  // the wire's health is the honest death gate; a dead player cannot steer
             p.SafeWorld = false;
             _snapshot.Player = p;
 

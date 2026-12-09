@@ -36,6 +36,8 @@ namespace Drelay.DodgeHost
         public uint Magic;
         public uint Pid;
         public long Frames;
+        public long SendFrames;
+        public long RecvFrames;
         public float PlayerX;
         public float PlayerY;
         public uint MoveSeq;
@@ -105,6 +107,8 @@ namespace Drelay.DodgeHost
         private const int OffMagic = 0;
         private const int OffPid = 8;
         private const int OffFrames = 16;
+        private const int OffSendFrames = 24;
+        private const int OffRecvFrames = 32;
         private const int OffPlayerX = 56;
         private const int OffPlayerY = 60;
         private const int OffMoveSeq = 64;
@@ -180,6 +184,8 @@ namespace Drelay.DodgeHost
             s.Magic = _view.ReadUInt32(OffMagic);
             s.Pid = _view.ReadUInt32(OffPid);
             s.Frames = _view.ReadInt64(OffFrames);
+            s.SendFrames = _view.ReadInt64(OffSendFrames);
+            s.RecvFrames = _view.ReadInt64(OffRecvFrames);
             s.PlayerX = ReadF32(_view, OffPlayerX);
             s.PlayerY = ReadF32(_view, OffPlayerY);
             s.MoveSeq = _view.ReadUInt32(OffMoveSeq);

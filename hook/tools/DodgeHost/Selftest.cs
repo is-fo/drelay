@@ -174,6 +174,34 @@ namespace Drelay.DodgeHost
                 return c.PresetName == "assist" && c.SampleCount == 21;
             });
 
+            Check("a frozen frame counter is not death", () =>
+            {
+                // The live defect: `Shared.frames` is published as 0, so a host that watched it
+                // aborted a healthy client.  Another monotonic counter moving must mean alive.
+                Liveness l = new Liveness();
+                l.Prime(0.0, 0, 0, 0);
+                return l.Update(1.5, 0, 0, 100) == LivenessState.Alive
+                    && l.Update(3.0, 0, 0, 200) == LivenessState.Alive
+                    && l.Update(5.5, 0, 0, 300) == LivenessState.Alive;
+            });
+
+            Check("all counters frozen degrades, then aborts", () =>
+            {
+                Liveness l = new Liveness();
+                l.Prime(0.0, 7, 7, 7);
+                return l.Update(1.0, 7, 7, 7) == LivenessState.Alive
+                    && l.Update(2.5, 7, 7, 7) == LivenessState.Stale
+                    && l.Update(6.5, 7, 7, 7) == LivenessState.Abort;
+            });
+
+            Check("a counter moving again clears a stale verdict", () =>
+            {
+                Liveness l = new Liveness();
+                l.Prime(0.0, 7, 7, 7);
+                l.Update(2.5, 7, 7, 7);
+                return l.Update(3.0, 8, 7, 7) == LivenessState.Alive;
+            });
+
             Console.WriteLine();
             Console.WriteLine("{0}/{1} PASS", _passed, _passed + _failed);
             return _failed == 0 ? 0 : 1;
