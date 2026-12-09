@@ -208,6 +208,27 @@ $badt = if (Test-Path -LiteralPath $badLog) { Get-Content -LiteralPath $badLog }
 Check 'a pin that does not verify falls back to the scan' `
     (($badt | Select-String -Pattern 'projfind FOUND layeroff=0x400').Count -gt 0)
 
+# A predicting client can create the projectile node BEFORE the spawn packet is
+# decoded; the 04:13 live run voted six times in one burst and then nothing for
+# 220 s, which is that ordering. The host can announce ~150 ms late.
+Write-Host "`nprojectile memory walk, node created before its announcement:`n"
+$lateLog = Join-Path $outDir 'world-late-announce.log'
+if (Test-Path -LiteralPath $lateLog) { Remove-Item -LiteralPath $lateLog -Force }
+$env:SH_LATESPAWN = '1'
+$late = Start-Process -FilePath $hostExe -ArgumentList @('--world', $dll, $lateLog, '12') -PassThru -Wait -NoNewWindow
+Remove-Item Env:\SH_LATESPAWN -ErrorAction SilentlyContinue
+$latet = if (Test-Path -LiteralPath $lateLog) { Get-Content -LiteralPath $lateLog } else { @() }
+
+Check 'the late-announcement host exits 0' ($late.ExitCode -eq 0) "exit $($late.ExitCode)"
+$lateVote = $latet | Select-String -Pattern 'projvote .*delay=(0\.[1-9]\d*)' | Select-Object -First 1
+Check 'a node created before its spawn still votes (delayed)' ($null -ne $lateVote) $(if ($lateVote) { $lateVote.Line.Trim() } else { '' })
+$lateLearn = $latet | Select-String -Pattern 'projfind mt=0x[0-9a-f]+ LEARNED from \d+/\d+ votes moved=([3-9]\d*)' | Select-Object -First 1
+Check 'the moving class is still the one learned' ($null -ne $lateLearn) $(if ($lateLearn) { $lateLearn.Line.Trim() } else { '' })
+$survey = $latet | Select-String -Pattern 'projmove moved/seen .*learned=0x([0-9a-f]+)' | Select-Object -Last 1
+Check 'the once-a-second survey reports moved/seen per class' ($null -ne $survey) $(if ($survey) { $survey.Line.Trim() } else { '' })
+$mover = $latet | Where-Object { $_ -match 'projmove moved/seen ' -and $_ -match ':(3|[4-9]|\d\d+)/\d+' } | Select-Object -First 1
+Check 'the survey shows the learned class moving and the decoy not' ($null -ne $mover) $(if ($mover) { $mover.Trim() } else { '' })
+
 # The negative control for the velocity evidence: bullets that never move must be
 # reported as `vel=0` with a `projmem vel NONE` line naming the reason, instead of
 # printing nothing (which is what run 3's log looked like).

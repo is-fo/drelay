@@ -1495,6 +1495,35 @@ static int g_pmVoteUsed = 0;
 static unsigned long long g_pmPrevPtr[PM_HASH];
 static float g_pmPrevX[PM_HASH];
 static float g_pmPrevY[PM_HASH];
+
+// Nodes first seen recently, waiting for the spawn announcement that explains them
+// (a predicting client can create the node before the packet arrives).
+#define PM_PEND  128
+typedef struct
+{
+    unsigned long long node;
+    unsigned long long mt;
+    unsigned long long qpc;
+    float x;
+    float y;
+    int voted;
+} PmPending;
+static PmPending g_pmPend[PM_PEND];
+static int  g_pmPendAt = 0;
+static long long g_pmPendVoted = 0;
+static long long g_pmPendExpired = 0;
+static int  g_pmVotesHere = 0;
+
+// Once-a-second movement survey: which MethodTables in the layer actually move.
+#define PM_SURVEY 1024
+static unsigned long long g_pmSurveyQpc = 0;
+static unsigned long long g_pmSurveyPrevPtr[PM_SURVEY];
+static float g_pmSurveyPrevX[PM_SURVEY];
+static float g_pmSurveyPrevY[PM_SURVEY];
+static unsigned long long g_pmSurveyCurPtr[PM_SURVEY];
+static float g_pmSurveyCurX[PM_SURVEY];
+static float g_pmSurveyCurY[PM_SURVEY];
+static int  g_pmSurveyCount = 0;
 static unsigned long long g_pmNodeCur[PM_MAX_NODES];
 static float g_pmNodeX[PM_MAX_NODES];
 static float g_pmNodeY[PM_MAX_NODES];
@@ -2114,7 +2143,8 @@ static int PmRecentSpawns(unsigned long long nowQpc, ProjRec* out, int max)
 }
 
 static void PmVoteMt(unsigned long long mt, unsigned long long node,
-                     const ProjRec* spawn, float x, float y, float age, float dist)
+                     const ProjRec* spawn, float x, float y, float age, float dist,
+                     float nodeAge)
 {
     int i;
     if (mt == 0) return;
@@ -2137,9 +2167,9 @@ static void PmVoteMt(unsigned long long mt, unsigned long long node,
     if (g_pmVotes <= 16)
     {
         LogFmt("projvote mt=0x%llx node=0x%llx pos=(%.2f,%.2f) spawn=(%.2f,%.2f) "
-               "start=%d age=%.3f dist=%.2f vote=%lld\n",
+               "start=%d age=%.3f dist=%.2f delay=%.3f vote=%lld\n",
                mt, node, (double)x, (double)y, (double)spawn->x, (double)spawn->y,
-               spawn->startId, (double)age, (double)dist, g_pmVotes);
+               spawn->startId, (double)age, (double)dist, (double)nodeAge, g_pmVotes);
     }
     if (g_pmDump && g_pmDumps < 4 && g_pmVotes <= 4)
     {
@@ -2254,6 +2284,187 @@ static int PmReadPlayerPos(float* px, float* py)
     return PmReadPos(player, px, py);
 }
 
+// A vote used to require "the node is new in THIS walk AND a young spawn record
+// already exists".  A client that predicts its own projectiles creates the node
+// before (or in the same tick as) the packet arrives, and then the node is no
+// longer new when the record appears -- which is exactly what the 04:13 run shows:
+// one burst of six static votes and then nothing for 220 s.  So new nodes are kept
+// for a short window and voted when a matching young spawn shows up, either way
+// round.  The position is re-read at vote time (the node may have moved since).
+static void PmVotePending(unsigned long long nowQpc, const ProjRec* spawns, int spawnCount)
+{
+    int i;
+    int s;
+    long long votes = 0;
+
+    if (spawnCount <= 0) return;
+    if (g_pmSkipVotes > 0) return;
+    __try
+    {
+        for (i = 0; i < PM_PEND; i++)
+        {
+            PmPending* pp = &g_pmPend[i];
+            double nodeAge;
+            float x;
+            float y;
+
+            if (pp->node == 0 || pp->voted) continue;
+            nodeAge = (double)(nowQpc - pp->qpc) / g_qpf;
+            if (nodeAge > 0.6) { pp->node = 0; g_pmPendExpired++; continue; }
+
+            x = pp->x;
+            y = pp->y;
+            {
+                // Prefer the node's position now: it may have moved since it was
+                // first seen, and the tolerance is measured against the spawn.
+                float nx = *(volatile float*)(pp->node + g_posXOff);
+                float ny = *(volatile float*)(pp->node + g_posXOff + 4);
+                if (PmPlausibleCoord(nx) && PmPlausibleCoord(ny)) { x = nx; y = ny; }
+            }
+
+            for (s = 0; s < spawnCount; s++)
+            {
+                double age = (double)(nowQpc - spawns[s].qpc) / g_qpf;
+                float dx;
+                float dy;
+                float dist;
+                float tol;
+                if (age < 0.0 || age >= 0.35) continue;
+                dx = x - spawns[s].x;
+                dy = y - spawns[s].y;
+                dist = (float)sqrt((double)(dx * dx + dy * dy));
+                tol = 1.5f + 8.0f * (float)age;
+                if (dist > tol) continue;
+                PmVoteMt(pp->mt, pp->node, &spawns[s], x, y, (float)age, dist,
+                         (float)nodeAge);
+                pp->voted = 1;
+                g_pmPendVoted++;
+                votes++;
+                break;
+            }
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        /* a node was freed between the push and the vote: the rest of the ring is
+           checked on the next walk */
+    }
+    if (votes > 0) g_pmVotesHere += (int)votes;
+}
+
+// Once a second, while learning: which MethodTables in this layer actually move?
+// The 04:13 run learned a class with `moved=0` after 1356 frames and then published
+// 39 nodes that never changed position.  Nothing said whether a *moving* class was
+// even in the list, which is the one fact the next run needs.
+static void PmMoveSurvey(unsigned long long nowQpc, unsigned long long arr, int count)
+{
+    typedef struct { unsigned long long mt; int seen; int moved; } Tally;
+    Tally t[8];
+    int used = 0;
+    int i;
+    int n;
+    char line[256];
+    char one[48];
+
+    if (g_pmSurveyQpc != 0 && nowQpc - g_pmSurveyQpc < (unsigned long long)(g_qpf * 2.0))
+        return;
+    g_pmSurveyQpc = nowQpc;
+    memset(t, 0, sizeof t);
+
+    n = count < PM_SURVEY ? count : PM_SURVEY;
+    for (i = 0; i < n; i++)
+    {
+        unsigned long long node = 0;
+        unsigned long long mt = 0;
+        float x = 0.0f;
+        float y = 0.0f;
+        int k;
+        int moved = 0;
+
+        if (!ReadField(arr + 16 + (unsigned long long)i * 8, &node, 8)) break;
+        if (node < 0x10000ull || (node & 7ull) != 0) continue;
+        if (!ReadField(node, &mt, 8)) continue;
+        mt &= ~7ull;
+        if (mt == 0 || !PmInImage(mt)) continue;
+
+        for (k = 0; k < used; k++) if (t[k].mt == mt) break;
+        if (k == used)
+        {
+            if (used >= (int)(sizeof t / sizeof t[0])) continue;
+            t[used].mt = mt;
+            t[used].seen = 0;
+            t[used].moved = 0;
+            used++;
+        }
+        t[k].seen++;
+
+        // Match the node by POINTER, not by array index: the array is reordered
+        // as objects are added, so an index holds a different node 2 s later.
+        if (PmReadPos(node, &x, &y))
+        {
+            int p;
+            for (p = 0; p < g_pmSurveyCount; p++)
+            {
+                if (g_pmSurveyPrevPtr[p] != node) continue;
+                {
+                    float dx = x - g_pmSurveyPrevX[p];
+                    float dy = y - g_pmSurveyPrevY[p];
+                    // 2 s apart: a walking enemy or a bullet covers several units,
+                    // so the per-tick 4 u gate does not apply here.
+                    if (dx > -200.0f && dx < 200.0f && dy > -200.0f && dy < 200.0f &&
+                        (dx > 0.001f || dx < -0.001f || dy > 0.001f || dy < -0.001f))
+                    {
+                        moved = 1;
+                    }
+                }
+                break;
+            }
+        }
+        if (moved) t[k].moved++;
+
+        if (i < PM_SURVEY && PmReadPos(node, &x, &y))
+        {
+            g_pmSurveyCurPtr[i] = node;
+            g_pmSurveyCurX[i] = x;
+            g_pmSurveyCurY[i] = y;
+        }
+        else if (i < PM_SURVEY)
+        {
+            g_pmSurveyCurPtr[i] = 0;
+        }
+    }
+    g_pmSurveyCount = n;
+    memcpy(g_pmSurveyPrevPtr, g_pmSurveyCurPtr, sizeof g_pmSurveyPrevPtr);
+    memcpy(g_pmSurveyPrevX, g_pmSurveyCurX, sizeof g_pmSurveyPrevX);
+    memcpy(g_pmSurveyPrevY, g_pmSurveyCurY, sizeof g_pmSurveyPrevY);
+
+    // Log the three tables with the most movement, biggest first.
+    {
+        int a;
+        int b;
+        for (a = 0; a < used; a++)
+        {
+            for (b = a + 1; b < used; b++)
+            {
+                if (t[b].moved > t[a].moved)
+                {
+                    Tally tmp = t[a];
+                    t[a] = t[b];
+                    t[b] = tmp;
+                }
+            }
+        }
+    }
+    line[0] = 0;
+    for (i = 0; i < used && i < 3; i++)
+    {
+        _snprintf_s(one, sizeof one, _TRUNCATE, "%s0x%llx:%d/%d",
+                    i ? " " : "", t[i].mt, t[i].moved, t[i].seen);
+        strcat_s(line, sizeof line, one);
+    }
+    LogFmt("projmove moved/seen %s (learned=0x%llx)\n", line, g_pmMt);
+}
+
 // The World object itself is replaced on a zone change: the client hands a NEW
 // `World*` to the movement integrator and the old object is freed.  Run 3 latched
 // the first pointer forever, so after the dungeon transition every discovery
@@ -2308,7 +2519,6 @@ static void PmWalk(unsigned long long nowQpc)
     int i;
     int bullets = 0;
     int nodeCount = 0;
-    int votesHere = 0;
     int fault = 0;
     int learning = (g_pmMt == 0);
     ProjRec spawns[8];
@@ -2487,40 +2697,34 @@ static void PmWalk(unsigned long long nowQpc)
                 bullets++;
             }
 
-            if (learning && isNew && havePos && spawnCount > 0 && votesHere < 8 &&
-                g_pmFrames > 0 && g_pmSkipVotes == 0)
+            if (learning && isNew && havePos)
             {
-                int s;
-                for (s = 0; s < spawnCount; s++)
+                // Hold the node for the pending-vote pass instead of voting here:
+                // the announcement may arrive a few ticks later than the node.
+                PmPending* pp = &g_pmPend[g_pmPendAt];
+                pp->node = node;
+                pp->mt = mt;
+                pp->qpc = nowQpc;
+                pp->x = x;
+                pp->y = y;
+                pp->voted = 0;
+                g_pmPendAt = (g_pmPendAt + 1) % PM_PEND;
+
+                if (spawnCount > 0 && !g_pmLearnProbeLogged)
                 {
-                    double age = (double)(nowQpc - spawns[s].qpc) / g_qpf;
-                    float dx = x - spawns[s].x;
-                    float dy = y - spawns[s].y;
+                    // One line from the first candidate the learning pass ever
+                    // looks at, measured against the newest spawn record:
+                    // "votes never start" was otherwise a silent failure.
+                    double age = (double)(nowQpc - spawns[0].qpc) / g_qpf;
+                    float dx = x - spawns[0].x;
+                    float dy = y - spawns[0].y;
                     float dist = (float)sqrt((double)(dx * dx + dy * dy));
-                    // A node that appears where a spawn was just announced is a
-                    // bullet -- but only while the announcement is YOUNG.  The
-                    // old window grew 14 u per second of age (17 u at 1.15 s), so
-                    // a static class sitting 16 u from a spawn was voted in and
-                    // runs 3 and B learned it.  A real bullet is seen within a few
-                    // ticks of its spawn, so 1.5 u + 8 u/s over 350 ms is enough.
                     float tol = 1.5f + 8.0f * (float)age;
-                    if (s == 0 && !g_pmLearnProbeLogged)
-                    {
-                        // One line from the first candidate the learning pass ever
-                        // looks at: "votes never start" was otherwise a silent
-                        // failure (the numbers say which gate rejected it).
-                        g_pmLearnProbeLogged = 1;
-                        LogFmt("projlearn first new node=0x%llx pos=(%.2f,%.2f) "
-                               "age=%.3f dist=%.2f tol=%.2f spawns=%d\n",
-                               node, (double)x, (double)y, age, (double)dist,
-                               (double)tol, spawnCount);
-                    }
-                    if (age >= 0.0 && age < 0.35 && dist <= tol)
-                    {
-                        PmVoteMt(mt, node, &spawns[s], x, y, (float)age, dist);
-                        votesHere++;
-                        break;
-                    }
+                    g_pmLearnProbeLogged = 1;
+                    LogFmt("projlearn first new node=0x%llx pos=(%.2f,%.2f) "
+                           "age=%.3f dist=%.2f tol=%.2f spawns=%d\n",
+                           node, (double)x, (double)y, age, (double)dist,
+                           (double)tol, spawnCount);
                 }
             }
 
@@ -2559,6 +2763,15 @@ static void PmWalk(unsigned long long nowQpc)
     g_pmCount = bullets;
     g_pmFrames++;
     if (g_pmSkipVotes > 0) g_pmSkipVotes--;
+
+    // Vote the nodes held from this and the last few walks (either order of node
+    // creation and spawn announcement), then survey what actually moves.
+    if (learning)
+    {
+        g_pmVotesHere = 0;
+        PmVotePending(nowQpc, spawns, spawnCount);
+    }
+    PmMoveSurvey(nowQpc, arr, count);
 
     if (learning) PmConsiderMt();
     PmPublish(px, py);

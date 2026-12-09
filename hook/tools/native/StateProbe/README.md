@@ -183,6 +183,14 @@ majority only applies as a fallback after ~600 walks without movement, and its l
 `moved=0`. The MethodTable's own `u32 flags, u32 baseSize` are range-checked, which is what
 rejects a World field that merely looks like a pointer.
 
+**The node and its announcement are matched in either order.** A predicting client can create
+the projectile node before the spawn packet is decoded; the 04:13 run voted six times in one
+burst and then never again, which is exactly that. New nodes are now held for 0.6 s and voted
+when a matching young announcement appears (`projvote … delay=` says how late), and once every
+2 s the walk reports `projmove moved/seen <mt>:<moved>/<seen> …` — which classes in this layer
+actually move — so "the vote missed the moving class" and "this list has no moving class" are
+distinguishable from the log.
+
 **The layer offsets are the default.** `layeroff=0x728 listoff=8 listmode=0` has been the
 result of every run on this build, so a run verifies those offsets on its first walk (the
 local player must be an element of the list) and starts armed in one frame; a pin that keeps
@@ -233,10 +241,12 @@ also creates a **decoy** node of a different MethodTable at the same position th
 moves: the shape that fooled runs 3 and B. The learned filter must be the class whose nodes
 move (`moved>=3`), not the more-voted decoy.
 
-Three more scenarios pin the parts a live run is slow to reproduce: `SH_WORLDHOOK=1` drives
+Four more scenarios pin the parts a live run is slow to reproduce: `SH_WORLDHOOK=1` drives
 the walk from a real detour on a host function with a `World*` argument (the game path, not
 the frame-anchor fallback), and `SH_WORLDSWAP=1` then hands the detour a **second** World
-object partway through — the zone change that blinded run 3. `SH_FROZEN=1` (with
+object partway through — the zone change that blinded run 3. `SH_LATESPAWN=1` creates the node
+~150 ms *before* announcing it, the ordering the 04:13 run showed: the vote must come from the
+held node (`projvote … delay=`) and the moving class must still win. `SH_FROZEN=1` (with
 `SH_NODECOY=1`) freezes the bullets, so the log must say `vel=0` and
 `projmem vel NONE: ... (… same=…)` rather than staying silent. A pinned layer is checked
 both ways: a good pin arms with `pinned layer verified … (no scan)` and no `projfind FOUND`,

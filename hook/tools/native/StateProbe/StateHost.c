@@ -223,6 +223,20 @@ static FakeWorld* g_activeWorld = &g_world;
 static volatile LONG g_worldSwaps;
 static int g_frozen = 0;         // SH_FROZEN=1: bullets never move (velocity must read 0)
 static int g_noDecoy = 0;        // SH_NODECOY=1: no static competing class
+static int g_lateSpawn = 0;      // SH_LATESPAWN=1: announce ~150 ms AFTER creating the node
+static int g_announceTick = -1;  // frame tick at which to announce the pending spawn
+static SOCKET g_peerSock = INVALID_SOCKET;
+
+// Announce one spawn on the socket the probe is hooked to (server -> client).
+static int BuildProjectiles(unsigned char* out);   /* defined with the frame builders */
+static void FakeAnnounceSpawn(void)
+{
+    unsigned char out[256];
+    int len;
+    if (g_peerSock == INVALID_SOCKET) return;
+    len = BuildProjectiles(out);
+    send(g_peerSock, (const char*)out, len, 0);
+}
 
 // The probe hooks this exactly like the client's movement integrator when
 // `SH_WORLDHOOK=1`: the world it is handed is the world the walk must read.
@@ -549,6 +563,7 @@ static DWORD WINAPI PeerThread(LPVOID param)
 
     peer = accept(srv, NULL, NULL);
     if (peer == INVALID_SOCKET) return 1;
+    g_peerSock = peer;
     for (;;)
     {
         n = recv(peer, (char*)buf, sizeof buf, 0);
@@ -556,6 +571,7 @@ static DWORD WINAPI PeerThread(LPVOID param)
         if (!g_run) break;
         len = BuildHealth(out, 120, (int)((g_ticks % 100) + 20));
         send(peer, (const char*)out, len, 0);
+        if (g_lateSpawn) continue;   /* the frame thread announces, after the node exists */
         /* one spawn per reply: the probe must walk 0x56 under the lock and
            publish it without the state snapshot's cooperation */
         len = BuildProjectiles(out);
@@ -566,6 +582,7 @@ static DWORD WINAPI PeerThread(LPVOID param)
             send(peer, (const char*)out, len, 0);
         }
     }
+    g_peerSock = INVALID_SOCKET;
     closesocket(peer);
     return 0;
 }
@@ -668,6 +685,12 @@ static DWORD WINAPI FrameThread(LPVOID param)
                    node is then seen for the first time within ~0.1 s of a spawn
                    record, which is the real relationship. */
                 FakeAddBullet();
+                if (g_lateSpawn) g_announceTick = ticks + 9;   /* ~150 ms later */
+            }
+            if (g_announceTick > 0 && ticks >= g_announceTick)
+            {
+                g_announceTick = -1;
+                FakeAnnounceSpawn();
             }
             if (g_worldSwap && ticks == g_swapTick) FakeSwapWorld();
         }
@@ -805,6 +828,7 @@ int main(int argc, char** argv)
         if (EnvFlag("SH_WORLDSWAP")) g_worldSwap = 1;
         if (EnvFlag("SH_FROZEN")) g_frozen = 1;
         if (EnvFlag("SH_NODECOY")) g_noDecoy = 1;
+        if (EnvFlag("SH_LATESPAWN")) g_lateSpawn = 1;
     }
     else
     {

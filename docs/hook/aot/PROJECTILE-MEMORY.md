@@ -128,6 +128,14 @@ allowed 1.5 s of age and 14 u/s of tolerance, so a static class sitting 11-16 u 
 announcement was voted in; runs 3 and B learned exactly such a class and then published
 positions that never changed.)
 
+**The two events are decoupled.** A client that predicts its own projectiles creates the node
+before the spawn packet is decoded, and a vote that requires both "the node is new" and "a
+young record exists" in the same tick then never fires — the 04:13 run voted six times in one
+burst on static nodes and then nothing for 220 s. So a new node is held for 0.6 s (a 128-entry
+ring) and voted when a matching young announcement shows up, in either order; the node's
+position is re-read at vote time. `projvote` carries `delay=` (how old the node was), so a
+delayed vote is visible.
+
 **Movement, not votes, decides.** A static class can collect more votes than the real one just
 by having more instances near the spawn point, so the walk also counts, per table, the frames
 in which one of its nodes was seen to move (`moved` in the tally). A table with at least one
@@ -139,7 +147,12 @@ and its line says `moved=0` so a static filter is visible instead of silent:
 projfind mt=0x... LEARNED from 1/2 votes moved=3 after 84 frames (of 2 tables: 0x..:1/0 0x..:1/3)
 ```
 
-Every vote is logged (`projvote mt=... node=... pos=... spawn=... age=... dist=...`) and one
+**Which classes move at all** is reported too: once every 2 s the walk surveys the layer and
+prints `projmove moved/seen <mt>:<moved>/<seen> …` for the three busiest MethodTables plus the
+learned one. That line distinguishes "the vote is missing the moving class" from "this list
+has no moving class", which no other line could.
+
+Every vote is logged (`projvote mt=... pos=... spawn=... age=... dist=... delay=...`) and one
 `projlearn first new node=... age=... dist=... tol=...` line is emitted for the first
 candidate the pass ever sees, so "votes never start" is diagnosable. The vote is skipped on
 the first walked tick (every node is "new" then).
@@ -279,6 +292,20 @@ the `vel ok` line is the fastest of that walk.
    for an offset every run had already found. Fixed in §2.2: the layer offsets are the
    default, verified by the player witness.
 
+**The 04:13 run (projmem5-…-041322) added vote ordering.** The pin verified in the first
+frame (`count=377 playeridx=49 (no scan)`) and the walk ran at 300-330 µs/tick for 14 782
+frames, but the filter was static again and the votes came in one burst:
+
+```
+projvote … mt=0x7ff63c3ab1b0 … dist=0.44 … vote=1     (six votes in ~0.2 s, all static nodes)
+projfind mt=0x7ff63c3ab1b0 LEARNED from 6/6 votes moved=0 after 1356 frames
+projmem vel NONE: 181 frames of 19 bullets … (same=4072)
+```
+
+After that burst no class was voted for in the remaining 451 spawn announcements, which is why
+votes are now held and matched either way round (see §2.3), and why `projmove` exists: it
+would have said whether a moving class was in the list at all.
+
 Also refuted: `+0x15C` is not a per-object serial — it is `1.0f` (`0x3f800000`) for every
 bullet in both runs, so the `ids=` field is a dead end and identity needs another source.
 
@@ -296,7 +323,8 @@ proves:
 | `projfind FOUND layeroff=... listoff=... mode=... count=...` | the layer was found by the **fallback scan**; `count` is the number of nodes (a real zone is 200-500) |
 | `projfind none: ... budget=...` + `objdump world` | nothing matched — the dump says which hop failed |
 | `projlearn first new node=… age=… dist=… tol=… spawns=…` | the first candidate the learning pass ever saw. `age` must be well under 0.35 s; a large `age` means the announcement was stale before the node was first seen |
-| `projvote ...` / `projfind mt=... LEARNED from V/T votes moved=M after F frames (of K tables: …)` | the Projectile MethodTable. `moved=M` is the discriminator: **M must be ≥ 3**, and a `LEARNED` with `moved=0` means the fallback picked a static class |
+| `projvote ...` / `projfind mt=... LEARNED from V/T votes moved=M after F frames (of K tables: …)` | the Projectile MethodTable. `moved=M` is the discriminator: **M must be ≥ 3**, and a `LEARNED` with `moved=0` means the fallback picked a static class. `delay=` is how old the node was when it voted (a client that predicts creates it first) |
+| `projmove moved/seen <mt>:<moved>/<seen> … (learned=0x…)` | once every 2 s: the three MethodTables with the most moving nodes, then the learned one. A class whose `moved` is 0 over many seconds does not move in this list |
 | `projmem bullets n=... first=(..) vel=(..) mt=0x.. dt=.. ids=0x..` | the first published bullet. Its `vel` may legitimately be `(0,0)` on the first observed frame; `dt` is the walk's tick interval (~0.011 s live). `ids` is a refuted candidate serial (`1.0f`), kept only as a tripwire |
 | `projmem vel ok n=... at=(..) vel=(..) max=.. dt=..` | the first **measured** velocity: `n` bullets had one that walk, `max` is the fastest (5-15 u/s for most families) |
 | `projmem vel NONE: ... (prevmiss= jumps= dtzero= same=)` | after ~2 s of bullets with no velocity: which gate rejected them — no previous-frame entry, a previous entry more than 4 u away, an unusable `dt`, or a position that did not change at all (`same=`, the signature of a static class) |

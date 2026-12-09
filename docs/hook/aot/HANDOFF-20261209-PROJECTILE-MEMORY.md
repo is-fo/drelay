@@ -7,10 +7,14 @@ replaced World), plus the "learn the moving class" commit that follows this page
 **Where this stands:** the reader **works live, end to end**. Run `projmem4` (03:46) is the
 acceptance pass: layer found, Projectile MethodTable learned in a real dungeon, **49 live
 bullets published, every one with a measured velocity**, and two zone changes survived
-(`count=49 vel=49`, `costus` 350-490 µs). The second run of the same pair (03:48) then
-learned a *static* class — positions that never change, so `vel=0` — and spent 45 s
-discovering the layer in 50 ms slices while the client sat in a live zone. Both causes are
-fixed and pinned offline (50/50 checks); one more dungeon run should confirm them.
+(`count=49 vel=49`, `costus` 350-490 µs). Two later runs (03:48 and 04:13) learned a
+*static* class instead — positions that never change, so `vel=0` — and the 04:13 run also
+showed that after one burst of six votes on static nodes, no other class got a vote for the
+remaining 220 s. That is the signature of a client that creates the projectile node
+**before** the spawn packet is decoded, and it is now handled: new nodes are held for 0.6 s
+and voted when a matching announcement arrives, either way round, plus a once-a-second
+`projmove` survey that names the classes which actually move. The pin and the offline suite
+(55 checks) are green; one more dungeon run should confirm.
 
 Read with: [`PROJECTILE-MEMORY.md`](PROJECTILE-MEMORY.md) (design, algorithm and log-reading
 instructions), [`DIRECT-CALL.md`](DIRECT-CALL.md) §3 (the measured
@@ -29,6 +33,8 @@ instructions), [`DIRECT-CALL.md`](DIRECT-CALL.md) §3 (the measured
 | A zone change replaces the `World` and the walk recovers | run A: `projmem world changed 0x… -> 0x…` then `frames=` kept rising through two transitions |
 | A **static** class at the spawn point can outvote the real one | run B: `projmem vel NONE … (prevmiss=4 jumps=7 dtzero=0)` with `vel=0` forever; the learned class's positions never changed |
 | Learning now prefers the class that moves | offline: a fabricated world with a competing static class at each spawn point still learns the moving one (`moved=3` vs the decoy's `moved=0`) |
+| A node created before its spawn packet still votes | offline: `SH_LATESPAWN=1` → `projvote … delay=0.14`, and the moving class is still learned |
+| The once-a-second `projmove` survey names the moving classes | offline: `projmove moved/seen 0x…:9/11 … 0x…:0/11` |
 | A pinned layer is verified, not trusted, and falls back to the scan | offline: good pin → `pinned layer verified … (no scan)`; wrong pin → `projfind FOUND` by scan |
 | The walk is cheap | run A: `costus` 350-490 µs for ~500 nodes, `faults=0` |
 
@@ -83,13 +89,46 @@ Also refuted: the `+0x15C` candidate serial. It reads `0x3f800000` = `1.0f` for 
 bullet, so it is not an id (`ids=0x3f800000,3f800000,…` in both runs). Identity across
 ticks still needs a real field — see §5 item 4.
 
+## 2.1 The 04:13 run (`projmem5-20261209-041322`) — vote ordering
+
+The pin did its job: `projmem pinned layer verified layeroff=0x728 listoff=8 mode=0 count=377
+playeridx=49 (no scan)` in the first frame, and the walk then ran at 300-330 µs/tick for
+14 782 frames. But the filter it learned was again the static class
+(`moved=0`, `same=4072`), and the vote log shows why:
+
+```
+projvote … mt=0x7ff63c3ab1b0 … dist=0.44 … vote=1     (six votes in one burst)
+projfind mt=0x7ff63c3ab1b0 LEARNED from 6/6 votes moved=0 after 1356 frames
+projmem vel NONE: 181 frames of 19 bullets … (prevmiss=39 … same=4072)
+```
+
+Six votes were cast in the first ~0.2 s, all for nodes that had just appeared at spawn
+positions, and **no other class was ever voted for** in 451 spawn announcements. A vote
+required "the node is new in this walk AND a young spawn record already exists", so a client
+that predicts its own projectile — creating the node a frame or two before the packet is
+decoded — can never be voted for. That is the model, and it was wrong.
+
+The fix, and the instrument that would have caught it:
+
+- **pending votes**: new nodes are held for 0.6 s (128-entry ring) and voted when a matching
+  young announcement appears, either order. `projvote` now carries `delay=` (how old the node
+  was when it was voted), so a delayed vote is visible.
+- **`projmove` survey**: once every 2 s, the walk reports `moved/seen` per MethodTable for the
+  three classes with the most movement, plus the learned one. The 04:13 log could not answer
+  "is there a moving class in this list at all?"; this line answers it.
+
+Offline, `SH_LATESPAWN=1` makes the fabricated host create the node ~150 ms before it
+announces it, which is the ordering the live run showed; the vote then comes from the held
+node (`delay=0.1x`), the moving class is still the one learned, and the survey shows
+`moved/seen` 9/11 for it against 0/11 for the static decoy.
+
 ## 3. The next run (acceptance)
 
 ```powershell
 cd C:\Users\isvac\drelaysuite\src
 .\hook\tools\native\StateProbe\build.ps1
-.\hook\tools\native\StateProbe\Test-StateProbe.ps1 -NoBuild   # expect 0 failed (50)
-.\hook\tools\agent\Start-LiveRun.ps1 -Tag projmem5 -Seconds 900
+.\hook\tools\native\StateProbe\Test-StateProbe.ps1 -NoBuild   # expect 0 failed (55)
+.\hook\tools\agent\Start-LiveRun.ps1 -Tag projmem6 -Seconds 900
 ```
 
 In game: dungeon → take hits → stand still 20-30 s → **change zone at least once** (portal or
@@ -101,27 +140,28 @@ death) → repeat → Enter. Read-only: no keys, `cmdSteer` untouched.
 projmem: pinned layeroff=0x728 listoff=8 mode=0 mt=0x0 (verifying)
 projmem pinned layer verified layeroff=0x728 listoff=8 mode=0 count=2xx playeridx=.. (no scan)
 projlearn first new node=0x... pos=(..) age=0.0.. dist=0.0. tol=2.0. spawns=..
-projfind mt=0x... LEARNED from ... moved=N after ... frames (of K tables: ...)
+projmove moved/seen 0x...:N/M ...            # some class must move: N > 0
+projfind mt=0x... LEARNED from ... votes moved=N ...   # N >= 3
 projmem vel ok n=... at=(...) vel=(...) max=... dt=0.0...
 projmem state=2 mt=0x... count=N vel=M nodes=... costus=...
 projmem world changed 0x... -> 0x...      # then frames= keeps rising
 ```
 
-The two lines to compare: `LEARNED … moved=` must be `>= 3` (the filter moves), and
-`count`/`vel` in the snapshot must be non-zero and close to each other.
+The two lines to compare: `LEARNED … moved=` must be `>= 3`, and `count`/`vel` in the
+snapshot must be non-zero and close to each other. `projmove` is the tie-breaker between the
+two remaining unknowns below.
 
 **Failure branches:**
 
-1. `projlearn first new node … age=0.5..` (above 0.35) → spawn announcements are older than
-   the window when the node is first seen: the walk is missing ticks or the wire is bursty.
-   Levers: raise the window in `PmWalk` (0.35 → 0.8) with the movement rule doing the
-   filtering, or log `spawns=` to see the ring's age.
-2. `LEARNED … moved=0` after ~7 s → nothing moved in the voted set: the class really is
-   static, so the layer/list is wrong for projectiles. Next lever: `listoff=392`
-   (`_dynamicList`) or `listoff=384` in the ini.
+1. `projmove` shows a moving class that is **not** the learned one → the vote still misses it
+   (its nodes are not being associated with a spawn at all). Levers: the distance/age gate
+   (`projvote … dist=` shows the miss), or the node's `+0x148` is not its spawn position for
+   that family.
+2. `projmove` shows **nothing** moving but the player → the list holds anchors, not live
+   nodes: pin `listoff=392` (`_dynamicList`) or `listoff=384`.
 3. `pinned layer … did not verify` then a long scan → the layout moved (a different build):
-   let the scan find it and pin the offsets it prints.
-4. `projmem vel NONE … (same=NNN)` → the published class does not move; see branch 2.
+   let the scan find it and pin what it prints.
+4. `vel NONE … (same=NNN)` → the published class does not move; see branch 2.
 5. `vel NONE … (prevmiss=NNN)` → node pointers are re-created each frame; identity has to
    come from a field, not the pointer.
 
@@ -165,10 +205,12 @@ integrator) and `Test-StateProbe.ps1` pins all of it.
 | `hook/obj/native/projmem3-20261209-030931/state.log` | run 3: first published bullets, wrong (static) class, world lost at the zone change |
 | `hook/obj/native/projmem4-20261209-034626/state.log` | **run A: the acceptance pass — `count=49 vel=49`, two zone changes survived** |
 | `hook/obj/native/projmem4-20261209-034826/state.log` | run B: static class learned (`vel=0`, `vel NONE`), 45 s discovery, `maxus=192788` |
+| `hook/obj/native/projmem5-20261209-041322/state.log` | 04:13 run: pin verified in one frame, but one burst of six static votes and nothing for 220 s (vote ordering) |
 | `hook/obj/native/state-selftest/world.log` | offline: the decoy static class loses to the moving one |
 | `hook/obj/native/state-selftest/world-pinned.log` | offline: a good pin verifies with no scan |
 | `hook/obj/native/state-selftest/world-pin-bad.log` | offline: a wrong pin falls back to the scan |
-| `hook/obj/native/projmem5-*` | **the next run** |
+| `hook/obj/native/state-selftest/world-late-announce.log` | offline: a node created before its announcement still votes, and the survey names the moving class |
+| `hook/obj/native/projmem6-*` | **the next run** |
 
 Nothing in this work touches the user's game-path changes to the scripts
 (`Find-GamePath.ps1` and the `$repo` rewrites) — those are uncommitted in the working tree and
