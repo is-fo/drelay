@@ -941,3 +941,8 @@ own-shot exclusion) and the `AoeProjectile` tail.
 and Ctrl+C, but not a host killed outright. If `cmdSteer` is ever left set, run
 `.\hook\tools\agent\Dodge-Live.ps1 -Stop` -- it writes the zero directly and needs no host
 process.
+
+**Continue in [HANDOFF-20261209-AUTODODGE-LIVE.md](HANDOFF-20261209-AUTODODGE-LIVE.md)** (branch
+`feat/autododge`): the second live run, the operator's "does not correctly determine where the
+projectiles actually are", the wire-versus-memory answer, the model's measured accuracy against
+the client's own hits, and the `ProjHit`-publishing work order that follows from it.
