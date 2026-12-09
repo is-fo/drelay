@@ -1,0 +1,42 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    DodgeHost: the NativeAOT build's decision host.
+
+    WHY IT COMPILES THE SOLVER'S SOURCE RATHER THAN REFERENCING A DLL.
+
+    Same argument as `hook/tools/SolverHarness/SolverHarness.csproj`, and it is not repeated
+    there by accident: the whole point of Spike 3.2 is that the decision is a pure function of a
+    plain-data snapshot, so the thing that is tuned offline is the thing that steers. A host that
+    referenced `Drelay.Bootstrap.dll` would drag the (dead) startup hook into a live process; a
+    second implementation of the dodge would agree with the first until it did not.
+
+    The AOT build has no managed game to read, so this host feeds the same `DodgeSnapshot` from
+    the probe's shared-memory snapshot and projectile ring instead of from `DodgeAdapter`. The
+    solver does not know the difference, which is the property the whole design rests on.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>DodgeHost</AssemblyName>
+    <RootNamespace>Drelay.DodgeHost</RootNamespace>
+    <UseAppHost>true</UseAppHost>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <LangVersion>12.0</LangVersion>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <Deterministic>true</Deterministic>
+    <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- The pure-data contract and the solver, byte for byte the files the SolverHarness
+         compiles. Nothing else from `hook/managed` may be added here: every file in this group
+         is guaranteed to compile with no game in sight. -->
+    <Compile Include="..\..\managed\Drelay.Bootstrap\DodgeSnapshot.cs" Link="Solver\DodgeSnapshot.cs" />
+    <Compile Include="..\..\managed\Drelay.Bootstrap\DodgeSolver.cs" Link="Solver\DodgeSolver.cs" />
+    <Compile Include="..\..\managed\Drelay.Bootstrap\PathPlanner.cs" Link="Solver\PathPlanner.cs" />
+  </ItemGroup>
+
+</Project>
