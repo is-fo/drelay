@@ -1454,6 +1454,7 @@ static char g_pmWhy[96] = "off";
 static unsigned long long g_pmDumpFirstNode = 0;
 static long long g_pmDumpFirstFrame = 0;
 static int  g_pmDumpSecond = 0;
+static int  g_pmDumpPeerDone = 0;
 
 // The World object is replaced by a zone change, so the pointer is refreshed on
 // every integrator tick instead of latched once (run 3 went blind for 150 s on a
@@ -1531,6 +1532,18 @@ static int  g_pmPendAt = 0;
 static long long g_pmPendVoted = 0;
 static long long g_pmPendExpired = 0;
 static int  g_pmVotesHere = 0;
+
+// Vote-gate coverage, reported once per survey window while learning.  Run 7 spent
+// 10 minutes with three votes in total: the gate is the only thing that can say
+// whether that is "spawns never came" (spawns=0), "new nodes were never near one"
+// (new>0, near=0, with the smallest distance) or "votes were cast but not enough"
+// (near>0, votes=near).  Without it the failure looks identical to "the list has no
+// projectiles", which is a different fix (listoff=392).
+static long long g_pmGateNew = 0;
+static long long g_pmGateNear = 0;
+static long long g_pmGateSpawns = 0;
+static long long g_pmGateVotes = 0;
+static float g_pmGateMin = 1.0e9f;
 
 // Once-a-second movement survey: which MethodTables in the layer actually move.
 #define PM_SURVEY 1024
@@ -2212,7 +2225,11 @@ static int PmVoteIndexForMt(unsigned long long mt)
 
 // If one MethodTable is the projectile filter, learn it.  Two signals, in order:
 //   * MOVEMENT -- a table whose nodes are seen to move is a live object class,
-//     which is what a projectile is.  It needs only one corroborating vote.
+//     which is what a projectile is.  It needs corroborating votes, and since run 7
+//     it needs THREE: one vote on a class with fifty nodes that also moved decided
+//     the filter for a whole run, and the class was not the projectiles (the survey
+//     shows it moving with no spawns in the first 28 s).  A single coincidence
+//     between a moving node and a spawn position is not evidence.
 //   * VOTES -- the old rule, kept as the fallback for the case where nothing ever
 //     moves within the observation window (then the log says so, and the filter
 //     may be a static class: runs 3 and B learned exactly that).
@@ -2224,6 +2241,7 @@ static int PmVoteIndexForMt(unsigned long long mt)
 // movement rule take the decision whenever the class is alive, and makes a
 // fallback `moved=0` a measurement instead of ignorance.
 #define PM_VOTE_WATCH_SEC 0.75
+#define PM_MOVE_MIN_VOTES 3
 
 static double PmWatchedSec(int idx, unsigned long long nowQpc)
 {
@@ -2246,7 +2264,7 @@ static void PmConsiderMt(unsigned long long nowQpc)
 
     for (i = 0; i < g_pmVoteUsed; i++)
     {
-        if (g_pmVote[i].votes < 1 || g_pmVote[i].moved < 3) continue;
+        if (g_pmVote[i].votes < PM_MOVE_MIN_VOTES || g_pmVote[i].moved < 3) continue;
         if (g_pmVote[i].moved > bestMoved)
         {
             bestMoved = g_pmVote[i].moved;
@@ -2525,6 +2543,24 @@ static void PmMoveSurvey(unsigned long long nowQpc, unsigned long long arr, int 
         }
     }
     LogFmt("projmove moved/seen %s (learned=0x%llx)\n", line, g_pmMt);
+
+    // While learning, the same window also says whether the vote gate is reachable:
+    // `new` nodes first seen, of which `near` fell inside a young announcement's
+    // tolerance (the vote test), `spawns` announcements seen, `votes` actually cast,
+    // and `min` the smallest new-node-to-spawn distance.  Run 7 cast three votes in
+    // ten minutes; this line says which of the three explanations applies.
+    if (g_pmMt == 0)
+    {
+        float minDist = (g_pmGateMin < 1.0e8f) ? g_pmGateMin : 0.0f;
+        LogFmt("projgate new=%lld near=%lld spawns=%lld votes=%lld min=%.2f\n",
+               g_pmGateNew, g_pmGateNear, g_pmGateSpawns, g_pmGateVotes,
+               (double)minDist);
+        g_pmGateNew = 0;
+        g_pmGateNear = 0;
+        g_pmGateSpawns = 0;
+        g_pmGateVotes = 0;
+        g_pmGateMin = 1.0e9f;
+    }
 }
 
 // The World object itself is replaced on a zone change: the client hands a NEW
@@ -2558,6 +2594,7 @@ static void PmWorldChanged(unsigned long long world)
     g_pmBulletsLogged = 0;          // one evidence line per zone
     g_pmDumpFirstNode = 0;          // one identity dump pair per zone
     g_pmDumpSecond = 0;
+    g_pmDumpPeerDone = 0;
     g_pmVelLogged = 0;
     g_pmVelNoneLogged = 0;
     g_pmVelNoneSince = 0;
@@ -2629,6 +2666,7 @@ static void PmWalk(unsigned long long nowQpc)
         g_pmLearningFrames++;
     }
     g_pmSpawnsSeen += spawnCount;
+    g_pmGateSpawns += spawnCount;
 
     if (PmReadPlayerPos(&px, &py)) { /* best effort: published with the frame */ }
 
@@ -2760,18 +2798,49 @@ static void PmWalk(unsigned long long nowQpc)
                 }
                 // The first bullet of the zone is also the node of the identity
                 // dump pair (first and +20 walks), which is how the next live run
-                // recovers the identity field.
+                // recovers the identity field.  The SECOND bullet of that walk is
+                // dumped too: two nodes of the same class at the same tick are what
+                // proves a candidate field is unique per node rather than per class.
                 if (g_pmDump && g_pmDumpFirstNode == 0)
                 {
                     g_pmDumpFirstNode = node;
                     g_pmDumpFirstFrame = g_pmFrames;
                     PmDumpObject("bullet-first", node, 0x180);
                 }
+                else if (g_pmDump && !g_pmDumpPeerDone && node != g_pmDumpFirstNode)
+                {
+                    g_pmDumpPeerDone = 1;
+                    PmDumpObject("bullet-peer", node, 0x180);
+                }
                 bullets++;
             }
 
             if (learning && isNew && havePos)
             {
+                // Coverage of the vote gate, for the survey line.  This is the same
+                // test PmVotePending applies (young announcement, 1.5 + 8*age), but
+                // measured on the node's first sight, before the pending hold; the
+                // smallest distance says whether the gate is merely too tight.
+                int s;
+                int matched = 0;
+                float best = 1.0e9f;
+                g_pmGateNew++;
+                for (s = 0; s < spawnCount; s++)
+                {
+                    double age = (double)(nowQpc - spawns[s].qpc) / g_qpf;
+                    float dx;
+                    float dy;
+                    float d;
+                    if (age < 0.0 || age >= 0.35) continue;
+                    dx = x - spawns[s].x;
+                    dy = y - spawns[s].y;
+                    d = (float)sqrt((double)(dx * dx + dy * dy));
+                    if (d < best) best = d;
+                    if (d <= 1.5f + 8.0f * (float)age) matched = 1;
+                }
+                if (matched) g_pmGateNear++;
+                if (best < g_pmGateMin) g_pmGateMin = best;
+
                 // Hold the node for the pending-vote pass instead of voting here:
                 // the announcement may arrive a few ticks later than the node.
                 PmPending* pp = &g_pmPend[g_pmPendAt];
@@ -2843,6 +2912,7 @@ static void PmWalk(unsigned long long nowQpc)
     {
         g_pmVotesHere = 0;
         PmVotePending(nowQpc, spawns, spawnCount);
+        g_pmGateVotes += g_pmVotesHere;
     }
     PmMoveSurvey(nowQpc, arr, count);
 

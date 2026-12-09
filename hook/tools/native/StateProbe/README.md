@@ -178,7 +178,8 @@ previous tick and appears within a few units of a *young* spawn announcement (ag
 `1.5 + 8·age` units) votes for its MethodTable. Votes alone are not enough — a static class
 sitting at the spawn point collects them too, which is how runs 3 and B learned a class whose
 positions never changed. So the walk also counts, per table, the frames in which one of its
-nodes was seen to move, and a table needs `moved >= 3` (plus one vote) to win; the vote
+nodes was seen to move, and a table needs **three** corroborating votes (run 7 learned a class
+of ~50 moving characters from a single coincidental vote) plus `moved >= 3` to win; the vote
 majority only applies as a fallback after ~600 walks without movement, and it may not fire
 inside its own observation window (`PM_VOTE_WATCH_SEC`, 0.75 s after the table's first vote):
 `moved=0` in the walk the votes are cast in only means "not read twice yet". The `LEARNED` line
@@ -195,6 +196,13 @@ actually move — so "the vote missed the moving class" and "this list has no mo
 distinguishable from the log. The line always includes the learned table, even when it is not
 one of the three busiest movers: a learned entry with `0/N` over many seconds is what "the
 bullets left this list" looks like (run 6 lost it from the top three this way).
+
+**The vote gate reports its coverage.** While learning, the survey also prints
+`projgate new=N near=M spawns=S votes=V min=D`: new nodes seen, how many fell inside a young
+announcement's tolerance on first sight, announcements seen, votes cast, and the smallest
+new-node-to-spawn distance. It separates "no spawns" (`spawns=0`) from "nodes are never near an
+announcement" (`near=0`, large `min`) from "votes cast but too few" (`votes=near`), which is
+what run 7 (880 spawns, 3 votes) could not answer.
 
 **The layer offsets are the default.** `layeroff=0x728 listoff=8 listmode=0` has been the
 result of every run on this build, so a run verifies those offsets on its first walk (the
@@ -229,13 +237,15 @@ follows it without a hint — `nodes=` and the bullets change, `frames=` keeps r
 
 **Identity across ticks is still open.** The published record has no node identity: the
 pointer is stable within a zone but is not a key (a recycled node would inherit a position),
-and `+0x15C` is refuted (`1.0f` in the 03:4x runs, `0x3f3f7a32` on every bullet in run 6 —
-per-zone, not per-node). With `projdump=1` the walk dumps the first published bullet of a zone
-(`objdump bullet-first`) and the same node twenty walks later (`objdump bullet-later`), so the
-next live run can diff the two and name the field that is unique per node and changes with the
-position. Run 6's vote-time dumps already show a unit direction vector at `+0xB8/+0xBC`, an
-equal scalar at `+0xC0`/`+0xE0`, and a small monotonic int at `+0xD0` — candidates, not facts,
-until the pair is measured.
+and `+0x15C` is refuted (`1.0f` in the 03:4x runs, `0x3f3f7a32` in run 6, `0x3f800000` on every
+bullet in run 7 — per-zone, never per-node). With `projdump=1` the walk dumps the first
+published bullet of a zone (`objdump bullet-first`), a **second** node of the same class
+(`bullet-peer`) and the first node again twenty walks later (`bullet-later`): peer-vs-first
+proves uniqueness at one tick, first-vs-later proves stability over time. Run 7 nominates
+`+0xD0` — it differs between two static-class nodes at the same tick (515 vs 520) and stayed
+constant over 20 walks of the character class, and run 6 saw it increment per node
+(1866-1869). `+0x124/+0x128` change with the position, and `+0xB8/+0xBC` is a unit direction;
+neither is an id.
 
 | key | default | meaning |
 |---|---|---|
@@ -247,7 +257,7 @@ until the pair is measured.
 | `nodexoff` | 0 | the node position offset (0 = `posxoff`, `0x148`; auto-calibrated against the client's `Move` sample) |
 | `projidoff` | `0x15C` | where the first-bullet line reads a candidate serial from — refuted (per-zone, not per-node), kept as a tripwire |
 | `projmax` / `projstride` | 512 / 1 | record cap, walk every Nth tick |
-| `projdump` | 0 | hex-dump the player object, the first bullets, and the zone's first bullet twice (identity diff) |
+| `projdump` | 0 | hex-dump the player object, the first bullets, and the zone's first bullet at three points (peer, and +20 walks) for the identity diff |
 | `worldaddr` | 0 | absolute `World*` (the offline host's seam) |
 
 Offline, `Test-StateProbe.ps1` builds the same shape in `StateHost --world` (World at
@@ -268,7 +278,8 @@ held node (`projvote … delay=`) and the moving class must still win. `SH_FROZE
 `SH_NODECOY=1`) freezes the bullets, so the log must say `vel=0` and
 `projmem vel NONE: ... (… same=…)` rather than staying silent, and the vote fallback there is
 the negative control for the observation window: it must log `moved=0 watched=≥0.7s`, i.e. it
-may not decide in the walk the votes arrive in. A pinned layer is checked
+may not decide in the walk the votes arrive in; its `projgate` line must also report coverage
+(`spawns>0`, `near>0`). A pinned layer is checked
 both ways: a good pin arms with `pinned layer verified … (no scan)` and no `projfind FOUND`,
 a wrong pin falls back to the scan.
 
@@ -293,7 +304,7 @@ gate that rejected them (`prevmiss`, `jumps`, `dtzero`, `same`).
 ## Offline test
 
 ```powershell
-.\Test-StateProbe.ps1     # 57 checks: framing, parsers (Move/HealthUpdate/Projectiles),
+.\Test-StateProbe.ps1     # 59 checks: framing, parsers (Move/HealthUpdate/Projectiles),
                           # frame band, four-phase scan, Moving-byte offset, slot restore,
                           # and the projectile memory walk against a fabricated world.
 ```

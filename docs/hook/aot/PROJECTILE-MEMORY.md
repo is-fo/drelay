@@ -1,13 +1,16 @@
 # PROJECTILE-MEMORY — reading live projectiles from the 5.9.0 client
 
-**Date:** 2026-12-09. **Branch:** `feat/autododge`. **Status:** the reader **works live**.
-Run `projmem6` (04:34) is the acceptance pass under the new learning rules: the pin armed in
-the first frame, the Projectile MethodTable was learned from one 12-vote burst, and **49 live
-bullets were published, every one with a measured velocity**. That run also showed the last
-defect of the vote fallback (it decided in the walk the votes arrived in, so its line said
-`moved=0` for a class that moved on the next walk) — fixed and pinned offline (§2.3, §3.0.3).
-The earlier acceptance pass, `projmem4` run A (03:46), remains the two-zone-change evidence.
-This page is the design, the algorithm and the reading instructions for the next run.
+**Date:** 2026-12-09. **Branch:** `feat/autododge`. **Status:** the reader **works live**, the
+filter does not always. Run `projmem6` (04:34) is the acceptance pass under the second
+learning rule: the pin armed in the first frame, the Projectile MethodTable was learned from
+one 12-vote burst, and **49 live bullets were published, every one with a measured velocity**.
+Run `projmem7` (05:06) then falsified the *third* rule — one vote was enough — by learning a
+class that moves in the pre-spawn phase and published **178 "bullets" of which only 26 ever
+carried a velocity**: a character class, not projectiles. The movement rule now needs three
+corroborating votes, and a `projgate` line reports the vote gate's coverage so the next run
+can say why the real class was never voted for. The earlier acceptance pass, `projmem4` run A
+(03:46), remains the two-zone-change evidence. This page is the design, the algorithm and the
+reading instructions for the next run.
 
 Read with: [`HANDOFF-20261209-AUTODODGE-LIVE.md`](HANDOFF-20261209-AUTODODGE-LIVE.md) §4 (why
 the wire cannot answer "where is the bullet"), [`DIRECT-CALL.md`](DIRECT-CALL.md) (the
@@ -40,7 +43,7 @@ Nothing is guessed by name: the 5.9.0 image is obfuscated, so `metablob.py find 
 is `ABSENT` and there is no type name to look up. Nothing is guessed by offset either: only
 `World+0x3E8` and the position field are measured facts; everything else is found by a witness.
 
-**What is proven, offline.** `Test-StateProbe.ps1` (57 checks) builds the same object shape in
+**What is proven, offline.** `Test-StateProbe.ps1` (59 checks) builds the same object shape in
 `StateHost --world` and asserts: discovery returns the fabricated offsets exactly
 (`layeroff=0x400`, `listoff=0x18`), the MethodTable is learned from the wire spawns, a moving
 node is published with the correct velocity (8,3 u/s within tolerance), and the discovery
@@ -139,13 +142,16 @@ delayed vote is visible.
 
 **Movement, not votes, decides.** A static class can collect more votes than the real one just
 by having more instances near the spawn point, so the walk also counts, per table, the frames
-in which one of its nodes was seen to move (`moved` in the tally). A table with at least one
-corroborating vote and `moved >= 3` wins, most movement first. The old rule (six votes and a
-75 % majority) survives only as the fallback after ~600 walks (6.7 s) with no movement at all,
-and its line says `moved=0` so a static filter is visible instead of silent:
+in which one of its nodes was seen to move (`moved` in the tally). A table with **three**
+corroborating votes and `moved >= 3` wins, most movement first (one vote was the run-7 defect:
+a class of ~50 moving characters got a single coincidental vote near a spawn and its 178
+members were published as bullets; the same class had already moved in run 6's first 28 s,
+before any spawn announcement existed, so it cannot be a projectile). The old rule (six votes
+and a 75 % majority) survives only as the fallback after ~600 walks (6.7 s) with no movement at
+all, and its line says `moved=0` so a static filter is visible instead of silent:
 
 ```
-projfind mt=0x... LEARNED from 1/2 votes moved=3 after 84 frames watched=0.05s (of 2 tables: 0x..:1/0 0x..:1/3)
+projfind mt=0x... LEARNED from 3/6 votes moved=240 after 241 frames watched=2.48s (of 2 tables: 0x..:3/0 0x..:3/240)
 ```
 
 **The fallback has its own observation window.** `moved=0` is only a fact once a table's nodes
@@ -157,6 +163,16 @@ sequence with a static decoy is runs 3/B/5 again. So the fallback may not fire u
 `PM_VOTE_WATCH_SEC` (0.75 s) after the winning table's **first vote**; by then the movement rule
 has taken the decision whenever the class is alive, and a fallback `moved=0` is a measurement.
 `watched=` in the `LEARNED` line says how long the winner was actually observed either way.
+
+**The vote gate reports its own coverage.** While learning, the 2 s survey also prints
+`projgate new=N near=M spawns=S votes=V min=D`: new nodes first seen, of which how many fell
+inside a young announcement's tolerance (the vote test), announcements seen, votes actually
+cast, and the smallest new-node-to-spawn distance. Run 7 had 880 announcements and 3 votes in
+172 s; this line says which of the three explanations applies — no spawns (`spawns=0`), new
+nodes never near one (`near=0`, large `min`), or votes cast and too few (`votes=near`). It is
+measured on first sight, so a node created *before* its announcement (the `SH_LATESPAWN`
+ordering) shows up as `near=0` and is still voted by the pending pass; compare it with
+`votes=`, not instead of it.
 
 **Which classes move at all** is reported too: once every 2 s the walk surveys the layer and
 prints `projmove moved/seen <mt>:<moved>/<seen> …` for the three busiest MethodTables **plus
@@ -276,7 +292,7 @@ a real detour on a host function with a `World*` argument (`SH_WORLDHOOK=1`, the
 not the frame-anchor fallback), and the detour is then handed a second World object
 (`SH_WORLDSWAP=1`) — the zone change — after which the walk must re-arm and publish a
 measured velocity from the new zone. `SH_FROZEN=1` is the negative control: bullets that
-never move must log `vel=0` plus `projmem vel NONE`. 57 checks, 0 failed.
+never move must log `vel=0` plus `projmem vel NONE`. 59 checks, 0 failed.
 
 ### 3.0.2 The fourth pair (2026-12-09 03:46 and 03:48, both `projmem4`)
 
@@ -367,6 +383,54 @@ Four things this run establishes, and one defect it exposed:
    twenty walks later (`objdump bullet-later`): that pair is the measurement that separates
    "fixed per node" from "changes with the position".
 
+### 3.0.4 The sixth run (2026-12-09 05:06, `projmem7`) — one vote learned a character class
+
+Run 7 was the identity run. It lasted 172 s, decoded **880 spawn announcements**, changed zone
+once, and published up to **178 "bullets"** — of which only **26 ever carried a velocity**,
+because the class it learned is not projectiles:
+
+```
+projvote mt=0x7ff63c3ab1b0 … dist=1.87 vote=1        (the static spawn-anchor class)
+projvote mt=0x7ff63c3ab1b0 … dist=1.60 vote=2
+projvote mt=0x7ff63c3b8100 … dist=2.38 vote=3        (one vote on a class with ~50 nodes)
+projfind mt=0x7ff63c3b8100 LEARNED from 1/3 votes moved=12 after 289 frames watched=2.48s
+projmem state=2 mt=0x7ff63c3b8100 count=45 … (max count 178, max vel 26)
+```
+
+Three facts make 0x7ff63c3b8100 a character class, not a projectile one:
+
+1. In **run 6's first 28 s**, with `projectiles frames=0` — no 0x56 packet at all — that table
+   already had 45-56 nodes and 13-24 of them moving in the survey. Nothing spawned, yet they
+   moved: they are actors.
+2. Its published set grew to **178** and the vehicles were mostly stationary (`vel` counted at
+   most 26 of them); a projectile barrage would carry a velocity for nearly every node whose
+   previous frame exists.
+3. The **real** projectile class from run 6, `0x7ff63c3b0db0`, was in the same layer later in
+   the run and moving (`0x7ff63c3b0db0:17/32`, `27/32`, `29/37`), but it never collected a
+   vote, and once a MethodTable is learned the learning pass stops.
+
+So the movement rule's one-vote bar was too low, and the vote gate — not the movement rule — is
+where the next diagnosis belongs. The run predates the `projgate` line; one of the two lessons
+is that a single coincidental vote must not define the filter (now three votes), the other is
+that the coverage counter would have said, in one line, that the gate never fired for the
+class that was actually moving.
+
+Also from this run:
+
+- **The zone change was a replaced `World`** (`projmem world changed 0x1f891c42040 ->
+  0x1f8928158d8`), the form run 3 could not survive; the walk re-read the layer and kept
+  walking (`frames=` rose to 9 000+). Cost stayed at 122-1 547 µs with one 44.5 ms cold walk.
+- **`+0x15C` is refuted again**: `ids=0x3f800000` on every published bullet (it was `1.0f` in
+  the 03:4x runs and `0x3f3f7a32` in run 6) — per-zone, never per-node.
+- **The identity pair now works.** `objdump bullet-first`/`bullet-later` dumped the same node
+  20 walks apart, and across that gap only the position (`+0x148/+0x14C`) and two floats
+  (`+0x124/+0x128`) changed; everything else was constant, including `+0xB8/+0xBC` (the unit
+  direction) and `+0xD0`. Comparing the two vote-time dumps of the *same static class* at the
+  same tick, `+0xD0` differs per node (515 vs 520; the character-class node 524) — so `+0xD0`
+  is **unique per node and stable over time**, the best identity candidate so far. The
+  `bullet-peer` dump added after this run is what proves uniqueness within the learned class at
+  one tick; the 20-walk gap alone cannot.
+
 ### 3.1 Reading the log
 
 The evidence directory is printed; the log is `<evidence>\state.log`. In order of what a run
@@ -381,9 +445,11 @@ proves:
 | `projfind FOUND layeroff=... listoff=... mode=... count=...` | the layer was found by the **fallback scan**; `count` is the number of nodes (a real zone is 200-500) |
 | `projfind none: ... budget=...` + `objdump world` | nothing matched — the dump says which hop failed |
 | `projlearn first new node=… age=… dist=… tol=… spawns=…` | the first candidate the learning pass ever saw. `age` must be well under 0.35 s; a large `age` means the announcement was stale before the node was first seen |
-| `projvote ...` / `projfind mt=... LEARNED from V/T votes moved=M after F frames watched=Ss (of K tables: …)` | the Projectile MethodTable. `moved=M` is the discriminator: **M must be ≥ 3** for the movement rule; `moved=0` means the vote fallback decided, and `watched=S` must be ≥ 0.75 s there (a smaller value would mean it decided before it could have seen movement). `delay=` is how old the node was when it voted (a client that predicts creates it first) |
+| `projvote ...` / `projfind mt=... LEARNED from V/T votes moved=M after F frames watched=Ss (of K tables: …)` | the Projectile MethodTable. The movement rule needs the winner's **V ≥ 3** and `M >= 3`; `moved=0` means the vote fallback decided, and `watched=S` must be ≥ 0.75 s there (a smaller value would mean it decided before it could have seen movement). `delay=` is how old the node was when it voted (a client that predicts creates it first) |
+| `projgate new=N near=M spawns=S votes=V min=D` | while learning, once per survey: new nodes, how many fell inside a young announcement's tolerance, announcements seen, votes cast, smallest new-node-to-spawn distance. `spawns=0` = nothing to correlate; `near=0` with large `min` = the gate never reaches (or the nodes are not where the announcement says); `votes=near` = the pending pass is not converting them |
 | `projmove moved/seen <mt>:<moved>/<seen> … (learned=0x…)` | once every 2 s: the three MethodTables with the most moving nodes **plus the learned one**. A class whose `moved` is 0 over many seconds does not move in this list; a learned entry going to `0/N` means the bullets left the list (or the zone changed) |
-| `objdump bullet-first` / `objdump bullet-later` | with `projdump=1`: the first published bullet of a zone and the same node twenty walks later — diff the two dumps for the identity field (`+0xB8/+0xBC` unit direction, `+0xC0`/`+0xE0` scalar and `+0xD0` small int were run 6's candidates) |
+| `objdump bullet-first` / `objdump bullet-later` | with `projdump=1`: the first published bullet of a zone and the same node twenty walks later — the pair that separates "changes with the position" from "constant" (`+0xD0`, `+0xB8/+0xBC` candidate fields) |
+| `objdump bullet-peer` | a second node of the learned class — with `bullet-first`, the same-tick pair that proves a candidate is unique per node, not per class |
 | `projmem bullets n=... first=(..) vel=(..) mt=0x.. dt=.. ids=0x..` | the first published bullet. Its `vel` may legitimately be `(0,0)` on the first observed frame; `dt` is the walk's tick interval (~0.011 s live). `ids` is a refuted candidate serial (`1.0f`), kept only as a tripwire |
 | `projmem vel ok n=... at=(..) vel=(..) max=.. dt=..` | the first **measured** velocity: `n` bullets had one that walk, `max` is the fastest (5-15 u/s for most families) |
 | `projmem vel NONE: ... (prevmiss= jumps= dtzero= same=)` | after ~2 s of bullets with no velocity: which gate rejected them — no previous-frame entry, a previous entry more than 4 u away, an unusable `dt`, or a position that did not change at all (`same=`, the signature of a static class) |
@@ -393,10 +459,11 @@ proves:
 
 **Success** = `state=2`, `count` rising with visible bullets, `nodes` in the hundreds, and
 `costus` around 1.5-2 ms for a 400-700 node zone (live; the offline graph is tens of µs).
-**Success across a zone change** = either a `projmem world changed` line followed by `frames=`
-still rising, or — the run-6 form — the same `World`, a changed `nodes=` and `frames=` still
-rising (run 3's `frames=3649` frozen for 150 s is what "the walk died at the transition" looks
-like). **Failure modes and their signatures:**
+`count` must also be *plausible*: a few dozen live bullets is a barrage, 178 of them with only
+26 velocities is a character class (run 7). **Success across a zone change** = either a
+`projmem world changed` line followed by `frames=` still rising, or — the run-6 form — the same
+`World`, a changed `nodes=` and `frames=` still rising (run 3's `frames=3649` frozen for 150 s
+is what "the walk died at the transition" looks like). **Failure modes and their signatures:**
 
 - `projfind none` with `containers` small → the layer is not a direct field inside
   `World[0..0x1000]`; raise the bound or look at the `objdump world` for a nested scene.
@@ -407,6 +474,14 @@ like). **Failure modes and their signatures:**
 - `state=2` but `count=0` forever with `nodes>0` and no `projvote` → the layer is the wrong
   list, or spawns are not reaching the ring (`spawns=` in the snapshot); `projlearn first new
   node … age=` says whether the announcement was fresh when the node was first seen.
+- `count` in the hundreds (`> 100`) with most records at `vel=0` and a survey `seen` far above
+  the projectile population → the learned class is **characters**, not bullets (run 7: count
+  reached 178, vel at most 26). The learning pass cannot recover inside a zone because it stops
+  once a MethodTable is learned, so re-inject for the next run; the guard is the three-vote bar.
+- `projgate near=0` with `spawns>0` and a large `min` → new nodes never appear where the
+  announcements say they do. Two levers: the announcement's `pos` may be the shooter's position
+  rather than the projectile's (widen the gate or use the angle), or the live bullets are in a
+  different child list — try `listoff=392` (`_dynamicList`) or `listoff=384`.
 - `LEARNED … moved=0` with `watched=<0.75s` → the fallback decided before it could have seen
   movement; that is the run-6 defect, and it should no longer be possible.
 - `LEARNED … moved=0` with `watched≥0.75s`, or `count>0` with `vel NONE … (same=…)` → the
@@ -437,27 +512,28 @@ own `FOUND`. `projmt` is only useful within one process; the layer offsets are b
 
 ## 4. Next, after the live run
 
-1. **Identity, from the dump pair.** A run with `projdump=1` now writes `objdump bullet-first`
-   and `objdump bullet-later` for the same node twenty walks apart. The field that changes
-   *with* the position and is unique per node is the identity the consumer needs ("still the
-   same bullet", "gone from the live set"). Run 6's one-tick dumps rule out `+0x15C` (it is
-   `0x3f3f7a32` on every bullet, and `1.0f` in the 03:4x runs) and nominate `+0xB8/+0xBC`
-   (unit direction), `+0xC0`/`+0xE0` (equal scalars) and `+0xD0` (small monotonic int).
-2. **`DodgeHost` reads `drelayProjMem`** and builds each threat's samples from the observed
+1. **Make the vote gate reach the class that actually moves** (run 7's open question). The
+   `projgate` line answers it; if `near=0` while the survey shows a moving class with 20-40
+   nodes, the live bullets are probably not in `_children` — pin `listoff=392` (`_dynamicList`)
+   for a run and compare its `projgate`/`projvote` coverage with `listoff=8`.
+2. **Identity, from the dump trio.** `bullet-first`/`bullet-later` give stability over 20 walks,
+   `bullet-first`/`bullet-peer` give uniqueness at one tick. Run 7 already nominates `+0xD0`
+   (unique per node across two static-class nodes, constant over 20 walks for the character
+   class); run 6's one-tick dumps show it incrementing per node (1866-1869). The field that
+   survives both tests is the identity the consumer needs. `+0x15C` is refuted for good.
+3. **`DodgeHost` reads `drelayProjMem`** and builds each threat's samples from the observed
    position and velocity, re-anchored every tick — the old adapter's anchor rule, without the
    `ProjDesc` model. The wire ring stays for spawn events and for the learning pass. The read
    side is done (`ProjMemBlock`, `DodgeHost projread`, checked offline); the decision path
-   (`ThreatBook`, still ring-only) is the remaining integration. Matching a live record to its
-   previous sample can start from the pointer (stable within a zone) and switch to the identity
-   field once (1) lands.
-3. **Removal stops being a timer**: a bullet that is no longer in the live set is gone,
+   (`ThreatBook`, still ring-only) is the remaining integration, and it needs (2).
+4. **Removal stops being a timer**: a bullet that is no longer in the live set is gone,
    which retires the ghost class (`HANDOFF §4.4` hypothesis 1) outright.
-4. **Families**: with live positions, a curved or homing bullet is *observed* to curve; the
+5. **Families**: with live positions, a curved or homing bullet is *observed* to curve; the
    velocity estimate lags by one tick but the position never lags. `ProjDesc` (for a
    curvature prediction) becomes an accuracy improvement, not a correctness requirement.
-5. **Ownership**: the live read can carry the node's `HitsPlayer`/`LocalSeedDerived` booleans
+6. **Ownership**: the live read can carry the node's `HitsPlayer`/`LocalSeedDerived` booleans
    once their offsets are derived the same way (a hex dump of a bullet, plus the wire's own
    owner/anchor behaviour, is the input to that derivation).
-6. **The cold-start walk.** A new layer costs one 150-200 ms walk (run 6: `maxus=200024`).
-   Spreading the first walk over a few ticks (like the discovery scan's slices) would remove
-   the only frame the reader can visibly drop.
+7. **The cold-start walk.** A new layer costs one 150-200 ms walk (run 6: `maxus=200024`;
+   run 7: 44.5 ms). Spreading the first walk over a few ticks would remove the only frame the
+   reader can visibly drop.

@@ -124,6 +124,11 @@ Check 'the learned filter is the class that moves, not the static decoy' `
     ($learn -and [int]$learn.Matches[0].Groups[4].Value -ge 3 -and `
              ($learn.Line -match 'of 2 tables')) `
     $(if ($learn) { "moved=$($learn.Matches[0].Groups[4].Value)" } else { '' })
+# Run 7 learned a class from ONE vote on a node that happened to be near a spawn
+# while fifty unrelated nodes moved. A single coincidence may not decide.
+Check 'the movement rule needs three corroborating votes' `
+    ($learn -and [int]$learn.Matches[0].Groups[2].Value -ge 3) `
+    $(if ($learn) { "votes=$($learn.Matches[0].Groups[2].Value)/$($learn.Matches[0].Groups[3].Value)" } else { '' })
 # The survey must name the learned table even when it is not one of the three
 # busiest movers: run 6's log lost it from the line once its nodes were gone.
 $learnedMt = if ($learn) { $learn.Matches[0].Groups[1].Value } else { '' }
@@ -236,8 +241,10 @@ $latet = if (Test-Path -LiteralPath $lateLog) { Get-Content -LiteralPath $lateLo
 Check 'the late-announcement host exits 0' ($lateExit -eq 0) "exit $lateExit"
 $lateVote = $latet | Select-String -Pattern 'projvote .*delay=(0\.[1-9]\d*)' | Select-Object -First 1
 Check 'a node created before its spawn still votes (delayed)' ($null -ne $lateVote) $(if ($lateVote) { $lateVote.Line.Trim() } else { '' })
-$lateLearn = $latet | Select-String -Pattern 'projfind mt=0x[0-9a-f]+ LEARNED from \d+/\d+ votes moved=([3-9]\d*)' | Select-Object -First 1
-Check 'the moving class is still the one learned' ($null -ne $lateLearn) $(if ($lateLearn) { $lateLearn.Line.Trim() } else { '' })
+$lateLearn = $latet | Select-String -Pattern 'projfind mt=0x[0-9a-f]+ LEARNED from \d+/\d+ votes moved=(\d+)' | Select-Object -First 1
+Check 'the moving class is still the one learned' `
+    ($lateLearn -and [int]$lateLearn.Matches[0].Groups[1].Value -ge 3) `
+    $(if ($lateLearn) { $lateLearn.Line.Trim() } else { '' })
 $survey = $latet | Select-String -Pattern 'projmove moved/seen .*learned=0x([0-9a-f]+)' | Select-Object -Last 1
 Check 'the once-a-second survey reports moved/seen per class' ($null -ne $survey) $(if ($survey) { $survey.Line.Trim() } else { '' })
 $mover = $latet | Where-Object { $_ -match 'projmove moved/seen ' -and $_ -match ':(3|[4-9]|\d\d+)/\d+' } | Select-Object -First 1
@@ -271,6 +278,12 @@ $fb = $frt | Select-String -Pattern 'projfind mt=0x([0-9a-f]+) LEARNED from (\d+
 Check 'the vote fallback waits out its observation window before deciding' `
     ($fb -and [double]$fb.Matches[0].Groups[6].Value -ge 0.7 -and [int]$fb.Matches[0].Groups[4].Value -eq 0) `
     $(if ($fb) { "watched=$($fb.Matches[0].Groups[6].Value)s moved=$($fb.Matches[0].Groups[4].Value)" } else { '' })
+# The window's coverage, the line that distinguishes "spawns never came" from "new
+# nodes were never near one" from "votes were cast but too few" (run 7's problem).
+$gate = $frt | Select-String -Pattern 'projgate new=(\d+) near=(\d+) spawns=(\d+) votes=(\d+) min=([0-9.]+)' | Select-Object -Last 1
+Check 'the vote gate reports its coverage while learning' `
+    ($gate -and [int]$gate.Matches[0].Groups[3].Value -gt 0 -and [int]$gate.Matches[0].Groups[2].Value -gt 0) `
+    $(if ($gate) { $gate.Line.Trim() } else { '' })
 
 Write-Host ""
 if ($failed -eq 0) {
