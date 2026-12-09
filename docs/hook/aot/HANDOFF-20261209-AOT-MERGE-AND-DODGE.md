@@ -318,7 +318,9 @@ gap units are the configured ones, only `Move` steers, the preset is real), the 
 (151 frames, 38 `Move`, heading +90 degrees on a head-on spawn, `cmdSteer=0` at the end), and a
 `read` against a block laid out exactly as `StateProbe.cpp` lays it out (position decoded, ring
 header decoded, one spawn becomes one threat, and the decision is
-`Move OverrideUnsafe heading=1.5708`).
+`Move OverrideUnsafe heading=1.5708`). The operator wrapper was exercised the same way:
+`Dodge-Live.ps1 -DryRun` against a synthetic seam decided `Move` on 38 of 51 frames, wrote
+nothing, and wrote its evidence log and per-reason summary.
 
 **What is not proven, and is the next session's job.** A live dodge has not run. The first
 Nexus run is the evidence that the blocks are read correctly in place, that `hookState 1` means

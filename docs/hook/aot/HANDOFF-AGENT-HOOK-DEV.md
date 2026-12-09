@@ -856,7 +856,7 @@ PowerShell re-implementation would have been a second solver that agrees until i
 | **the state seam is read, not re-derived** — `drelayState` and `drelayProjectiles` by the offsets `StateProbe.cpp` pins | `DodgeHost read` against a block built with the C++ layout, one spawn, decides `Move OverrideUnsafe heading=1.5708` |
 | **the spawn ring becomes trajectories** — age-anchored from `ProjRec.qpc`, fan-expanded per `amount`/`angleGap`, straight line at the measured speed, frozen past `--lifetime` | 13 selftest checks; one fan expanded 5 ways |
 | **the live loop is the production loop** — 50 Hz, stale guard, publish/release, release in `finally` and on Ctrl+C | `DodgeHost sim` (in-process synthetic probe): 151 frames, ~38 `Move`, `steerAtEnd=False`, heading +90° |
-| **operator surface** — `hook/tools/agent/Dodge-Live.ps1` (`-Read`, `-DryRun`, `-Stop`, evidence dir + `dodge.log`) | parses under 5.1 **and** 7; `-Read` exits 2 with the "inject first" message |
+| **operator surface** — `hook/tools/agent/Dodge-Live.ps1` (`-Read`, `-DryRun`, `-Stop`, evidence dir + `dodge.log`) | parses under 5.1 **and** 7; a `-DryRun` against a synthetic seam decided `Move` on 38 of 51 frames and wrote nothing |
 
 **The model, stated where it is made.** `ThreatBook.cs` turns one `ProjRec` into `amount`
 straight-line trajectories:
