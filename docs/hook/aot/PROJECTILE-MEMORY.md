@@ -1,16 +1,16 @@
 # PROJECTILE-MEMORY — reading live projectiles from the 5.9.0 client
 
 **Date:** 2026-12-09. **Branch:** `feat/autododge`. **Status:** the reader **works live**, the
-filter does not always. Run `projmem6` (04:34) is the acceptance pass under the second
-learning rule: the pin armed in the first frame, the Projectile MethodTable was learned from
-one 12-vote burst, and **49 live bullets were published, every one with a measured velocity**.
-Run `projmem7` (05:06) then falsified the *third* rule — one vote was enough — by learning a
-class that moves in the pre-spawn phase and published **178 "bullets" of which only 26 ever
-carried a velocity**: a character class, not projectiles. The movement rule now needs three
-corroborating votes, and a `projgate` line reports the vote gate's coverage so the next run
-can say why the real class was never voted for. The earlier acceptance pass, `projmem4` run A
-(03:46), remains the two-zone-change evidence. This page is the design, the algorithm and the
-reading instructions for the next run.
+filter still does not. Run `projmem6` (04:34) learned the right class and published **49 live
+bullets, every one with a measured velocity**. Runs `projmem7` (05:06) and `projmem8` (05:27)
+then each learned a class that moves but is **not projectiles**: the first published 178
+"bullets" of which only 26 ever carried a velocity, and the second learned a class whose first
+node did not move a single byte in 20 walks (`count` ~20, `same=107145`). The vote gate is
+reachable (`projgate new=389 near=15`) but the class that moves most never collects a vote; the
+new `projnear` line prints the nodes around the first announcement windows (class, distance,
+direction) so the next run can choose the matching rule from data instead of guessing. Identity
+is measured: `+0xD0` is unique per node and stable over time. Everything offline is green
+(60 checks).
 
 Read with: [`HANDOFF-20261209-AUTODODGE-LIVE.md`](HANDOFF-20261209-AUTODODGE-LIVE.md) §4 (why
 the wire cannot answer "where is the bullet"), [`DIRECT-CALL.md`](DIRECT-CALL.md) (the
@@ -43,7 +43,7 @@ Nothing is guessed by name: the 5.9.0 image is obfuscated, so `metablob.py find 
 is `ABSENT` and there is no type name to look up. Nothing is guessed by offset either: only
 `World+0x3E8` and the position field are measured facts; everything else is found by a witness.
 
-**What is proven, offline.** `Test-StateProbe.ps1` (59 checks) builds the same object shape in
+**What is proven, offline.** `Test-StateProbe.ps1` (60 checks) builds the same object shape in
 `StateHost --world` and asserts: discovery returns the fabricated offsets exactly
 (`layeroff=0x400`, `listoff=0x18`), the MethodTable is learned from the wire spawns, a moving
 node is published with the correct velocity (8,3 u/s within tolerance), and the discovery
@@ -174,6 +174,13 @@ measured on first sight, so a node created *before* its announcement (the `SH_LA
 ordering) shows up as `near=0` and is still voted by the pending pass; compare it with
 `votes=`, not instead of it.
 
+**The first announcement windows are spelled out.** While learning, the first twelve walks
+that see new nodes within 15 u of a young announcement print
+`projnear spawn=(x,y) ang=A n=K | 0xMT@D dir=(x,y) | …`: the class, distance and unit
+direction (`+0xB8/+0xBC`) of each candidate. Runs 7 and 8 learned a class the gate could reach
+while the class that moved most never voted; the only honest way to pick the next rule is to
+see which class sits where a projectile is announced, and at what distance.
+
 **Which classes move at all** is reported too: once every 2 s the walk surveys the layer and
 prints `projmove moved/seen <mt>:<moved>/<seen> …` for the three busiest MethodTables **plus
 the learned one** (even when it is not in the top three). That line distinguishes "the vote is
@@ -292,7 +299,7 @@ a real detour on a host function with a `World*` argument (`SH_WORLDHOOK=1`, the
 not the frame-anchor fallback), and the detour is then handed a second World object
 (`SH_WORLDSWAP=1`) — the zone change — after which the walk must re-arm and publish a
 measured velocity from the new zone. `SH_FROZEN=1` is the negative control: bullets that
-never move must log `vel=0` plus `projmem vel NONE`. 59 checks, 0 failed.
+never move must log `vel=0` plus `projmem vel NONE`. 60 checks, 0 failed.
 
 ### 3.0.2 The fourth pair (2026-12-09 03:46 and 03:48, both `projmem4`)
 
@@ -431,6 +438,47 @@ Also from this run:
   `bullet-peer` dump added after this run is what proves uniqueness within the learned class at
   one tick; the 20-walk gap alone cannot.
 
+### 3.0.5 The seventh run (2026-12-09 05:27, `projmem8`) — three votes, another wrong class
+
+Run 8 is the run the three-vote rule was for: 123 s, the client already mid-fight when the probe
+attached (8 spawns decoded in the first second), and **29 votes across four tables** in the
+first second. It still learned the wrong class:
+
+```
+projgate new=389 near=15 spawns=2 votes=13 min=0.46
+projvote mt=0x7ff63c3ab1b0 … vote=1 .. 22      (the static spawn-anchor class, moved=0)
+projvote mt=0x7ff63c3b7df0 … vote=5,7          (3 votes)
+projvote mt=0x7ff63c3b0bc0 … vote=6            (3 votes)
+projvote mt=0x7ff63c3b8100 … vote=…            (1 vote)
+projfind mt=0x7ff63c3b7df0 LEARNED from 3/29 votes moved=92 after 27 frames watched=0.34s
+projmem state=2 … count ~20 (max 26) vel ~4 (max 11)
+projmem vel NONE: 181 frames of 10 bullets with no velocity (prevmiss=19 jumps=16 dtzero=26 same=107145)
+```
+
+Three things now point at the *gate*, not at the vote count:
+
+1. **The gate is reachable.** `near=15` of 389 new nodes in the first window — the announcement
+   positions are populated; the ballots simply go to the classes standing there (22 to the
+   static anchor class), while the class that moves most (`0x7ff63c3b0db0`, the run-6
+   projectile class) appears in the survey later at `27-32/34-38` and never votes.
+2. **The learned class is mostly static.** `same=107145` and the identity dump below: the
+   class's first published node did not change one byte over 20 walks.
+3. **The three-vote rule cannot separate "a class with some moving members" from
+   "projectiles".** `moved=92` was enough to win; `same` was not consulted.
+
+The instrumentation this run adds is the answer to (1): `projnear` prints, for the first twelve
+announcement windows, every new node within 15 u with its class, distance and unit direction.
+The next run's job is to read it, not to guess.
+
+**Identity from this run is settled.** The three dumps of the learned class give a clean
+triple: `bullet-first` vs `bullet-later` (same node, 20 walks) — **zero bytes changed**;
+`bullet-first` vs `bullet-peer` (same class, same tick) — differences only in pointers,
+`+0x0CC`, `+0xD0` (347 vs 349), `+0x0F0/+0x0F4`, `+0x124/+0x128` and the position. So `+0xD0`
+is **unique per node and stable over time** (run 7: 515/520/524; run 6: 1866-1869 monotonic),
+and it is the identity key. `+0x124/+0x128` are per-node values that change with the position;
+`+0x0CC` differs inside one class (2 vs 3) and is not an id. `ids=0x3f800000` again — `+0x15C`
+is dead.
+
 ### 3.1 Reading the log
 
 The evidence directory is printed; the log is `<evidence>\state.log`. In order of what a run
@@ -447,6 +495,7 @@ proves:
 | `projlearn first new node=… age=… dist=… tol=… spawns=…` | the first candidate the learning pass ever saw. `age` must be well under 0.35 s; a large `age` means the announcement was stale before the node was first seen |
 | `projvote ...` / `projfind mt=... LEARNED from V/T votes moved=M after F frames watched=Ss (of K tables: …)` | the Projectile MethodTable. The movement rule needs the winner's **V ≥ 3** and `M >= 3`; `moved=0` means the vote fallback decided, and `watched=S` must be ≥ 0.75 s there (a smaller value would mean it decided before it could have seen movement). `delay=` is how old the node was when it voted (a client that predicts creates it first) |
 | `projgate new=N near=M spawns=S votes=V min=D` | while learning, once per survey: new nodes, how many fell inside a young announcement's tolerance, announcements seen, votes cast, smallest new-node-to-spawn distance. `spawns=0` = nothing to correlate; `near=0` with large `min` = the gate never reaches (or the nodes are not where the announcement says); `votes=near` = the pending pass is not converting them |
+| `projnear spawn=(x,y) ang=A n=K \| 0xMT@D dir=(x,y) …` | while learning, the first twelve announcement windows: every new node within 15 u of a young announcement, with its class, distance and unit direction. This is the line that says whether the live bullets are at the muzzle (the gate's tolerance is wrong) or in another child list (`listoff=392`) |
 | `projmove moved/seen <mt>:<moved>/<seen> … (learned=0x…)` | once every 2 s: the three MethodTables with the most moving nodes **plus the learned one**. A class whose `moved` is 0 over many seconds does not move in this list; a learned entry going to `0/N` means the bullets left the list (or the zone changed) |
 | `objdump bullet-first` / `objdump bullet-later` | with `projdump=1`: the first published bullet of a zone and the same node twenty walks later — the pair that separates "changes with the position" from "constant" (`+0xD0`, `+0xB8/+0xBC` candidate fields) |
 | `objdump bullet-peer` | a second node of the learned class — with `bullet-first`, the same-tick pair that proves a candidate is unique per node, not per class |
@@ -478,6 +527,10 @@ is what "the walk died at the transition" looks like). **Failure modes and their
   the projectile population → the learned class is **characters**, not bullets (run 7: count
   reached 178, vel at most 26). The learning pass cannot recover inside a zone because it stops
   once a MethodTable is learned, so re-inject for the next run; the guard is the three-vote bar.
+- `count` in the tens but `same=` enormous (run 8: `same=107145`) and the identity dump showing
+  no change over 20 walks → the learned class is mostly **static props/anchors with a few moving
+  nodes**. Same recovery: re-inject. `projnear` is the line that would have shown a better
+  candidate.
 - `projgate near=0` with `spawns>0` and a large `min` → new nodes never appear where the
   announcements say they do. Two levers: the announcement's `pos` may be the shooter's position
   rather than the projectile's (widen the gate or use the angle), or the live bullets are in a
@@ -512,15 +565,16 @@ own `FOUND`. `projmt` is only useful within one process; the layer offsets are b
 
 ## 4. Next, after the live run
 
-1. **Make the vote gate reach the class that actually moves** (run 7's open question). The
-   `projgate` line answers it; if `near=0` while the survey shows a moving class with 20-40
-   nodes, the live bullets are probably not in `_children` — pin `listoff=392` (`_dynamicList`)
-   for a run and compare its `projgate`/`projvote` coverage with `listoff=8`.
-2. **Identity, from the dump trio.** `bullet-first`/`bullet-later` give stability over 20 walks,
-   `bullet-first`/`bullet-peer` give uniqueness at one tick. Run 7 already nominates `+0xD0`
-   (unique per node across two static-class nodes, constant over 20 walks for the character
-   class); run 6's one-tick dumps show it incrementing per node (1866-1869). The field that
-   survives both tests is the identity the consumer needs. `+0x15C` is refuted for good.
+1. **Read `projnear` and pick the matching rule from it** (runs 7 and 8 both learned a class
+   the gate could reach instead of the one that moves). Three outcomes decide the next change:
+   the moving class **is** in the list at 3-10 u from the announcement (widen the tolerance or
+   match by direction); it is **only** present far out or not at all (the live bullets are in
+   another child list — pin `listoff=392`); or several classes populate the muzzle (the vote
+   needs a geometric test, e.g. distance + the spawn angle, not distance alone).
+2. **Identity is measured**: `+0xD0` is unique per node (347 vs 349 in run 8; 515/520/524 in
+   run 7; monotonic 1866-1869 in run 6) and stable over 20 walks (run 8: the dumped node did
+   not change one byte). It is not published yet — the record's `flags` word is the place for
+   it once the filter is right. `+0x15C` is refuted for good.
 3. **`DodgeHost` reads `drelayProjMem`** and builds each threat's samples from the observed
    position and velocity, re-anchored every tick — the old adapter's anchor rule, without the
    `ProjDesc` model. The wire ring stays for spawn events and for the learning pass. The read

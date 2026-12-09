@@ -204,6 +204,13 @@ new-node-to-spawn distance. It separates "no spawns" (`spawns=0`) from "nodes ar
 announcement" (`near=0`, large `min`) from "votes cast but too few" (`votes=near`), which is
 what run 7 (880 spawns, 3 votes) could not answer.
 
+**The first announcement windows are spelled out.** The first twelve walks that see new nodes
+within 15 u of a young announcement print
+`projnear spawn=(x,y) ang=A n=K | 0xMT@D dir=(x,y) | …`: class, distance and unit direction of
+each candidate. Runs 7 and 8 each learned a class the gate could reach while the class that
+moved most never voted; this line is the data that decides the next matching rule (wider gate,
+direction match, or `listoff=392`).
+
 **The layer offsets are the default.** `layeroff=0x728 listoff=8 listmode=0` has been the
 result of every run on this build, so a run verifies those offsets on its first walk (the
 local player must be an element of the list) and starts armed in one frame; a pin that keeps
@@ -304,7 +311,7 @@ gate that rejected them (`prevmiss`, `jumps`, `dtzero`, `same`).
 ## Offline test
 
 ```powershell
-.\Test-StateProbe.ps1     # 59 checks: framing, parsers (Move/HealthUpdate/Projectiles),
+.\Test-StateProbe.ps1     # 60 checks: framing, parsers (Move/HealthUpdate/Projectiles),
                           # frame band, four-phase scan, Moving-byte offset, slot restore,
                           # and the projectile memory walk against a fabricated world.
 ```

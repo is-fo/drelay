@@ -134,6 +134,13 @@ Check 'the movement rule needs three corroborating votes' `
 $learnedMt = if ($learn) { $learn.Matches[0].Groups[1].Value } else { '' }
 $surveyNamed = $wt | Where-Object { $_ -match '^projmove moved/seen .*\(learned=0x' -and $_ -match ("0x" + $learnedMt + ":") } | Select-Object -First 1
 Check 'the survey names the learned table, not only the busiest movers' ($null -ne $surveyNamed) $(if ($surveyNamed) { $surveyNamed.Trim() } else { '' })
+# Runs 7 and 8 learned classes that sit near spawn points while the class that moves
+# most never collected a vote. The first announcement windows now print the nodes
+# around them (class, distance, direction): the data that picks the matching rule.
+$near = $wt | Select-String -Pattern 'projnear spawn=\([-0-9.]+, *[-0-9.]+\) ang=[-0-9.]+ n=(\d+)' | Select-Object -First 1
+Check 'the spawn window names the nodes around the announcement' `
+    ($near -and [int]$near.Matches[0].Groups[1].Value -gt 0) `
+    $(if ($near) { $near.Line.Trim() } else { '' })
 
 $bul = $wt | Select-String -Pattern 'projmem bullets n=(\d+) first=\(([-0-9.]+),([-0-9.]+)\) vel=\(([-0-9.]+),([-0-9.]+)\)'
 Check 'a live bullet is published with its position' ($null -ne $bul) $(if ($bul) { $bul.Line.Trim() } else { '' })

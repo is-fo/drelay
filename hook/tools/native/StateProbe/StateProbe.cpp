@@ -1545,6 +1545,17 @@ static long long g_pmGateSpawns = 0;
 static long long g_pmGateVotes = 0;
 static float g_pmGateMin = 1.0e9f;
 
+// What the spawn announcements actually sit next to.  Runs 7 and 8 learned a class
+// three votes near a spawn could reach, while the class that moved most in the layer
+// (and in run 6's accepted read) never got a vote.  Guessing which is the projectile
+// class has failed twice; the next run needs the data: for the first few announcement
+// windows, the new nodes within 15 u, with their MethodTable, distance and unit
+// direction (`+0xB8/+0xBC`).  Then "bullets are at the muzzle but 7 u out" and "the
+// bullets are in another list" are distinguishable by reading.
+#define PM_NEAR_LOGS 12
+#define PM_NEAR_MAX  4
+static int  g_pmNearLogs = 0;
+
 // Once-a-second movement survey: which MethodTables in the layer actually move.
 #define PM_SURVEY 1024
 static unsigned long long g_pmSurveyQpc = 0;
@@ -2595,6 +2606,7 @@ static void PmWorldChanged(unsigned long long world)
     g_pmDumpFirstNode = 0;          // one identity dump pair per zone
     g_pmDumpSecond = 0;
     g_pmDumpPeerDone = 0;
+    g_pmNearLogs = 0;               // a new zone gets its own announcement windows
     g_pmVelLogged = 0;
     g_pmVelNoneLogged = 0;
     g_pmVelNoneSince = 0;
@@ -2626,6 +2638,18 @@ static void PmWalk(unsigned long long nowQpc)
     int spawnCount = 0;
     float px = 0.0f;
     float py = 0.0f;
+    // Candidates for `projnear`: new nodes within 15 u of a young announcement.
+    typedef struct
+    {
+        unsigned long long mt;
+        float d;
+        float dirX;
+        float dirY;
+        int hasDir;
+    } PmNear;
+    PmNear cand[PM_NEAR_MAX];
+    int candCount = 0;
+    int candSpawn = -1;
 
     if (!PmLocate(&arr, &count))
     {
@@ -2823,6 +2847,7 @@ static void PmWalk(unsigned long long nowQpc)
                 // smallest distance says whether the gate is merely too tight.
                 int s;
                 int matched = 0;
+                int bestS = -1;
                 float best = 1.0e9f;
                 g_pmGateNew++;
                 for (s = 0; s < spawnCount; s++)
@@ -2835,11 +2860,39 @@ static void PmWalk(unsigned long long nowQpc)
                     dx = x - spawns[s].x;
                     dy = y - spawns[s].y;
                     d = (float)sqrt((double)(dx * dx + dy * dy));
-                    if (d < best) best = d;
+                    if (d < best) { best = d; bestS = s; }
                     if (d <= 1.5f + 8.0f * (float)age) matched = 1;
                 }
                 if (matched) g_pmGateNear++;
                 if (best < g_pmGateMin) g_pmGateMin = best;
+
+                // The first few announcement windows, spelled out: a new node's class,
+                // distance and unit direction, for the run that has to decide where the
+                // live bullets actually are.
+                if (g_pmNearLogs < PM_NEAR_LOGS && bestS >= 0 && best < 15.0f &&
+                    candCount < PM_NEAR_MAX)
+                {
+                    float dx2 = 0.0f;
+                    float dy2 = 0.0f;
+                    float len2;
+                    cand[candCount].mt = mt;
+                    cand[candCount].d = best;
+                    cand[candCount].hasDir = 0;
+                    cand[candCount].dirX = 0.0f;
+                    cand[candCount].dirY = 0.0f;
+                    if (ReadField(node + 0xB8, &dx2, 4) && ReadField(node + 0xBC, &dy2, 4))
+                    {
+                        len2 = dx2 * dx2 + dy2 * dy2;
+                        if (len2 > 0.25f && len2 < 2.25f)
+                        {
+                            cand[candCount].hasDir = 1;
+                            cand[candCount].dirX = dx2;
+                            cand[candCount].dirY = dy2;
+                        }
+                    }
+                    if (candSpawn < 0) candSpawn = bestS;
+                    candCount++;
+                }
 
                 // Hold the node for the pending-vote pass instead of voting here:
                 // the announcement may arrive a few ticks later than the node.
@@ -2893,6 +2946,37 @@ static void PmWalk(unsigned long long nowQpc)
                    g_pmFaults, count, arr);
         }
         return;
+    }
+
+    // The first few announcement windows, spelled out.  One line per window:
+    //   projnear spawn=(x,y) ang=A n=K 0xMT@D dir=(x,y) | ...
+    // This is the evidence that decides whether the live bullets are near the muzzle
+    // (the gate's tolerance is the problem) or in another child list (`listoff=392`).
+    if (candCount > 0 && candSpawn >= 0 && g_pmNearLogs < PM_NEAR_LOGS)
+    {
+        char line[512];
+        char one[112];
+        int k;
+        g_pmNearLogs++;
+        _snprintf_s(line, sizeof line, _TRUNCATE, "projnear spawn=(%.2f,%.2f) ang=%.3f n=%d",
+                    (double)spawns[candSpawn].x, (double)spawns[candSpawn].y,
+                    (double)spawns[candSpawn].angle, candCount);
+        for (k = 0; k < candCount; k++)
+        {
+            if (cand[k].hasDir)
+            {
+                _snprintf_s(one, sizeof one, _TRUNCATE, " | 0x%llx@%.2f dir=(%.2f,%.2f)",
+                            cand[k].mt, (double)cand[k].d,
+                            (double)cand[k].dirX, (double)cand[k].dirY);
+            }
+            else
+            {
+                _snprintf_s(one, sizeof one, _TRUNCATE, " | 0x%llx@%.2f dir=--",
+                            cand[k].mt, (double)cand[k].d);
+            }
+            strcat_s(line, sizeof line, one);
+        }
+        LogFmt("%s\n", line);
     }
 
     // The current node set becomes the previous one for the next frame.
