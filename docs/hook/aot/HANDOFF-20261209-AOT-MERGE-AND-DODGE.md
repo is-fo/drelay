@@ -198,6 +198,16 @@ the focus gate, not the merge.
 
 ## 5. Next task: the first live dodge
 
+> **STATUS — built 2026-12-09, the same day.** The host exists as
+> [`hook/tools/DodgeHost`](../../../hook/tools/DodgeHost) (a C# host that compiles the legacy
+> solver's own source), the operator surface is
+> [`hook/tools/agent/Dodge-Live.ps1`](../../../hook/tools/agent/Dodge-Live.ps1), and
+> `Test-DodgeHost.ps1` is green (13/13 selftest, then 10 harness checks over the synthetic
+> loop and a real-offset read). **No live dodge run has happened.** §5.5 records what shipped
+> and what is still unproven; [`HANDOFF-AGENT-HOOK-DEV.md`](HANDOFF-AGENT-HOOK-DEV.md) §18 is
+> the session record. The design below is kept as written, because it is what the host was
+> built against.
+
 ### 5.1 Data the host has
 
 - `drelayState` (offsets in `Steer-Live.ps1`): `playerX` 56, `playerY` 60, `health` 80,
@@ -250,6 +260,71 @@ interface; the spawn records are already the snapshot it wants.
   Write it in a `finally`.
 - Measure: `ProjHit` count per minute and HP drops from the probe log, before vs after. The
   first dodge is a success if it does not increase hits and does move.
+
+### 5.5 What was built, and what it changes in the design
+
+**The first host is C#, not PowerShell.** §5.3 said to keep it in `hook/tools/agent/` "for the
+same reason the other seams are PowerShell: a crash is a script error". The stronger
+constraint is the instruction to reuse the old decision code: the tuned behaviour is
+`hook/managed/Drelay.Bootstrap/DodgeSolver.cs` (233 KB, with `DodgeSnapshot.cs` and
+`PathPlanner.cs`), and the only way to run *that* code is to compile it. A PowerShell host
+would have been a second solver. So `hook/tools/DodgeHost` compiles the three source files by
+relative path -- the same mechanism `hook/tools/SolverHarness` already uses -- and the
+PowerShell layer is the operator wrapper, which keeps the crash-is-a-script-error property for
+the thing a crash actually kills: the game's process, not the host's.
+
+| piece | what it is |
+|---|---|
+| `hook/tools/DodgeHost/DodgeHost.csproj` | net8 console; compiles `DodgeSnapshot.cs`, `DodgeSolver.cs`, `PathPlanner.cs` -- nothing else from `hook/managed` |
+| `ProbeMemory.cs` | `drelayState` / `drelayProjectiles` by the offsets the DLL pins; the ring cursor, with the dropped-record count |
+| `ThreatBook.cs` | spawn records -> age-anchored, fan-expanded, straight-line `Trajectory`s at the measured speed |
+| `DodgeLoop.cs` | the 50 Hz loop: read, decide, publish `cmdAngle`/`cmdSteer`, release in `finally` and on Ctrl+C |
+| `SyntheticProbe.cs` | `sim`: the production loop against an in-process probe, which is how the publish/release path is checked without a game |
+| `Selftest.cs` | 13 offline checks on the adapter and the real solver |
+| `Test-DodgeHost.ps1` | build + selftest + sim + a real-offset `read` |
+| `hook/tools/agent/Dodge-Live.ps1` | `-Read`, `-DryRun`, `-Stop`; evidence directory and `dodge.log` |
+
+**The sensor model is the one thing this session had to decide.** The wire has no speed, size,
+lifetime or per-family trajectory function (`WIRE-STATE-SPEC.md` §4.1), so a `ProjRec` becomes a
+straight line at a measured average speed, age-anchored on `ProjRec.qpc`, with the per-bullet
+fan angle from `Entity.cs:1879-1890`. Four values that are really properties of `ProjDesc` are
+therefore options with defaults, not constants:
+
+| option | default | where the default comes from |
+|---|---|---|
+| `--speed` | 10.0 u/s | the join's p50 over 34 enemy hits (§3.5) |
+| `--slow-speed` / `--slow-owner` | 4.8 u/s / 1136 | the one slow family in the same join |
+| `--bullet-radius` | 0.16 | the measured 0.41 disc minus the solver's 0.25 player radius |
+| `--lifetime` | 2.0 s | not measured; samples are frozen past it, never extrapolated |
+| `--gap-units` | degree | §2.4's live values; the client's conversion is still open question 2 |
+
+The things the model cannot express, and the host does not pretend to: the nine curved /
+anchored / homing families; the collision map (absent, so the solver's walkability rules degrade
+to "no evidence of a blocker", which is the honest direction); enemy bodies (`Update` 0x01 is
+still undecoded); the AoE telegraph; and own/ally shots, which are not on `0x56` and are
+excluded only by `--ignore-owner` until a local object id is published.
+
+Two host-level decisions worth keeping: **`DodgeAction.Escape` releases rather than escapes**,
+because this probe has no `RequestEscape` channel -- and a synthetic "escape" that is really a
+heading would be worse than the honest stop; and **`Degraded` (a stale snapshot) also releases**,
+because a probe that stopped publishing must not read as a clear frame. Both are counted in the
+log and in the wrapper's per-reason summary, so a run cannot hide them in an aggregate.
+
+**What is proven.** `Test-DodgeHost.ps1` is 23 checks and every one is green: 13 selftest
+(empty = `NoThreat`, stale = `Degraded`, head-on = a safe `Move`, an already-touching threat
+still evaluates, the trajectory is age-anchored and 21 x 30 ms, samples freeze, a 5-bullet
+72-degree fan expands, old spawns expire, the ring cursor wraps and counts drops, the speed and
+gap units are the configured ones, only `Move` steers, the preset is real), the `sim` loop
+(151 frames, 38 `Move`, heading +90 degrees on a head-on spawn, `cmdSteer=0` at the end), and a
+`read` against a block laid out exactly as `StateProbe.cpp` lays it out (position decoded, ring
+header decoded, one spawn becomes one threat, and the decision is
+`Move OverrideUnsafe heading=1.5708`).
+
+**What is not proven, and is the next session's job.** A live dodge has not run. The first
+Nexus run is the evidence that the blocks are read correctly in place, that `hookState 1` means
+the integrator actually applies the heading, and that the release leaves nothing held. Only then
+is the dungeon A/B of §5.4 meaningful. `ProjHit` per minute and HP drops before/after remain the
+judge of the straight-line model.
 
 ## 6. Live-environment facts the next session needs
 

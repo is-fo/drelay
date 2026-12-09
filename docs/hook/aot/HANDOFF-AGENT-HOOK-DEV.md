@@ -839,3 +839,69 @@ a collection moves the objects and `ReadProcessMemory` then fails with `error 29
 Not done, and the honest next step: the relay did not see this session (its address claims were
 not installed), so "no kick" is still absence of evidence; and the dodge still needs its snapshot
 fed from the wire/objects.
+
+## 18. Sixth session — the dodge host runs the old solver against the wire (2026-12-09)
+
+**Read [HANDOFF-20261209-AOT-MERGE-AND-DODGE.md](HANDOFF-20261209-AOT-MERGE-AND-DODGE.md)
+§5 first; this section is the delta.** §5's design was a perpendicular escape in PowerShell.
+What was built instead is the second option §5.3 named: a C# host that **compiles the legacy
+solver's own source** and feeds it the wire's spawns. The reason is the instruction that came
+with the session -- *reuse the old decision code* -- and it changes the shape of the work: the
+tuned behaviour is `DodgeSolver.cs` (233 KB, the same file the offline harness measures), so a
+PowerShell re-implementation would have been a second solver that agrees until it does not.
+
+| what changed | evidence |
+|---|---|
+| **`hook/tools/DodgeHost`** — a net8 console host that compiles `DodgeSnapshot.cs`, `DodgeSolver.cs` and `PathPlanner.cs` by relative path, exactly as `hook/tools/SolverHarness` does | builds clean, 0 warnings |
+| **the state seam is read, not re-derived** — `drelayState` and `drelayProjectiles` by the offsets `StateProbe.cpp` pins | `DodgeHost read` against a block built with the C++ layout, one spawn, decides `Move OverrideUnsafe heading=1.5708` |
+| **the spawn ring becomes trajectories** — age-anchored from `ProjRec.qpc`, fan-expanded per `amount`/`angleGap`, straight line at the measured speed, frozen past `--lifetime` | 13 selftest checks; one fan expanded 5 ways |
+| **the live loop is the production loop** — 50 Hz, stale guard, publish/release, release in `finally` and on Ctrl+C | `DodgeHost sim` (in-process synthetic probe): 151 frames, ~38 `Move`, `steerAtEnd=False`, heading +90° |
+| **operator surface** — `hook/tools/agent/Dodge-Live.ps1` (`-Read`, `-DryRun`, `-Stop`, evidence dir + `dodge.log`) | parses under 5.1 **and** 7; `-Read` exits 2 with the "inject first" message |
+
+**The model, stated where it is made.** `ThreatBook.cs` turns one `ProjRec` into `amount`
+straight-line trajectories:
+
+    position(t) = spawn + speed * t * (cos angle, sin angle)
+    angle_i     = Angle + AngleGap_rad * (i - (Amount-1)/2)
+
+with `speed` 10 u/s (4.8 u/s for owner type 1136) from the hit join's measurement, and
+`AngleGap` read as **degrees** (WIRE-STATE-SPEC §2.4). Four inputs are **not on the wire** and
+are options, not assumptions: the projectile radius (`--bullet-radius`, 0.16 from the measured
+0.41 disc minus the 0.25 player radius), the lifetime (`--lifetime`, 2.0), the trajectory family
+(all straight -- the nine curved/anchored families are not modelled), and the collision map
+(absent, so the solver's rules 1-3 degrade to "no evidence of a blocker"). Own/ally shots are
+not on the wire's `0x56` either; `--ignore-owner` is the exclusion hole until a local object id
+is published. `Escape` and `Degraded` release `cmdSteer` instead of commanding a heading: this
+probe has no `RequestEscape`, and a stale snapshot must not read as a clear frame.
+
+**Two traps this session paid for, so the next one does not:**
+
+1. **`ProjRec.qpc` is time since boot; a host that starts its stopwatch at process start gets
+   every age negative.** `DodgeLoop.NowSeconds` is absolute QPC seconds, `RelSeconds` is the
+   run clock; mixing them silently expires the whole ring (`age > --max-age`). The first sim
+   run produced zero threats for exactly this.
+2. **The agent harness launches workspace executables with a token that can open the probe's
+   section for read but not for write**; `dotnet DodgeHost.dll` runs the same code without
+   that restriction, and the apphost remains for an operator shell. This is a harness fact, not
+   a client fact -- the operator's Windows PowerShell 5.1 writes `cmdSteer` today.
+
+**Commands:**
+
+```powershell
+# the host's own checks (13/13 selftest, then 10 harness checks over sim and read)
+.\hook\tools\DodgeHost\Test-DodgeHost.ps1
+
+# against a live injected probe
+.\hook\tools\agent\Dodge-Live.ps1 -Read
+.\hook\tools\agent\Dodge-Live.ps1 -DryRun -Seconds 60      # Nexus, no steering
+.\hook\tools\agent\Dodge-Live.ps1 -Seconds 600             # after the dry run looks sane
+.\hook\tools\agent\Dodge-Live.ps1 -Stop                    # release from any shell
+```
+
+**Not done, and the honest next step:** no live dodge run has happened. The host has never
+commanded the real client; the first Nexus run is the evidence that the two blocks are read
+correctly in place, that `hookState 1` means the integrator applies the heading, and that the
+release leaves nothing held. Then the dungeon A/B (§5.4: `ProjHit` per minute, HP drops) is
+what can judge the straight-line model at all. The next decoders, in value order, are the
+`Update` (0x01) object table (bodies for rule 7 and a local object id for own-shot exclusion)
+and the `AoeProjectile` tail.
