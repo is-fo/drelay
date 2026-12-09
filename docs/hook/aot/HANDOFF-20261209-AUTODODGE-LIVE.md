@@ -1,5 +1,50 @@
 # HANDOFF 2026-12-09 — the first live dodge, and the projectile-position question
 
+> **Update (same day, later session):** the immediate work order in §0 (items 1–3; §4.5 A–C) is
+> implemented and offline-tested — `ProjHit` is published from the DLL into `drelayHits`, the
+> host prunes the bullets it names and logs predicted-vs-actual, `--dump-threats` and
+> `--speed-table` exist, and `hit_join.py`/`hit_angle.py` run from the probe log alone. See
+> [`HANDOFF-20261209-HITS-DUMP-AND-SPEEDS.md`](HANDOFF-20261209-HITS-DUMP-AND-SPEEDS.md). The
+> hypotheses and the next-run plan here are otherwise current.
+>
+> **Update (projectile memory):** the reader landed on this branch
+> ([`HANDOFF-20261209-PROJECTILE-MEMORY.md`](HANDOFF-20261209-PROJECTILE-MEMORY.md)) and the host
+> now consumes it: `DodgeHost live --source auto` uses `drelayProjMem`'s observed position and
+> measured velocity as soon as the walk is armed, and re-anchors every tick. The wire model
+> stays as the fallback while learning. `Start-DodgeRun.ps1` writes `projmem=1`; the operator
+> run is unchanged apart from that. See
+> [`HANDOFF-20261209-PROJMEM-CONSUMER.md`](HANDOFF-20261209-PROJMEM-CONSUMER.md) and
+> [`HANDOFF-20261209-DODGE-ALGORITHM-PORT.md`](HANDOFF-20261209-DODGE-ALGORITHM-PORT.md).
+>
+> **Update (path model — reverted at the 2026-12-10 merge).** The local session fed the solver a
+> local all-walkable grid and a forward goal, which turns `PathPlanner` on so its spacetime
+> danger field can route around a projectile. That work is **not** in the merged build: the
+> merged tree is the remote branch's decision path, which leaves `Grid = default`, so the
+> solver's wall rules and the planner are inert (the client's own collision is the only wall
+> handling). The remote handoff names the real collision grid as open work item 2. If the
+> memory-sensor dodge again looks "kind of working" without the old movement quality, the local
+> grid feed is the first thing to re-examine — it is preserved on
+> `backup/wip-projfilter-20261210`.
+>
+> **Update (own-shot filter — reverted at the 2026-12-10 merge).** The local session tried to
+> make the memory walk stop publishing the player's own projectiles. The first cut assumed the
+> `HitsPlayer`/`PlayerOwned` pair sat at `BaseSize - 96`; on the next live run that byte was a
+> zero field, the "never both true" test passed on `(0,0)`, and the walk withheld **every**
+> bullet for 71 s (`threats=0`, `count=0 vel=0 own=+2000/s` in
+> `hook/obj/native/dodge-20261209-174756`). A discovery-based redesign was written but never
+> proved live, so the merge reverted the filter: every record of the learned class is
+> published and treated as hostile (`HitsPlayer = true`, the safe over-approximation), exactly
+> as `ProjMemThreats.cs` documents. The redesign and its evidence stay on
+> `backup/wip-projfilter-20261210`; `PROJECTILE-MEMORY`'s handoff §2.6 has the diagnosis. The
+> test suite kept only the negative-control fake: an object with no boolean run must still
+> publish its bullets (`SH_NOOWNER=1`).
+>
+> **Update (merge, 2026-12-10).** `feat/autododge` was merged onto the remote tip
+> (`062a0f0`): the remote decision path won everywhere, and the local **diagnostics** were kept
+> on top of it — the `ProjHit` (0x66) ring (`drelayHits`), the `hit` log line and
+> `--dump-threats`, and `--speed-table` (wire model only). See
+> [`HANDOFF-20261209-HITS-DUMP-AND-SPEEDS.md`](HANDOFF-20261209-HITS-DUMP-AND-SPEEDS.md).
+
 **Written:** 2026-12-09, after the first two live runs of the autododge host.
 **Audience:** the next session, picking this up on another machine. Work on branch
 `feat/autododge`; `master` is left at the pre-session state (`aca756b`).
@@ -92,6 +137,8 @@ The immediate work order:
   | `hook/obj/native/dodgerun-dodge-20261209-014128` | run 1 probe log (`state.log`) |
   | `hook/obj/native/dodge-20261209-014924` | run 2 decisions: 40 s, 457 `Move`, HP 698→624→698, Nexus → dungeon at t≈35 s |
   | `hook/obj/native/dodgerun-dodge-20261209-014831` | run 2 probe log (910 spawns, 0 rejected) |
+  | `hook/obj/native/dodge-20261209-174756` | **the 17:47 regression run: 3 593 decision frames, 0 `Move`, `threats=0` throughout — the own-shot filter discarded every threat (`count=0 vel=0`)** |
+  | `hook/obj/native/dodgerun-dodge-20261209-174633` | the same run's probe log: `owner filter: hits=0x548 owned=0x54a`, then `own=` climbing ~2 000/s with `count=0` |
 
 ---
 

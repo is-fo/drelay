@@ -17,8 +17,16 @@ joining 34 live hits against a dungeon capture):
 `PlayerProj == false` is an enemy projectile hitting the local player; that is
 the only class this tool keeps.
 
+Two sources of hits:
+
+    --relay <relay-*.log>   the relay's C->S hex lines (id=0x66 ProjHit), parsed here
+    (no --relay)            the probe's own `hit` lines, written when the probe runs
+                            with hitlog=1.  They carry pid/oid/playerproj already,
+                            so the join needs no relay at all.
+
 Usage:
     python hit_join.py --probe <state.log> --relay <relay-*.log> [--json out.jsonl]
+    python hit_join.py --probe <state.log> [--json out.jsonl]     # hitlog=1 logs
 """
 
 from __future__ import annotations
@@ -38,6 +46,13 @@ SPAWN = re.compile(
 HIT = re.compile(
     r'\[(?P<sess>[\w-]+#\d+) C->S\] (?P<time>\d\d:\d\d:\d\d\.\d+) len=\d+ '
     r'id=0x66 ProjHit\s+(?P<hex>[0-9A-Fa-f]+)')
+
+# The probe's own durable line (StateProbe.cpp, hitlog=1).  Its `player=` is the
+# client's last Move at the hit instant, so a probe-only run can also measure the
+# model's angle (hit_angle.py does exactly that).
+PROBE_HIT = re.compile(
+    r'^hit t=(\d\d):(\d\d):(\d\d)\.(\d\d\d) pid=(-?\d+) oid=(-?\d+) playerproj=(\d) '
+    r'player=\(([-0-9.]+),([-0-9.]+)\)')
 
 
 class Overrun(Exception):
@@ -109,10 +124,25 @@ def parse_hits(path: Path, min_tsec: float) -> list[dict]:
     return out
 
 
+def parse_probe_hits(path: Path) -> list[dict]:
+    """The probe's own hit lines: already decoded, no relay and no varint walk needed."""
+    out = []
+    for line in path.open(encoding='utf-8', errors='replace'):
+        m = PROBE_HIT.match(line)
+        if not m:
+            continue
+        t = f'{m.group(1)}:{m.group(2)}:{m.group(3)}.{m.group(4)}'
+        out.append(dict(sess='probe', t=t, tsec=secs(t), pid=int(m.group(5)),
+                        oid=int(m.group(6)), playerproj=m.group(7) == '1',
+                        px=float(m.group(8)), py=float(m.group(9))))
+    return out
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--probe', type=Path, required=True, help='probe state.log with spawn lines')
-    ap.add_argument('--relay', type=Path, required=True, help='relay-*.log with ProjHit lines')
+    ap.add_argument('--relay', type=Path, default=None,
+                    help='relay-*.log with ProjHit lines; omit to use the probe log\'s own hit lines')
     ap.add_argument('--max-flight', type=float, default=5.0, help='longest plausible flight, seconds')
     ap.add_argument('--json', type=Path, default=None, help='write each matched hit as JSONL')
     args = ap.parse_args()
@@ -121,7 +151,13 @@ def main() -> int:
     if not spawns:
         print('no spawn lines: was the probe built with spawnlog=1?', file=sys.stderr)
         return 2
-    hits = parse_hits(args.relay, spawns[0]['tsec'] - 5.0)
+    if args.relay:
+        hits = parse_hits(args.relay, spawns[0]['tsec'] - 5.0)
+    else:
+        hits = parse_probe_hits(args.probe)
+        if not hits:
+            print('no ProjHit lines: pass --relay, or run the probe with hitlog=1', file=sys.stderr)
+            return 2
     if not hits:
         print('no ProjHit lines in the probe window', file=sys.stderr)
         return 2
@@ -134,15 +170,16 @@ def main() -> int:
     for h in hits:
         if h['playerproj'] is not False:
             continue
-        cand = by_start.get(h['pid'])
+        # A projectile id can be reused; the spawn that produced this hit is the newest one
+        # whose range contains the id and which existed before the hit.
+        cand = by_start.get(h['pid'], [])
         if not cand:
-            for s in spawns:
-                if s['start'] <= h['pid'] < s['start'] + s['amount']:
-                    cand = [s]
-                    break
+            cand = [s for s in spawns
+                    if s['start'] <= h['pid'] < s['start'] + s['amount']]
+        cand = [s for s in cand if s['tsec'] <= h['tsec']]
         if not cand:
             continue
-        s = sorted(cand, key=lambda c: c['tsec'])[-1]
+        s = max(cand, key=lambda c: c['tsec'])
         dt = h['tsec'] - s['tsec']
         if dt <= 0.02 or dt > args.max_flight:
             continue

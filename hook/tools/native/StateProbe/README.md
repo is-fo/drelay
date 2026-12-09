@@ -105,6 +105,7 @@ fallback writes every one it found; the count is published as `steerCopies`.
 | `steer`, `steerangle`, `steerseconds` | one-shot steering validation |
 | `steerkey`, `steerspeed`, `movespeedoffset` | held key (discovery/watch), speed to write, MoveSpeed offset (only used when the layout was confirmed) |
 | `spawnlog` | write one line per accepted spawn and the reason for each rejected 0x56 frame (default 0; the operator script sets 1) |
+| `hitlog` | write one `hit` line per accepted `ProjHit` (0x66) and the reason for each rejected one (default 0; the operator script sets 1) |
 | `focusguard` | discovery/watch only: take the game's own window back when it is not foreground (default 1). Live `cmdSteer` no longer needs it |
 | `hook`, `hookrva` | detour the movement integrator (default `hook=0`, `hookrva=0x45b350` on 5.9.0) so live steering can write `GameInput` with no key |
 | `sceneoff`, `inputoff`, `angleoff`, `movingoff`, `speedoff`, `playeroff`, `posxoff` | the measured `World → GameScene → GameInput`/`Player` layout the hook reads (5.9.0 defaults) |
@@ -154,6 +155,19 @@ The other half of a capture is the hit: `ProjHit` (0x66, client→server) names 
 `ProjectileId`, which is the spawn's `StartId + bulletIndex`. The committed joiner
 [`../hit_join.py`](../hit_join.py) matches the two and reports flight time, distance and
 average speed — the first calibrated projectile-speed input the wire can give.
+
+`ProjHit` is decoded **in the DLL** and published to a fourth shared block, `drelayHits`, as
+a ring of 256 hit records `{qpc, projectileId, objectId, playerProj}` (header 48 bytes). The
+field order is `WIRE-STATE-SPEC.md` §2.7 (`Time` varint → `ProjectileId` → `ObjectId` →
+`PlayerProj` bool), and a frame is accepted only when the walk consumes the payload exactly —
+a trailing byte is `hit REJECT why=trailing` and publishes nothing. The record is the wire's
+only *removal* evidence: `DodgeHost` prunes the wire model's bullet it names and measures its
+own prediction at that instant. `hitlog=1` writes one durable
+`hit t=HH:MM:SS.mmm pid=... oid=... playerproj=... player=(x,y)` line per hit and adds
+`hits frames=... hits=... rejected=...` to the periodic summary; `PlayerProj=0` is an enemy
+shot that hit the local player, `PlayerProj=1` is the player's own shot hitting something.
+`Test-StateProbe.ps1` pins one real 5.9.0 capture frame (pid 123671, oid 454238, `PlayerProj`
+false) through the synthetic host.
 
 ## Projectile memory walk (`projmem=1`) — live positions, not predictions
 

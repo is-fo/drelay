@@ -190,6 +190,56 @@ static volatile float  g_lastProjAngle = 0.0f;
 static int g_logSpawns = 0;
 
 // ---------------------------------------------------------------------------
+//  Projectile hits.  `ProjHit` (0x66) is client->server: the client resolved a
+//  hit for projectile `ProjectileId` (`StartId + bulletIndex`) on object
+//  `ObjectId`; `PlayerProj` says whose projectile it was.  It is the only
+//  removal evidence on the wire -- the trajectory is never updated or retracted
+//  anywhere else -- so the wire model prunes the threat the hit names, and the
+//  player position at the hit turns the host's predicted position into a
+//  measured error.  Field order from WIRE-STATE-SPEC.md section 2.7 (derived
+//  from GmHit.Read, confirmed by joining 34 live hits to their spawns):
+//
+//      Time varint -> ProjectileId varint -> ObjectId varint -> PlayerProj bool
+//
+//  A third mapping, for the same reason as the spawn ring: a host consumes hits
+//  as an event queue and must not walk a state struct to find them.
+// ---------------------------------------------------------------------------
+#define HIT_RECORDS 256
+typedef struct
+{
+    unsigned long long qpc;
+    int projectileId;
+    int objectId;
+    int playerProj;
+    int reserved;              // keeps the record 24 bytes; read by hosts
+} HitRec;
+
+typedef struct
+{
+    unsigned int magic, version, pid, pad;
+    volatile long long head;       // number of records ever written
+    volatile long long count;      // hit records published
+    volatile long long frames;     // 0x66 frames that walked exactly
+    volatile long long rejected;   // 0x66 frames that did not
+    HitRec rec[HIT_RECORDS];
+} HitShared;
+
+#define HIT_NAME  "drelayHits"
+#define HIT_MAGIC 0x44524854u      // "DRHT"
+static_assert(sizeof(HitRec) == 24, "HitRec layout is read by hosts; see ProbeMemory.cs");
+static_assert(offsetof(HitShared, head) == 16, "HitShared header is 48 bytes");
+static_assert(sizeof(HitShared) == 48 + 24 * HIT_RECORDS, "HitShared header is 48 bytes");
+static HitShared* g_hit = NULL;
+static HANDLE      g_hitMap = NULL;
+static volatile LONG64 g_hitFrames = 0;
+static volatile LONG64 g_hitCount = 0;
+static volatile LONG64 g_hitRejected = 0;
+static volatile int    g_lastHitPid = 0;
+static volatile int    g_lastHitOid = 0;
+static volatile int    g_lastHitPlayerProj = 0;
+static int g_logHits = 0;
+
+// ---------------------------------------------------------------------------
 //  State.
 // ---------------------------------------------------------------------------
 static volatile LONG   g_running = 0;
@@ -806,6 +856,79 @@ static void PushProjectile(const ProjRec* rec)
     }
 }
 
+static void RejectHitFrame(const char* why, const unsigned char* payload, unsigned int plen)
+{
+    (void)payload;
+    InterlockedIncrement64(&g_hitRejected);
+    if (g_hit) InterlockedIncrement64(&g_hit->rejected);
+    if (g_logHits) LogFmt("hit REJECT why=%s len=%u\n", why, plen);
+}
+
+static void PushHit(const HitRec* rec)
+{
+    HitShared* s = g_hit;
+    long long i;
+    if (!s) return;
+    i = s->head;
+    memcpy(&s->rec[i % HIT_RECORDS], rec, sizeof(HitRec));   // one producer: under g_wireLock
+    InterlockedIncrement64(&s->head);
+    InterlockedIncrement64(&s->count);
+    InterlockedIncrement64(&g_hitCount);
+    g_lastHitPid = rec->projectileId;
+    g_lastHitOid = rec->objectId;
+    g_lastHitPlayerProj = rec->playerProj;
+    if (g_logHits)
+    {
+        SYSTEMTIME st;
+        GetLocalTime(&st);
+        LogFmt("hit t=%02d:%02d:%02d.%03d pid=%d oid=%d playerproj=%d player=(%.3f,%.3f)\n",
+               (int)st.wHour, (int)st.wMinute, (int)st.wSecond, (int)st.wMilliseconds,
+               rec->projectileId, rec->objectId, rec->playerProj,
+               (double)g_playerX, (double)g_playerY);
+    }
+}
+
+// Parse one `ProjHit` payload (starts at the 2-byte packet id).  `Time` is read
+// because it is part of the walk, but the published age anchor is the receive
+// QPC: the client's own clock and the probe's clock are not the same epoch, and
+// the host already anchors spawns on qpc.
+static void ParseProjHit(const unsigned char* payload, unsigned int plen)
+{
+    ProjReader r;
+    HitRec h;
+    LONG time, pid, oid;
+    int playerProj;
+    LARGE_INTEGER q;
+
+    r.p = payload + 2;
+    r.end = payload + plen;
+    r.ok = 1;
+    time = PrVarint(&r);
+    pid = PrVarint(&r);
+    oid = PrVarint(&r);
+    playerProj = PrBool(&r);
+    (void)time;
+    if (!r.ok || pid < 0 || oid < 0)
+    {
+        RejectHitFrame("walk", payload, plen);
+        return;
+    }
+    if (r.p != r.end)
+    {
+        RejectHitFrame("trailing", payload, plen);
+        return;
+    }
+    QueryPerformanceCounter(&q);
+    memset(&h, 0, sizeof h);
+    h.qpc = (unsigned long long)q.QuadPart;
+    h.projectileId = pid;
+    h.objectId = oid;
+    h.playerProj = playerProj;
+    PushHit(&h);
+    InterlockedIncrement64(&g_hitFrames);
+    if (g_hit) InterlockedIncrement64(&g_hit->frames);
+}
+
 // Parse one `Projectiles` payload (starts at the 2-byte packet id).  Accept the
 // frame only when the walk consumes it exactly and the aoe tail is empty: an
 // AoeProjectile with bomb data cannot be walked yet, and a half-decoded tail
@@ -905,6 +1028,11 @@ static void OnFrame(const char* dir, const unsigned char* frame, unsigned int le
     else if (_stricmp(dir, "R") == 0 && id == 0x56)
     {
         ParseProjectiles(payload, len - 4);
+    }
+    else if (_stricmp(dir, "S") == 0 && id == 0x66)
+    {
+        // ProjHit is client->server: the client resolved a hit for a projectile.
+        ParseProjHit(payload, len - 4);
     }
 }
 
@@ -1189,6 +1317,9 @@ static void Snapshot(double elapsed, double interval)
     LogFmt("projectiles frames=%lld spawns=%lld rejected=%lld last=(%.2f,%.2f) angle=%.3f\n",
            (long long)g_projFrames, (long long)g_projCount, (long long)g_projRejected,
            (double)g_lastProjX, (double)g_lastProjY, (double)g_lastProjAngle);
+    LogFmt("hits frames=%lld hits=%lld rejected=%lld last pid=%d oid=%d playerproj=%d\n",
+           (long long)g_hitFrames, (long long)g_hitCount, (long long)g_hitRejected,
+           g_lastHitPid, g_lastHitOid, g_lastHitPlayerProj);
     LogFmt("discover state=%ld moveangle=0x%llx moving=0x%llx candidates=%ld "
            "steer state=%ld writes=%lld copies=%ld focus=%ld held=%ld angle=%.5f\n",
            (long)g_discoverState, g_moveAngleAddr, g_movingAddr,
@@ -5074,7 +5205,7 @@ static DWORD WINAPI WriterThread(LPVOID param)
                 "  pid=%lu base=0x%llx clock=%.0f Hz\n"
                 "  frame=0x%llx frame2=0x%llx fnsize=%llu capture=%d dump=%d hexbytes=%u\n"
                 "  anchors: qpc=%s send=%s recv=%s wsasend=%s wsarecv=%s\n"
-                "  discover=%d steer=%d steerangle=%.5f steerseconds=%.1f watch=%d watchms=%llu live=%d focusguard=%d spawnlog=%d\n"
+                "  discover=%d steer=%d steerangle=%.5f steerseconds=%.1f watch=%d watchms=%llu live=%d focusguard=%d spawnlog=%d hitlog=%d\n"
                 "  window=%.1fs limit=%llus\n\n",
                 (unsigned long)GetCurrentProcessId(), g_base, g_qpf,
                 g_frameRva, g_frameRva2, g_frameFnSize, g_captureWire, g_dumpWire,
@@ -5086,7 +5217,7 @@ static DWORD WINAPI WriterThread(LPVOID param)
                 g_anchors[A_WSARECV].slot ? "yes" : "NO",
                 g_wantDiscover, g_wantSteer, g_steerAngle, g_steerSeconds,
                 g_wantWatch, g_watchMs,
-                g_wantLive, g_focusGuard, g_logSpawns,
+                g_wantLive, g_focusGuard, g_logSpawns, g_logHits,
                 (double)g_windowMs / 1000.0, g_seconds);
     Log(header);
 
@@ -5304,6 +5435,7 @@ static void Start(void)
     g_discoverDelayMs = CfgU64(ini, "discoverdelayms", "DRELAY_STATE_DISCOVERDELAYMS", 3000);
     g_focusGuard      = (int)CfgU64(ini, "focusguard", "DRELAY_STATE_FOCUSGUARD", 1);
     g_logSpawns       = (int)CfgU64(ini, "spawnlog", "DRELAY_STATE_SPAWNLOG", 0);
+    g_logHits         = (int)CfgU64(ini, "hitlog", "DRELAY_STATE_HITLOG", 0);
     // The live projectile read (projmem).  `layeroff`/`listoff`/`listmode` pin a
     // discovery result so a later run skips the scan; `worldaddr` is the offline
     // host's seam for a fabricated object graph.
@@ -5415,6 +5547,19 @@ static void Start(void)
         g_pm->state = 0;
     }
 
+    // The hit ring is a fourth mapping, the ProjHit sibling of the spawn ring: the
+    // wire's only removal evidence, published as an event queue for the same reason.
+    g_hitMap = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0,
+                                  (DWORD)sizeof(HitShared), HIT_NAME);
+    if (g_hitMap) g_hit = (HitShared*)MapViewOfFile(g_hitMap, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+    if (g_hit)
+    {
+        ZeroMemory(g_hit, sizeof(HitShared));
+        g_hit->magic = HIT_MAGIC;
+        g_hit->version = 1;
+        g_hit->pid = (unsigned int)GetCurrentProcessId();
+    }
+
     RegisterSelfTid();
     AddVectoredExceptionHandler(1, ProbeVeh);
 
@@ -5461,6 +5606,8 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
         if (g_projMap) { CloseHandle(g_projMap); g_projMap = NULL; }
         if (g_pm) { UnmapViewOfFile(g_pm); g_pm = NULL; }
         if (g_pmMap) { CloseHandle(g_pmMap); g_pmMap = NULL; }
+        if (g_hit) { UnmapViewOfFile(g_hit); g_hit = NULL; }
+        if (g_hitMap) { CloseHandle(g_hitMap); g_hitMap = NULL; }
     }
     return TRUE;
 }

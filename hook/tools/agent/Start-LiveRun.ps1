@@ -55,6 +55,7 @@ hookrva=0x45b350
 steerkey=$SteerKey
 focusguard=1
 spawnlog=1
+hitlog=1
 projmem=1
 projfind=1
 projdump=1

@@ -236,6 +236,14 @@ re-derived here and is not needed for a first dodge (ally effects cannot hit the
 (`World.cs:10989-10994`) — which is why it exists at all. `PlayerLaser` (272) / `PlayerSweep` (278)
 are the client's own casts and carry no additional world state.
 
+**The probe now publishes `ProjHit` live (2026-12-09).** `StateProbe.cpp` walks the 0x66 payload
+on the send hook with the field order above and publishes each hit to `drelayHits` (256 × 24-byte
+records: receive `qpc`, `ProjectileId`, `ObjectId`, `PlayerProj`), plus a durable `hit` log line
+when `hitlog=1`. `DodgeHost` prunes the bullet the id names and logs its predicted position at
+the hit against the player's position from the `Move` stream. The offline walk is pinned to a
+real capture frame in `Test-StateProbe.ps1`, and `hit_join.py`/`hit_angle.py` accept the probe's
+own `hit` lines, so the join no longer needs a relay log.
+
 ---
 
 **The spawn→hit join, measured 2026-12-09.** `hook/tools/native/hit_join.py` reads a

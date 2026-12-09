@@ -1,11 +1,17 @@
 # Dodge-Live.ps1 -- start the autododge host against an injected DrelayState probe.
 #
 # WHAT THIS IS.  `hook/tools/DodgeHost` is the decision host: it reads the probe's
-# `drelayState` (player position) and `drelayProjectiles` (spawns), runs the legacy
-# `DodgeSolver` -- compiled from `hook/managed/Drelay.Bootstrap/DodgeSolver.cs`, the same
-# source the offline harness tests -- and writes `cmdAngle`/`cmdSteer`.  The probe applies
-# the heading inside the client's own movement integrator: no key is synthesised, and the
-# game does not need the foreground.
+# `drelayState` (player position), `drelayProjMem` (live projectile positions + measured
+# velocities) and `drelayProjectiles`/`drelayHits` (the wire fallback and the hit evidence),
+# runs the legacy `DodgeSolver` -- compiled from
+# `hook/managed/Drelay.Bootstrap/DodgeSolver.cs`, the same source the offline harness tests
+# -- and writes `cmdAngle`/`cmdSteer`.  The probe applies the heading inside the client's own
+# movement integrator: no key is synthesised, and the game does not need the foreground.
+#
+# THE SOURCE.  `-Source auto` (default) uses the live memory set as soon as the walk is
+# armed, and the wire's spawn model until then.  `-Source mem` never falls back (it refuses
+# to start without `projmem=1`); `-Source ring` forces the old model.  The host's own flag
+# is `--source`; `--sensor` is not a thing on this build.
 #
 # BEFORE IT STARTS, THE PROBE MUST BE CAPTURING.  It needs `live=1`, `hook=1` and `capture=1`
 # in `bin\drelay-state.ini`; `Start-LiveRun.ps1` writes all three.  `-Read` shows whether they
@@ -43,7 +49,12 @@ param(
     [double] $PlayerRadius = 0.25,
     [double] $BulletRadius = 0.16,
     [double] $MaxAge = 2.0,
+    [int] $MaxThreats = 0,
     [int[]] $IgnoreOwner = @(),
+    [string] $SpeedTable = '',
+    [ValidateSet('auto', 'mem', 'ring')]
+    [string] $Source = 'auto',
+    [switch] $DumpThreats,
     [switch] $Read,
     [switch] $Stop,
     [switch] $Quiet
@@ -126,15 +137,20 @@ $hostArgs = @(
     '--player-radius', (& $num $PlayerRadius),
     '--bullet-radius', (& $num $BulletRadius),
     '--max-age', (& $num $MaxAge),
+    '--source', $Source,
     '--log', $log
 )
 if ($DryRun) { $hostArgs += '--dry-run' }
 if ($Quiet) { $hostArgs += '--quiet' }
+if ($DumpThreats) { $hostArgs += '--dump-threats' }
+if ($SpeedTable) { $hostArgs += @('--speed-table', $SpeedTable) }
+if ($MaxThreats -gt 0) { $hostArgs += @('--max-threats', "$MaxThreats") }
 foreach ($owner in $IgnoreOwner) { $hostArgs += @('--ignore-owner', "$owner") }
 
 Write-Host ""
 Write-Host "autododge host"
 Write-Host "  preset     : $Preset"
+Write-Host "  source     : $Source"
 Write-Host "  dry run    : $([bool]$DryRun)"
 Write-Host "  seconds    : $Seconds"
 Write-Host "  evidence   : $evidence"

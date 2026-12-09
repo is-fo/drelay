@@ -23,6 +23,14 @@ and ProjHit lines; the relay `events-*.jsonl` is not enough (the hex is in `rela
     python hit_angle.py --probe hook\\obj\\native\\hits-20261209-003744\\state.log ^
                         --relay proxy\\work\\logs\\relay-20261208-022116-600.log
 
+With `hitlog=1` the probe also writes its own `hit` line carrying the player position at the
+hit, so the same test runs from the probe log alone:
+
+    python hit_angle.py --probe hook\\obj\\native\\dodgerun-...\\state.log
+
+`--speeds-out speeds.json` writes the per-owner-type median speed in the exact shape
+`DodgeHost --speed-table` reads, so a capture turns into a calibrated run in one step.
+
 What it cannot see: a projectile that never hit the player, any curved family whose path is
 not the straight ray, and a hit whose Move sample is more than 250 ms away.  It also cannot
 tell a dead projectile from a live one -- that is the ghost problem, not a model error.
@@ -35,6 +43,7 @@ import bisect
 import json
 import math
 import re
+import statistics
 import struct
 import sys
 from collections import defaultdict
@@ -52,6 +61,11 @@ HIT = re.compile(
 MOVE = re.compile(
     r'\[(?P<sess>[\w-]+#\d+) C->S\] (?P<time>\d\d:\d\d:\d\d\.\d+) len=\d+ '
     r'id=0x4[aA] Move\s+(?P<hex>[0-9A-Fa-f]+)')
+
+# The probe's own durable hit line (StateProbe.cpp, hitlog=1), player position included.
+PROBE_HIT = re.compile(
+    r'^hit t=(\d\d):(\d\d):(\d\d)\.(\d\d\d) pid=(-?\d+) oid=(-?\d+) playerproj=(\d) '
+    r'player=\(([-0-9.]+),([-0-9.]+)\)')
 
 
 def secs(t: str) -> float:
@@ -120,6 +134,19 @@ def parse_relay(path: Path):
     return moves, hits
 
 
+def parse_probe_hits(path: Path) -> list[dict]:
+    out = []
+    for line in path.open(encoding='utf-8', errors='replace'):
+        m = PROBE_HIT.match(line)
+        if not m:
+            continue
+        t = f'{m.group(1)}:{m.group(2)}:{m.group(3)}.{m.group(4)}'
+        out.append(dict(sess='probe', t=t, tsec=secs(t), pid=int(m.group(5)),
+                        oid=int(m.group(6)), playerproj=m.group(7) == '1',
+                        px=float(m.group(8)), py=float(m.group(9))))
+    return out
+
+
 def player_at(moves, sess: str, t: float, tolerance: float = 0.25):
     arr = moves.get(sess)
     if not arr:
@@ -143,26 +170,28 @@ def join(spawns, moves, hits, max_flight: float):
     for h in hits:
         if h['playerproj'] is not False:
             continue
-        cand = by_start.get(h['pid'])
-        if cand:
-            s = sorted(cand, key=lambda c: c['tsec'])[-1]
-            bullet = 0
-        else:
-            s = None
-            for sp in spawns:
-                if sp['start'] <= h['pid'] < sp['start'] + sp['amount']:
-                    s = sp
-                    break
-            if not s:
-                continue
-            bullet = h['pid'] - s['start']
+        # A projectile id can be reused; the spawn that produced this hit is the newest one
+        # whose range contains the id *and* which existed before the hit.  Taking the first
+        # match (or a later spawn) mis-joins reused ids and shows up as an impossible speed.
+        cand = by_start.get(h['pid'], [])
+        if not cand:
+            cand = [sp for sp in spawns
+                    if sp['start'] <= h['pid'] < sp['start'] + sp['amount']]
+        cand = [sp for sp in cand if sp['tsec'] <= h['tsec']]
+        if not cand:
+            continue
+        s = max(cand, key=lambda c: c['tsec'])
+        bullet = h['pid'] - s['start']
         dt = h['tsec'] - s['tsec']
         if dt <= 0.02 or dt > max_flight:
             continue
-        p = player_at(moves, h['sess'], h['tsec'])
-        if not p:
-            continue
-        _, hx, hy = p
+        if h.get('px') is not None:
+            hx, hy = h['px'], h['py']
+        else:
+            p = player_at(moves, h['sess'], h['tsec'])
+            if not p:
+                continue
+            _, hx, hy = p
         # The model under test: straight line, gap in degrees, fan centred on `angle`.
         angle = s['angle'] + math.radians(s['gap']) * (bullet - (s['amount'] - 1) / 2.0)
         bearing = math.atan2(hy - s['y'], hx - s['x'])
@@ -190,16 +219,25 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--probe', type=Path, required=True, help='probe state.log with spawn lines')
-    ap.add_argument('--relay', type=Path, required=True, help='relay-*.log with Move and ProjHit hex')
+    ap.add_argument('--relay', type=Path, default=None,
+                    help='relay-*.log with Move and ProjHit hex; omit to use the probe log\'s hits')
     ap.add_argument('--max-flight', type=float, default=3.0)
     ap.add_argument('--json', type=Path, default=None)
+    ap.add_argument('--speeds-out', type=Path, default=None,
+                    help='write the per-owner-type median speed as a --speed-table JSON')
     args = ap.parse_args()
 
     spawns = parse_spawns(args.probe)
     if not spawns:
         print('no spawn lines: was the probe run with spawnlog=1?', file=sys.stderr)
         return 2
-    moves, hits = parse_relay(args.relay)
+    if args.relay:
+        moves, hits = parse_relay(args.relay)
+    else:
+        moves, hits = {}, parse_probe_hits(args.probe)
+        if not hits:
+            print('no ProjHit lines: pass --relay, or run the probe with hitlog=1', file=sys.stderr)
+            return 2
     if not hits:
         print('no ProjHit lines in the relay log', file=sys.stderr)
         return 2
@@ -209,8 +247,8 @@ def main() -> int:
     print(f'spawns={len(spawns)}  ProjHits={len(hits)}  enemy-hits={enemy_hits}  '
           f'joined-with-position={len(rows)}')
     if not rows:
-        print('nothing joined: the relay must cover the probe window and carry Move lines',
-              file=sys.stderr)
+        print('nothing joined: the hits must fall inside the spawn window '
+              '(and a relay run needs its Move lines)', file=sys.stderr)
         return 1
 
     for label, subset in (('all', rows),
@@ -237,6 +275,14 @@ def main() -> int:
         gaps = sorted({round(r['spawn']['gap'], 1) for r in rs})
         print(f'    type={otype:6d} n={len(rs):2d} amount={amounts} gap={gaps} '
               f'speed p50={speeds[1]:5.1f} |angle| p50={errs[1]:5.2f} perp p50={perps[1]:5.2f}')
+
+    if args.speeds_out:
+        # Exactly the shape DodgeHost's --speed-table reads: owner type -> u/s.
+        table = {str(otype): round(statistics.median([r['speed'] for r in rs]), 2)
+                 for otype, rs in by_type.items()}
+        args.speeds_out.write_text(json.dumps(table, indent=2, sort_keys=True) + '\n',
+                                   encoding='utf-8')
+        print(f'  wrote {args.speeds_out} ({len(table)} owner types)')
 
     if args.json:
         with args.json.open('w', encoding='utf-8') as f:

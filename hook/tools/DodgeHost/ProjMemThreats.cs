@@ -51,6 +51,12 @@ namespace Drelay.DodgeHost
     {
         private readonly List<Candidate> _candidates = new List<Candidate>();
         private readonly List<Trajectory> _pool = new List<Trajectory>();
+        private readonly List<Candidate> _info = new List<Candidate>();
+
+        /// <summary>The admitted candidates, parallel to the last <see cref="Fill"/>
+        /// (`--dump-threats`): same order as `DodgeSnapshot.Threats`, after cull, cap and
+        /// the reachability test.</summary>
+        public IReadOnlyList<Candidate> Info => _info;
 
         /// <summary>Threats published (one per live record, after cull and cap).</summary>
         public long Filled;
@@ -105,6 +111,7 @@ namespace Drelay.DodgeHost
         {
             into.Threats.Clear();
             _candidates.Clear();
+            _info.Clear();
             FrozenLast = 0;
 
             if (snap == null)
@@ -178,6 +185,7 @@ namespace Drelay.DodgeHost
                     continue;
                 }
                 into.Threats.Add(t);
+                _info.Add(c);
             }
 
             Filled += into.Threats.Count;

@@ -75,6 +75,9 @@ if (-not $NoLaunch) {
     # the memory walk the moment it is armed and only falls back to the wire ring before
     # that. Without this line there is no `drelayProjMem`, every frame reads `src=ring`, and
     # the run would prove nothing about the live bullets (HANDOFF-20261209-PROJMEM-CONSUMER).
+    # `hitlog=1` writes the durable `hit` line (ProjHit 0x66): the wire's only removal
+    # evidence, and the measurement the hit report reads.  It is separate from `spawnlog`
+    # because hits are rare and worth keeping even when the spawn lines are not wanted.
     $ini = @"
 log=$probeLog
 frameriva=0x2c60e5
@@ -90,6 +93,7 @@ hookrva=0x45b350
 steerkey=$SteerKey
 focusguard=1
 spawnlog=1
+hitlog=1
 projmem=1
 projfind=1
 "@

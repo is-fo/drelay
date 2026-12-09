@@ -28,6 +28,7 @@
 //      of remembered.
 
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
@@ -50,6 +51,7 @@ namespace Drelay.DodgeHost
 
         private IStateChannel _state;
         private ISpawnChannel _ring;
+        private IHitChannel _hits;
         private ProjMemBlock _projmem;
         private ProjMemSnapshot _projSnap;
         private string _projError;
@@ -61,6 +63,7 @@ namespace Drelay.DodgeHost
         private volatile bool _stop;
         private bool _ownsState;
         private bool _ownsRing;
+        private bool _ownsHits;
         private bool _ownsProjmem;
 
         private long _frames;
@@ -73,6 +76,9 @@ namespace Drelay.DodgeHost
         private long _threatFrames;
         private long _memFrames;
         private long _ringFrames;
+        private long _hitsSeen;
+        private long _hitsMatched;
+        private long _hitsOwn;
         private double _lastSummarySeconds;
         private readonly Liveness _liveness = new Liveness();
 
@@ -270,7 +276,7 @@ namespace Drelay.DodgeHost
                 Console.WriteLine("  wire frames  send {0}  recv {1}   (monotonic; the liveness counters)", st.SendFrames, st.RecvFrames);
                 Console.WriteLine("  player       ({0:N3}, {1:N3})", st.PlayerX, st.PlayerY);
                 Console.WriteLine("  moveSeq      {0}", st.MoveSeq);
-                Console.WriteLine("  health       {0}/{1}", st.Health, st.MaxHealth);
+                Console.WriteLine("  health       {0}/{1}", HealthOf(st), st.MaxHealth < 0 ? 0 : st.MaxHealth);
                 Console.WriteLine("  hookState    {0}   (1 = the movement integrator is hooked)", st.HookState);
                 Console.WriteLine("  hookHits     {0}", st.HookHits);
                 Console.WriteLine("  driveWrites  {0}", st.DriveWrites);
@@ -295,6 +301,17 @@ namespace Drelay.DodgeHost
                         _ring.Pid, _ring.Head, _ring.Spawns, _ring.Frames, _ring.Rejected);
                 }
 
+                if (_hits == null)
+                {
+                    Console.WriteLine("hits          NOT FOUND (rebuild the probe: ProjHit 0x66)");
+                }
+                else
+                {
+                    Console.WriteLine("hits");
+                    Console.WriteLine("  pid {0}  head {1}  hits {2}  frames {3}  rejected {4}",
+                        _hits.Pid, _hits.Head, _hits.Hits, _hits.Frames, _hits.Rejected);
+                }
+
                 if (!st.Valid)
                 {
                     return 4;
@@ -307,8 +324,13 @@ namespace Drelay.DodgeHost
                 {
                     _book.Prime(Math.Max(0, _ring.Head - ProjectileRing.Capacity));
                     _book.Ingest(_ring, Stopwatch.Frequency, _options);
-                    _book.Expire(now, _options);
                 }
+                if (_hits != null)
+                {
+                    _book.PrimeHits(Math.Max(0, _hits.Head - HitRing.Capacity));
+                    ResolveHits(st, echo: true);
+                }
+                if (_ring != null) _book.Expire(now, _options);
 
                 RefreshProjMem();
                 PrintProjMem();
@@ -319,6 +341,7 @@ namespace Drelay.DodgeHost
                 PrintThreats();
                 PrintDecisionHeader();
                 PrintDecision(0, d, RelSeconds);
+                DumpThreats(d);
                 return 0;
             }
             finally
@@ -342,6 +365,10 @@ namespace Drelay.DodgeHost
             // replays at most the two seconds the ring still holds, not the run before it.
             long head = _ring == null ? 0 : _ring.Head;
             _book.Prime(Math.Max(0, head - ProjectileRing.Capacity));
+            if (_hits != null)
+            {
+                _book.PrimeHits(Math.Max(0, _hits.Head - HitRing.Capacity));
+            }
             RefreshProjMem();
             _liveness.Prime(start, first.MoveSeq, first.SendFrames, first.RecvFrames,
                 _projSnap != null ? _projSnap.Frames : 0);
@@ -394,8 +421,12 @@ namespace Drelay.DodgeHost
                 if (_ring != null)
                 {
                     _book.Ingest(_ring, Stopwatch.Frequency, _options);
-                    _book.Expire(now, _options);
                 }
+                if (_hits != null)
+                {
+                    ResolveHits(st, echo: false);
+                }
+                if (_ring != null) _book.Expire(now, _options);
                 BuildSnapshot(st, now, dt, stale, px, py);
                 if (_snapshot.Threats.Count > 0) _threatFrames++;
                 DodgeDecision decision = _solver.Decide(_snapshot);
@@ -405,6 +436,7 @@ namespace Drelay.DodgeHost
                 _frames++;
                 Count(decision);
                 WriteDecision(decision, st, stale);
+                DumpThreats(decision);
 
                 if (!_options.Quiet && now - _lastSummarySeconds >= 1.0)
                 {
@@ -515,7 +547,7 @@ namespace Drelay.DodgeHost
             p.X = px;
             p.Y = py;
             p.Radius = (float)_options.PlayerRadius;
-            p.Health = st.Health;
+            p.Health = HealthOf(st);
             // THE MEASURED SPEED, NOT THE CONFIGURED ONE. `--speed` is only the estimate the
             // solver uses until the first measured step (`PlayerMotion.NominalSpeed`); the
             // budget it spends is the speed the character was seen to have.
@@ -530,7 +562,7 @@ namespace Drelay.DodgeHost
             p.IntentRadians = Normalize(st.InputAngle - (float)_options.Rotation);
             p.CourseRadians = _motion.CourseRadians;
             p.CourseValid = _motion.CourseValid;
-            p.Dead = st.Health == 0;  // the wire's health is the honest death gate; a dead player cannot steer
+            p.Dead = HealthOf(st) == 0;  // the wire's health is the honest death gate; a dead player cannot steer
             p.SafeWorld = false;
             _snapshot.Player = p;
 
@@ -738,7 +770,7 @@ namespace Drelay.DodgeHost
             _log.Write(" pos=");
             _log.Write(_livePos ? "L" : "W");
             _log.Write(" hp=");
-            _log.Write(st.Health.ToString(CultureInfo.InvariantCulture));
+            _log.Write(HealthOf(st).ToString(CultureInfo.InvariantCulture));
             _log.Write(" spd=");
             _log.Write(_motion.Speed.ToString("0.00", CultureInfo.InvariantCulture));
             _log.Write(" course=");
@@ -756,9 +788,9 @@ namespace Drelay.DodgeHost
         {
             string line = string.Format(
                 CultureInfo.InvariantCulture,
-                "dodge {0,7:0.0}s threats={1,2} {2,-8} {3,-18} heading={4,7:0.0}deg hp={5,4} frames={6} moves={7} stand={8} escape={9} degraded={10} src={11} zone={12} frozen={13} spd={16:0.0} intent={17} course={18} pos={19} ({14:0.00},{15:0.00})",
+                "dodge {0,7:0.0}s threats={1,2} {2,-8} {3,-18} heading={4,7:0.0}deg hp={5,4} frames={6} moves={7} stand={8} escape={9} degraded={10} src={11} zone={12} frozen={13} spd={16:0.0} intent={17} course={18} pos={19} hits={20}/{21}/{22} ({14:0.00},{15:0.00})",
                 RelSeconds, _snapshot.Threats.Count, d.Action, d.Reason,
-                d.HeadingRadians * (180.0 / Math.PI), st.Health, _frames, _moves, _stands,
+                d.HeadingRadians * (180.0 / Math.PI), HealthOf(st), _frames, _moves, _stands,
                 _escapes, _degraded,
                 _source == "M" ? "mem" : (_source == "R" ? "ring" : "none"),
                 _projSnap != null ? _projSnap.Zone : 0,
@@ -767,7 +799,8 @@ namespace Drelay.DodgeHost
                 _motion.Speed,
                 _snapshot.Player.IntentValid ? (_snapshot.Player.IntentRadians * (180.0 / Math.PI)).ToString("0.0", CultureInfo.InvariantCulture) : "-",
                 _snapshot.Player.CourseValid ? (_snapshot.Player.CourseRadians * (180.0 / Math.PI)).ToString("0.0", CultureInfo.InvariantCulture) : "-",
-                _livePos ? "live" : "wire");
+                _livePos ? "live" : "wire",
+                _hitsMatched, _hitsSeen, _hitsOwn);
             Console.WriteLine(line);
         }
 
@@ -801,6 +834,177 @@ namespace Drelay.DodgeHost
                 "  frame={0} t={1:0.000} {2} {3} heading={4:0.0000} scale={5:0.00} admiss={6} eval={7} dur={8:0.000} clear={9:0.000} held={10}",
                 frame, now, d.Action, d.Reason, d.HeadingRadians, d.SpeedScale,
                 d.AdmissibleCount, d.EvaluatedCount, d.DurabilitySeconds, d.Clearance, d.Held);
+        }
+
+        /// <summary>
+        /// The wire's health is a signed varint, and the probe publishes it unchanged.  A
+        /// client that has not received a health update yet reports a negative value (measured:
+        /// -11 at the start of the first dungeon run, logged as 4294967285), so a negative is
+        /// "unknown" and must not read as a living player with four billion HP.
+        /// </summary>
+        internal static int HealthOf(SharedState st)
+        {
+            return st.Health < 0 ? 0 : st.Health;
+        }
+
+        /// <summary>
+        /// Resolves the hit ring's new records: prunes the bullets the wire says hit, and logs
+        /// the host's predicted position against the player's at that instant.  Runs before
+        /// expiry so a hit can still be placed against the spawn that produced it.
+        /// </summary>
+        private void ResolveHits(SharedState st, bool echo)
+        {
+            if (_hits == null) return;
+            _book.IngestHits(_hits, Stopwatch.Frequency);
+            IReadOnlyList<HitRec> hits = _book.NewHits;
+            for (int i = 0; i < hits.Count; i++)
+            {
+                HitRec hit = hits[i];
+                ThreatBook.HitReport report;
+                bool matched = _book.TryDescribeHit(hit, st.PlayerX, st.PlayerY, _options, out report);
+                // `playerproj=1` is the local player's own projectile hitting something.  It has
+                // no enemy spawn to join (the client-local ids start at 0), so counting it as an
+                // unmatched model measurement would hide the real ones: measured 27 of 55 hits
+                // in the first dungeon run.
+                bool own = hit.PlayerProj != 0;
+                if (own) _hitsOwn++;
+                else
+                {
+                    _hitsSeen++;
+                    if (matched) _hitsMatched++;
+                }
+                string line = FormatHit(hit, report, matched);
+                if (echo) Console.WriteLine(line);
+                if (_log != null)
+                {
+                    _log.Write(line);
+                    _log.Write('\n');
+                    _logLines++;
+                }
+            }
+            if (hits.Count > 0 && _log != null) _log.Flush();
+        }
+
+        /// <summary>
+        /// One `hit` line.  It is a shape the report reads, so it stays flat: `matched=0` names a
+        /// hit whose spawn had already aged out (a real measurement of how long the book should
+        /// keep spawns), `own=1` is the local player's own shot, and `far=1` marks gap > 1 u.
+        /// </summary>
+        private string FormatHit(HitRec hit, ThreatBook.HitReport r, bool matched)
+        {
+            if (hit.PlayerProj != 0)
+            {
+                return string.Format(
+                    CultureInfo.InvariantCulture,
+                    "hit t={0:0.000} pid={1} oid={2} playerproj=1 own=1 player=({3:0.000},{4:0.000})",
+                    RelSeconds, hit.ProjectileId, hit.ObjectId, r.PlayerX, r.PlayerY);
+            }
+            if (!matched)
+            {
+                return string.Format(
+                    CultureInfo.InvariantCulture,
+                    "hit t={0:0.000} pid={1} oid={2} playerproj=0 matched=0 player=({3:0.000},{4:0.000})",
+                    RelSeconds, hit.ProjectileId, hit.ObjectId, r.PlayerX, r.PlayerY);
+            }
+            return string.Format(
+                CultureInfo.InvariantCulture,
+                "hit t={0:0.000} pid={1} oid={2} playerproj=0 matched=1 owner={3} type={4} " +
+                "start={5} idx={6} bullet={7}/{8} age={9:0.000} speed={10:0.0#} " +
+                "pred=({11:0.000},{12:0.000}) player=({13:0.000},{14:0.000}) gap={15:0.000}{16}",
+                RelSeconds, hit.ProjectileId, hit.ObjectId,
+                r.OwnerId, r.OwnerType, r.StartId, r.Index, r.Bullet, r.Amount,
+                r.Age, r.Speed, r.PredX, r.PredY, r.PlayerX, r.PlayerY, r.Gap,
+                r.Gap > 1.0f ? " far=1" : "");
+        }
+
+        /// <summary>
+        /// `--dump-threats`: one line per threat per decision, so a run can be replayed
+        /// afterwards against what the operator saw.  `min` is the closest the sampled path
+        /// comes to the player, `heading` is the decision this frame actually took.  The wire
+        /// sensor's per-threat facts (`owner`, `type`, `start`, `bullet`, `age`) are filled from
+        /// `ThreatBook.Info`; the memory sensor's (`ser`, `vel`) from `ProjMemThreats.Info`.
+        /// </summary>
+        private void DumpThreats(DodgeDecision decision)
+        {
+            if (!_options.DumpThreats) return;
+            TextWriter w = _log != null ? (TextWriter)_log : Console.Out;
+            bool memory = _source == "M";
+            IReadOnlyList<ThreatBook.ThreatInfo> wire = memory ? null : _book.Info;
+            IReadOnlyList<ProjMemThreats.Candidate> live = memory ? _live.Info : null;
+            int n = _snapshot.Threats.Count;
+            for (int i = 0; i < n; i++)
+            {
+                Trajectory t = _snapshot.Threats[i];
+                float px = _snapshot.Player.X;
+                float py = _snapshot.Player.Y;
+                float min2 = float.MaxValue;
+                for (int s = 0; s < t.Count; s++)
+                {
+                    float dx = t.Xs[s] - px;
+                    float dy = t.Ys[s] - py;
+                    float d2 = (dx * dx) + (dy * dy);
+                    if (d2 < min2) min2 = d2;
+                }
+                float lx = t.LiveX - px;
+                float ly = t.LiveY - py;
+                float toPlayer = (float)Math.Sqrt((lx * lx) + (ly * ly));
+                float min = min2 == float.MaxValue ? toPlayer : (float)Math.Sqrt(min2);
+
+                w.Write("threat frame=");
+                w.Write(_frames.ToString(CultureInfo.InvariantCulture));
+                w.Write(" t=");
+                w.Write(RelSeconds.ToString("0.000", CultureInfo.InvariantCulture));
+                w.Write(" key=0x");
+                w.Write(t.Key.ToString("X", CultureInfo.InvariantCulture));
+                if (memory)
+                {
+                    ProjMemThreats.Candidate c = (live != null && i < live.Count) ? live[i] : default(ProjMemThreats.Candidate);
+                    w.Write(" ser=0x");
+                    w.Write(((uint)c.Serial).ToString("X8", CultureInfo.InvariantCulture));
+                    w.Write(" vel=(");
+                    w.Write(c.Vx.ToString("0.000", CultureInfo.InvariantCulture));
+                    w.Write(',');
+                    w.Write(c.Vy.ToString("0.000", CultureInfo.InvariantCulture));
+                    w.Write(')');
+                }
+                else
+                {
+                    ThreatBook.ThreatInfo info = (wire != null && i < wire.Count) ? wire[i] : default(ThreatBook.ThreatInfo);
+                    w.Write(" owner=");
+                    w.Write(info.OwnerId.ToString(CultureInfo.InvariantCulture));
+                    w.Write(" type=");
+                    w.Write(info.OwnerType.ToString(CultureInfo.InvariantCulture));
+                    w.Write(" start=");
+                    w.Write(info.StartId.ToString(CultureInfo.InvariantCulture));
+                    w.Write(" idx=");
+                    w.Write(info.Index.ToString(CultureInfo.InvariantCulture));
+                    w.Write(" bullet=");
+                    w.Write(info.Bullet.ToString(CultureInfo.InvariantCulture));
+                    w.Write('/');
+                    w.Write(info.Amount.ToString(CultureInfo.InvariantCulture));
+                    w.Write(" age=");
+                    w.Write(info.Age.ToString("0.000", CultureInfo.InvariantCulture));
+                }
+                w.Write(" live=(");
+                w.Write(t.LiveX.ToString("0.000", CultureInfo.InvariantCulture));
+                w.Write(',');
+                w.Write(t.LiveY.ToString("0.000", CultureInfo.InvariantCulture));
+                w.Write(") toPlayer=");
+                w.Write(toPlayer.ToString("0.000", CultureInfo.InvariantCulture));
+                w.Write(" min=");
+                w.Write(min.ToString("0.000", CultureInfo.InvariantCulture));
+                w.Write(" hitsPlayer=");
+                w.Write(t.HitsPlayer ? "1" : "0");
+                w.Write(" projable=");
+                w.Write(t.Projectable ? "1" : "0");
+                w.Write(" heading=");
+                w.Write(decision.HeadingRadians.ToString("0.0000", CultureInfo.InvariantCulture));
+                w.Write(" src=");
+                w.Write(memory ? "mem" : "wire");
+                w.Write('\n');
+                _logLines++;
+            }
+            if (_log != null) _log.Flush();
         }
 
         private bool Open(bool requireRing = true, bool writable = true)
@@ -859,6 +1063,33 @@ namespace Drelay.DodgeHost
                 }
             }
 
+            try
+            {
+                _hits = HitRing.Open();
+                _ownsHits = true;
+                if (_hits.Magic != HitRing.MagicValue)
+                {
+                    Console.Error.WriteLine(
+                        "drelayHits magic is 0x{0:X8}, not DRHT; the ring is not the probe's",
+                        _hits.Magic);
+                    ((HitRing)_hits).Dispose();
+                    _hits = null;
+                    _ownsHits = false;
+                }
+            }
+            catch (Exception ex)
+            {
+                // A probe built before `ProjHit` existed has no hit ring.  That is not fatal:
+                // the removal path degrades to expiry and the run says so once.
+                _hits = null;
+                if (!_options.Quiet)
+                {
+                    Console.Error.WriteLine(
+                        "no drelayHits block ({0}); hits will not prune the wire model " +
+                        "(rebuild the probe for ProjHit 0x66)", ex.Message);
+                }
+            }
+
             if (!string.IsNullOrEmpty(_options.LogPath))
             {
                 try
@@ -902,6 +1133,8 @@ namespace Drelay.DodgeHost
             }
             if (_ring != null && _ownsRing) { ((ProjectileRing)_ring).Dispose(); }
             _ring = null;
+            if (_hits != null && _ownsHits) { ((HitRing)_hits).Dispose(); }
+            _hits = null;
             if (_projmem != null && _ownsProjmem) { _projmem.Dispose(); }
             _projmem = null;
             _projSnap = null;

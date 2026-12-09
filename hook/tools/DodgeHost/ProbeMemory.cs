@@ -7,7 +7,7 @@
 // read, not a compile error -- which is why the numbers are named constants here rather
 // than buried in expressions.
 //
-// The three blocks:
+// The four blocks:
 //
 //   drelayState        the live state seam: player position, health, the command cells
 //                      `cmdAngle` (188) / `cmdSteer` (192), and the actuator's own
@@ -15,6 +15,10 @@
 //   drelayProjectiles  a ring of `Projectiles` (0x56) spawn records: header 48 bytes,
 //                      then 256 records of 80 bytes.  `head` is the total ever written,
 //                      so a consumer keeps a cursor and reads the new entries.
+//   drelayHits         a ring of `ProjHit` (0x66) records: header 48 bytes, then 256
+//                      records of 24 bytes.  The wire's only *removal* evidence, used by
+//                      the wire model (`--source ring`) to prune a bullet it already
+//                      retired and to measure its own prediction at the hit instant.
 //   drelayProjMem      a live snapshot of the client's own projectile objects: header
 //                      128 bytes, then `count` records of 24 bytes.  Doubly written
 //                      under an odd/even `seq`.  This is the *positions*, which the
@@ -45,8 +49,14 @@ namespace Drelay.DodgeHost
         public float PlayerX;
         public float PlayerY;
         public uint MoveSeq;
-        public uint Health;
-        public uint MaxHealth;
+        /// <summary>
+        /// The wire's health is a *signed* varint (GmHealthUpdate), and the probe publishes it
+        /// unchanged: a client that has not received an update yet reports a negative value
+        /// (measured: -11 on the first dungeon run, logged as 4294967285 when this was uint).
+        /// So it is read as int, and every use clamps a negative to 0 (`DodgeLoop.HealthOf`).
+        /// </summary>
+        public int Health;
+        public int MaxHealth;
         public float CmdAngle;
         public int CmdSteer;
         public int HookState;
@@ -100,6 +110,22 @@ namespace Drelay.DodgeHost
         public double SpawnSeconds;
     }
 
+    /// <summary>One `HitRec` from the hit ring, in the DLL's field order.</summary>
+    public struct HitRec
+    {
+        public long Qpc;
+        public int ProjectileId;
+        public int ObjectId;
+
+        /// <summary>`Projectile.PlayerOwned`: 1 when the local player fired the shot.  An
+        /// own-projectile hit can never join an enemy spawn (client-local ids start at 0),
+        /// so it is counted separately instead of as an unmatched model measurement.</summary>
+        public int PlayerProj;
+
+        /// <summary>The QPC value above, converted to seconds once at ingest.</summary>
+        public double HitSeconds;
+    }
+
     /// <summary>The state seam, abstracted so the offline `sim` mode can drive the same loop.</summary>
     public interface IStateChannel
     {
@@ -121,6 +147,18 @@ namespace Drelay.DodgeHost
         long Frames { get; }
         long Rejected { get; }
         bool TryRead(long sequence, out SpawnRec rec);
+    }
+
+    /// <summary>The hit ring, abstracted for the same reason.</summary>
+    public interface IHitChannel
+    {
+        uint Magic { get; }
+        uint Pid { get; }
+        long Head { get; }
+        long Hits { get; }
+        long Frames { get; }
+        long Rejected { get; }
+        bool TryRead(long sequence, out HitRec rec);
     }
 
     /// <summary>`drelayState`, opened by name and read by offset.</summary>
@@ -219,8 +257,8 @@ namespace Drelay.DodgeHost
             s.PlayerX = ReadF32(_view, OffPlayerX);
             s.PlayerY = ReadF32(_view, OffPlayerY);
             s.MoveSeq = _view.ReadUInt32(OffMoveSeq);
-            s.Health = _view.ReadUInt32(OffHealth);
-            s.MaxHealth = _view.ReadUInt32(OffMaxHealth);
+            s.Health = _view.ReadInt32(OffHealth);
+            s.MaxHealth = _view.ReadInt32(OffMaxHealth);
             s.CmdAngle = ReadF32(_view, OffCmdAngle);
             s.CmdSteer = _view.ReadInt32(OffCmdSteer);
             s.HookState = _view.ReadInt32(OffHookState);
@@ -372,6 +410,95 @@ namespace Drelay.DodgeHost
             rec.Amount = _view.ReadByte(o + 74);
             rec.TextureIndex = _view.ReadByte(o + 75);
             rec.SpriteIndex = _view.ReadByte(o + 76);
+            return true;
+        }
+
+        public void Dispose()
+        {
+            if (_view != null) { _view.Dispose(); _view = null; }
+            if (_map != null) { _map.Dispose(); _map = null; }
+        }
+    }
+
+    /// <summary>`drelayHits`, the hit ring: one record per `ProjHit` (0x66) frame.</summary>
+    public sealed class HitRing : IDisposable, IHitChannel
+    {
+        public const string Name = "drelayHits";
+        public const uint MagicValue = 0x44524854u;   // "DRHT"
+        public const int HeaderBytes = 48;
+        public const int RecordBytes = 24;
+        public const int Capacity = 256;
+
+        private const int OffMagic = 0;
+        private const int OffPid = 8;
+        private const int OffHead = 16;
+        private const int OffHits = 24;
+        private const int OffFrames = 32;
+        private const int OffRejected = 40;
+
+        private MemoryMappedFile _map;
+        private MemoryMappedViewAccessor _view;
+
+        private HitRing(MemoryMappedFile map, MemoryMappedViewAccessor view)
+        {
+            _map = map;
+            _view = view;
+        }
+
+        public static HitRing Open()
+        {
+            string attempts = "";
+            foreach (MemoryMappedFileRights rights in new[]
+                     {
+                         MemoryMappedFileRights.ReadWrite,
+                         MemoryMappedFileRights.FullControl,
+                         MemoryMappedFileRights.Read,
+                     })
+            {
+                try
+                {
+                    MemoryMappedFile map = MemoryMappedFile.OpenExisting(Name, rights);
+                    try
+                    {
+                        MemoryMappedViewAccessor view = rights == MemoryMappedFileRights.Read
+                            ? map.CreateViewAccessor(0, 0, MemoryMappedFileAccess.Read)
+                            : map.CreateViewAccessor();
+                        return new HitRing(map, view);
+                    }
+                    catch
+                    {
+                        map.Dispose();
+                        throw;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    attempts += " [" + rights + ": " + ex.GetType().Name + "]";
+                }
+            }
+            throw new UnauthorizedAccessException("drelayHits could not be opened." + attempts);
+        }
+
+        public uint Magic => _view.ReadUInt32(OffMagic);
+        public uint Pid => _view.ReadUInt32(OffPid);
+        public long Head => _view.ReadInt64(OffHead);
+        public long Hits => _view.ReadInt64(OffHits);
+        public long Frames => _view.ReadInt64(OffFrames);
+        public long Rejected => _view.ReadInt64(OffRejected);
+
+        /// <summary>Reads record `sequence` (a value the ring's `head` has already passed).</summary>
+        public bool TryRead(long sequence, out HitRec rec)
+        {
+            rec = default(HitRec);
+            if (sequence < 0) return false;
+            int index = (int)(sequence % Capacity);
+            long o = HeaderBytes + (long)index * RecordBytes;
+            if (o + RecordBytes > _view.Capacity) return false;
+
+            rec.Qpc = _view.ReadInt64(o + 0);
+            rec.ProjectileId = _view.ReadInt32(o + 8);
+            rec.ObjectId = _view.ReadInt32(o + 12);
+            rec.PlayerProj = _view.ReadInt32(o + 16);
             return true;
         }
 

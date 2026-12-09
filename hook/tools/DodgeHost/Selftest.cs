@@ -150,6 +150,114 @@ namespace Drelay.DodgeHost
                     && Math.Abs(ThreatBook.SpeedFor(999, o) - 10.0f) < 1e-4f;
             });
 
+            Check("a --speed-table entry overrides the default and the slow family", () =>
+            {
+                HostOptions o = new HostOptions();
+                o.SpeedTable = new Dictionary<int, float> { { 787, 12.4f }, { 1136, 4.4f } };
+                return Math.Abs(ThreatBook.SpeedFor(787, o) - 12.4f) < 1e-4f
+                    && Math.Abs(ThreatBook.SpeedFor(1136, o) - 4.4f) < 1e-4f
+                    && Math.Abs(ThreatBook.SpeedFor(4242, o) - 10.0f) < 1e-4f;
+            });
+
+            Check("a hit removes exactly the bullet it names", () =>
+            {
+                HostOptions o = new HostOptions();
+                ThreatBook book = new ThreatBook();
+                SpawnRec rec = SyntheticSpawn(10.0f, 0.0f, 0.0f, now - 0.1, o);
+                rec.Amount = 5;
+                rec.AngleGap = 72.0f;
+                rec.StartId = 500;
+                book.Add(rec);
+                if (!book.RemoveBullet(502)) return false;
+                DodgeSnapshot s = NewSnapshot(o, now);
+                book.Fill(s, now, o);
+                if (s.Threats.Count != 4) return false;
+                for (int i = 0; i < book.Info.Count; i++)
+                {
+                    if (book.Info[i].Bullet == 2) return false;
+                }
+                return true;
+            });
+
+            Check("a hit for an unknown projectile removes nothing and is unmatched", () =>
+            {
+                HostOptions o = new HostOptions();
+                ThreatBook book = new ThreatBook();
+                book.Add(SyntheticSpawn(10.0f, 0.0f, 0.0f, now - 0.1, o));
+                if (book.RemoveBullet(777777)) return false;
+                HitRec hit = default(HitRec);
+                hit.ProjectileId = 777777;
+                ThreatBook.HitReport r;
+                bool matched = book.TryDescribeHit(hit, 0.0f, 0.0f, o, out r);
+                return !matched && !r.Matched;
+            });
+
+            Check("the hit ring's records are converted and applied", () =>
+            {
+                HostOptions o = new HostOptions();
+                ThreatBook book = new ThreatBook();
+                SpawnRec rec = SyntheticSpawn(5.0f, 0.0f, (float)Math.PI, now - 0.2, o);
+                rec.StartId = 9000;
+                book.Add(rec);
+                FakeHitRing ring = new FakeHitRing();
+                HitRec hit = default(HitRec);
+                hit.Qpc = 5_000_000;             // 5 s at a 1 MHz clock
+                hit.ProjectileId = 9000;
+                hit.ObjectId = 42;
+                ring.Add(hit);
+                book.PrimeHits(0);
+                int applied = book.IngestHits(ring, 1_000_000.0);
+                DodgeSnapshot s = NewSnapshot(o, now);
+                book.Fill(s, now, o);
+                return applied == 1 && s.Threats.Count == 0 && book.HitsApplied == 1
+                    && book.NewHits.Count == 1
+                    && Math.Abs(book.NewHits[0].HitSeconds - 5.0) < 1e-6;
+            });
+
+            Check("a hit's predicted position is where the bullet reached the player", () =>
+            {
+                HostOptions o = new HostOptions();
+                ThreatBook book = new ThreatBook();
+                SpawnRec rec = SyntheticSpawn(8.0f, 0.0f, (float)Math.PI, now - 0.8, o);
+                rec.StartId = 7000;
+                book.Add(rec);
+                HitRec hit = default(HitRec);
+                hit.ProjectileId = 7000;
+                hit.HitSeconds = now;
+                ThreatBook.HitReport r;
+                bool ok = book.TryDescribeHit(hit, 0.0f, 0.0f, o, out r);
+                return ok && Math.Abs(r.PredX) < 0.01f && Math.Abs(r.PredY) < 0.01f
+                    && r.Gap < 0.01f && r.Bullet == 0 && Math.Abs(r.Age - 0.8) < 1e-3;
+            });
+
+            Check("a fan hit is predicted on its own bullet's line", () =>
+            {
+                HostOptions o = new HostOptions();
+                ThreatBook book = new ThreatBook();
+                SpawnRec rec = SyntheticSpawn(0.0f, 0.0f, 0.0f, now - 0.5, o);
+                rec.StartId = 2000;
+                rec.Amount = 2;
+                rec.AngleGap = 90.0f;            // bullet 1 is +45 degrees
+                book.Add(rec);
+                HitRec hit = default(HitRec);
+                hit.ProjectileId = 2001;
+                hit.HitSeconds = now;
+                ThreatBook.HitReport r;
+                bool ok = book.TryDescribeHit(hit, 0.0f, 0.0f, o, out r);
+                double expect = 10.0 * 0.5 * Math.Cos(Math.PI / 4.0);
+                return ok && r.Bullet == 1 && Math.Abs(r.PredX - expect) < 0.02
+                    && Math.Abs(r.PredY - expect) < 0.02;
+            });
+
+            Check("a negative wire health is unknown, not four billion HP", () =>
+            {
+                SharedState unknown = default(SharedState);
+                unknown.Health = -11;
+                SharedState alive = default(SharedState);
+                alive.Health = 420;
+                return DodgeLoop.HealthOf(unknown) == 0 && DodgeLoop.HealthOf(alive) == 420;
+            });
+
             Check("AngleGap is converted from degrees", () =>
             {
                 HostOptions o = new HostOptions();
@@ -596,6 +704,32 @@ namespace Drelay.DodgeHost
             double a = xAxis ? t.Xs[i] : t.Ys[i];
             double b = xAxis ? t.Xs[i + 1] : t.Ys[i + 1];
             return a + ((b - a) * f);
+        }
+
+        /// <summary>A hit ring in memory, so the cursor/ingest path is tested without a map.</summary>
+        private sealed class FakeHitRing : IHitChannel
+        {
+            private readonly List<HitRec> _records = new List<HitRec>();
+
+            public void Add(HitRec rec) => _records.Add(rec);
+
+            public uint Magic => HitRing.MagicValue;
+            public uint Pid => 0;
+            public long Head => _records.Count;
+            public long Hits => _records.Count;
+            public long Frames => 0;
+            public long Rejected => 0;
+
+            public bool TryRead(long sequence, out HitRec rec)
+            {
+                if (sequence < 0 || sequence >= _records.Count)
+                {
+                    rec = default(HitRec);
+                    return false;
+                }
+                rec = _records[(int)sequence];
+                return true;
+            }
         }
 
         private static void Check(string name, Func<bool> body)

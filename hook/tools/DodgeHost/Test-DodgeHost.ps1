@@ -111,6 +111,7 @@ if (-not (Test-Path -LiteralPath $ev)) { New-Item -ItemType Directory -Force -Pa
 
 $stateMap = $null
 $ringMap = $null
+$hitsMap = $null
 try {
     $stateMap = [System.IO.MemoryMappedFiles.MemoryMappedFile]::CreateNew('drelayState', 4096)
     $state = $stateMap.CreateViewAccessor()
@@ -149,7 +150,21 @@ try {
     $ring.Write($o + 73, [byte]0)           # slotIndex
     $ring.Write($o + 74, [byte]1)           # amount
 
-    $read = Invoke-Host @('read')
+    # The hit ring starts empty: this first read must still see the spawn as a threat.
+    $hitsMap = [System.IO.MemoryMappedFiles.MemoryMappedFile]::CreateNew('drelayHits', 48 + 24 * 256)
+    $hits = $hitsMap.CreateViewAccessor()
+    $hits.Write(0, [uint32]0x44524854)      # DRHT
+    $hits.Write(4, [uint32]1)
+    $hits.Write(8, [uint32]$PID)
+    $hits.Write(16, [long]0)                # head
+    $hits.Write(24, [long]0)                # hits
+    $hits.Write(32, [long]0)                # frames
+
+    # A speed table measured from the hit corpus: 20 u/s for the fixture's owner type.
+    $speeds = Join-Path $ev 'speeds.json'
+    Set-Content -LiteralPath $speeds -Value '{ "1136": 20.0, "787": 10.5 }' -Encoding ascii
+
+    $read = Invoke-Host @('read', '--dump-threats', '--speed-table', $speeds)
     $readFile = Join-Path $ev 'read.txt'
     Set-Content -LiteralPath $readFile -Value $read.Text
     Write-Host $read.Text
@@ -157,9 +172,53 @@ try {
     Check 'read finds the state block' ($read.Text -match 'magic\s+0x44525354') ''
     Check 'read decodes the player position' ($read.Text -match 'player\s+\(12\.500, -3\.250\)') ''
     Check 'read decodes the ring header' ($read.Text -match 'spawns 1\s+frames 1') ''
+    Check 'read finds the hit ring' ($read.Text -match '(?s)hits\s+pid \d+\s+head 0\s+hits 0') ''
     Check 'read expands the spawn into one threat' ($read.Text -match 'threats \(1\)') ''
     Check 'read decides on it' ($read.Text -match 'decision' -and $read.Text -match '(Move|Escape|NoAdmissible)') ''
+
+    # --dump-threats: one line per threat per decision, with the family and the geometry.
+    $threatLine = $read.Text | Select-String -Pattern 'threat frame=0 t=[0-9.]+ key=0x[0-9A-F]+ owner=777 type=1136 start=9000 idx=0 bullet=0/1 age=([0-9.]+) live=\(([\-0-9.]+),([\-0-9.]+)\) toPlayer=([0-9.]+) min=([0-9.]+) hitsPlayer=1 projable=1 heading=.*src=wire' | Select-Object -First 1
+    Check 'dump-threats prints one line with owner/type/age' ($null -ne $threatLine) $(if ($threatLine) { $threatLine.Matches[0].Value } else { '' })
+    if ($threatLine) {
+        # The table says 20 u/s, so live.x must equal 17.5 - 20*age (five units east, heading west).
+        $age = [double]$threatLine.Matches[0].Groups[1].Value
+        $liveX = [double]$threatLine.Matches[0].Groups[2].Value
+        $implied = if ($age -gt 0.01) { (17.5 - $liveX) / $age } else { 0 }
+        Check '--speed-table changes the predicted speed' ([math]::Abs($implied - 20.0) -lt 0.5) ("implied {0:0.0} u/s" -f $implied)
+    } else { Check '--speed-table changes the predicted speed' $false 'no threat line' }
+
+    # One ProjHit for the fixture's bullet: the next read must prune it and print the hit.
+    $qpcHit = [System.Diagnostics.Stopwatch]::GetTimestamp()
+    $hits.Write(48 + 0, [long]$qpcHit)
+    $hits.Write(48 + 8, [int]9000)          # projectileId = startId + 0
+    $hits.Write(48 + 12, [int]777)          # objectId
+    $hits.Write(48 + 16, [int]0)            # playerProj = false (an enemy shot hit us)
+    $hits.Write(16, [long]1)                # head
+    $hits.Write(24, [long]1)                # hits
+    $hits.Write(32, [long]1)                # frames
+    $ring.Write($o + 0, [long]([System.Diagnostics.Stopwatch]::GetTimestamp() - [long](0.6 * $qpf)))
+
+    $read2 = Invoke-Host @('read')
+    Set-Content -LiteralPath (Join-Path $ev 'read-hit.txt') -Value $read2.Text
+    Write-Host $read2.Text
+    Check 'a ProjHit removes the threat it names' ($read2.Text -match 'threats \(0\)') ''
+    $hitLine = $read2.Text | Select-String -Pattern 'hit t=[0-9.]+ pid=9000 oid=777 playerproj=0 matched=1 owner=777 type=1136 start=9000 idx=0 bullet=0/1 age=[0-9.]+ speed=4\.8 pred=\(([\-0-9.]+),([\-0-9.]+)\) player=\(12\.500,-3\.250\) gap=([0-9.]+)' | Select-Object -First 1
+    Check 'the hit line reports predicted vs actual and the family' ($null -ne $hitLine) $(if ($hitLine) { $hitLine.Matches[0].Value } else { '' })
+    Check 'a predicted/actual gap over 1 u is marked far' ($read2.Text -match 'far=1') ''
+
+    # A local player's own projectile hit: it has no enemy spawn and must not read as a model
+    # failure.  Its id starts at 0 (client-local), which is why it can never join a spawn.
+    $hits.Write(48 + 24 + 0, [long]$qpcHit)
+    $hits.Write(48 + 24 + 8, [int]5)        # projectileId (an own-shot id)
+    $hits.Write(48 + 24 + 12, [int]1)       # objectId
+    $hits.Write(48 + 24 + 16, [int]1)       # playerProj = true
+    $hits.Write(16, [long]2)                # head
+    $hits.Write(24, [long]2)                # hits
+    $read3 = Invoke-Host @('read')
+    Set-Content -LiteralPath (Join-Path $ev 'read-own-hit.txt') -Value $read3.Text
+    Check 'an own-projectile hit is reported as own, not unmatched' ($read3.Text -match 'hit t=[0-9.]+ pid=5 oid=1 playerproj=1 own=1') ''
 } finally {
+    if ($hitsMap) { $hitsMap.Dispose() }
     if ($ring) { $ring.Dispose() }
     if ($state) { $state.Dispose() }
     if ($ringMap) { $ringMap.Dispose() }

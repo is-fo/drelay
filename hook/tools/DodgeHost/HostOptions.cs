@@ -8,6 +8,8 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
+using System.Text.Json;
 
 namespace Drelay.DodgeHost
 {
@@ -20,6 +22,22 @@ namespace Drelay.DodgeHost
 
         /// <summary>Decide and log, but never write `cmdAngle`/`cmdSteer`.</summary>
         public bool DryRun;
+
+        /// <summary>
+        /// One `threat` line per threat per decision, for a replay that can be compared with
+        /// what the operator saw.  Off by default: 96 threats at 50 Hz is 4 800 lines a second.
+        /// </summary>
+        public bool DumpThreats;
+
+        /// <summary>
+        /// Per-owner-type projectile speeds, u/s, loaded from `--speed-table`.  Empty/null when
+        /// the table was not given, so `ThreatBook.SpeedFor` falls back to the measured slow
+        /// family and the default.  The WIRE model's law only: `ProjMemThreats` carries a
+        /// measured velocity per bullet and never consults this.
+        /// </summary>
+        public Dictionary<int, float> SpeedTable;
+
+        public string SpeedTablePath;
 
         /// <summary>
         /// The default projectile speed for the WIRE model (`ThreatBook.SpeedFor`), u/s:
@@ -129,6 +147,7 @@ namespace Drelay.DodgeHost
                 {
                     case "--dry-run": o.DryRun = true; break;
                     case "--quiet": o.Quiet = true; break;
+                    case "--dump-threats": o.DumpThreats = true; break;
                     case "--seconds": if (!Num(next, out o.Seconds)) { error = Bad(a); return o; } i++; break;
                     case "--speed": if (!Num(next, out o.Speed)) { error = Bad(a); return o; } i++; break;
                     case "--player-speed": if (!Num(next, out o.PlayerSpeed)) { error = Bad(a); return o; } i++; break;
@@ -146,6 +165,7 @@ namespace Drelay.DodgeHost
                     case "--step-ms": if (!Num(next, out o.StepMs)) { error = Bad(a); return o; } i++; break;
                     case "--samples": if (!Int(next, out o.Samples)) { error = Bad(a); return o; } i++; break;
                     case "--log": o.LogPath = next; i++; break;
+                    case "--speed-table": o.SpeedTablePath = next; i++; break;
                     case "--ignore-owner": if (!Int(next, out int owner)) { error = Bad(a); return o; } o.IgnoreOwners.Add(owner); i++; break;
                     case "--source":
                         if (next != null && (next.Equals("auto", StringComparison.OrdinalIgnoreCase)
@@ -183,7 +203,86 @@ namespace Drelay.DodgeHost
             }
             if (o.StepMs <= 0.0) { error = "--step-ms must be positive"; return o; }
             if (o.MaxThreats < 1) { error = "--max-threats must be positive"; return o; }
+            if (o.SpeedTablePath != null)
+            {
+                error = LoadSpeedTable(o);
+                if (error != null) return o;
+            }
             return o;
+        }
+
+        /// <summary>
+        /// Reads `--speed-table`: a flat JSON object of owner type -> speed, u/s.  An object
+        /// value with a `speed` field is accepted too, so the JSON that `hit_angle.py
+        /// --speeds-out` writes can be used directly.  The table is a measurement of the
+        /// family, so a non-positive or unparseable entry is an error, not a silent fallback:
+        /// a typo would otherwise look like a calibrated run.
+        /// </summary>
+        private static string LoadSpeedTable(HostOptions o)
+        {
+            string text;
+            try
+            {
+                text = File.ReadAllText(o.SpeedTablePath);
+            }
+            catch (Exception ex)
+            {
+                return "cannot read --speed-table " + o.SpeedTablePath + ": " + ex.Message;
+            }
+
+            JsonDocument doc;
+            try
+            {
+                doc = JsonDocument.Parse(text);
+            }
+            catch (Exception ex)
+            {
+                return "--speed-table is not valid JSON: " + ex.Message;
+            }
+
+            using (doc)
+            {
+                JsonElement root = doc.RootElement;
+                JsonElement map = root;
+                if (root.ValueKind == JsonValueKind.Object &&
+                    root.TryGetProperty("speeds", out JsonElement nested))
+                {
+                    map = nested;
+                }
+                if (map.ValueKind != JsonValueKind.Object)
+                {
+                    return "--speed-table must be a JSON object of ownerType -> speed";
+                }
+
+                o.SpeedTable = new Dictionary<int, float>();
+                foreach (JsonProperty prop in map.EnumerateObject())
+                {
+                    int ownerType;
+                    if (!int.TryParse(prop.Name, NumberStyles.Integer, CultureInfo.InvariantCulture,
+                                      out ownerType))
+                    {
+                        return "--speed-table key '" + prop.Name + "' is not an owner type";
+                    }
+                    JsonElement value = prop.Value;
+                    if (value.ValueKind == JsonValueKind.Object)
+                    {
+                        JsonElement inner;
+                        if (!value.TryGetProperty("speed", out inner))
+                        {
+                            return "--speed-table entry '" + prop.Name + "' has no speed";
+                        }
+                        value = inner;
+                    }
+                    double speed;
+                    if (value.ValueKind != JsonValueKind.Number || !value.TryGetDouble(out speed) ||
+                        speed <= 0.0 || speed > 200.0)
+                    {
+                        return "--speed-table entry '" + prop.Name + "' is not a plausible speed";
+                    }
+                    o.SpeedTable[ownerType] = (float)speed;
+                }
+            }
+            return null;
         }
 
         private static string Bad(string option) => option + " needs a number";
@@ -227,6 +326,8 @@ options
   --samples N          samples per trajectory (<=21)                   [21]
   --gap-units U        degree | radian for AngleGap                    [degree]
   --ignore-owner N     drop this owner id (repeatable)
+  --speed-table PATH   JSON object of ownerType -> u/s, wire model only (overrides --speed)
+  --dump-threats       one line per threat per decision (needs --log to be useful)
   --source S           auto | ring | mem: which sensor feeds the threats [auto]
   --log PATH           write one line per decision
   --quiet              no per-second console summary

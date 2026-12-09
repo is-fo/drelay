@@ -88,6 +88,14 @@ Check 'an aoe tail is skipped, not allowed to discard its projectiles' ($null -n
 $spawnLines = ($text | Select-String -Pattern '^spawn t=\d\d:\d\d:\d\d\.\d\d\d owner=\d+ start=\d+ idx=').Count
 Check 'each decoded spawn is written to the log' ($spawnLines -gt 100) "$spawnLines lines"
 
+$hitLine = $text | Select-String -Pattern 'hits frames=(\d+) hits=(\d+) rejected=(\d+) last pid=(-?\d+) oid=(-?\d+) playerproj=(\d+)' | Select-Object -Last 1
+Check 'a ProjHit frame is decoded from send()' ($hitLine -and [int]$hitLine.Matches[0].Groups[1].Value -gt 0) $(if ($hitLine) { "$($hitLine.Matches[0].Groups[1].Value) frames" } else { '' })
+Check 'the hit parser recovers the projectile id' ($hitLine -and [long]$hitLine.Matches[0].Groups[4].Value -eq 123671) $(if ($hitLine) { "pid=$($hitLine.Matches[0].Groups[4].Value)" } else { '' })
+Check 'the hit parser recovers the object id and PlayerProj' ($hitLine -and [long]$hitLine.Matches[0].Groups[5].Value -eq 454238 -and $hitLine.Matches[0].Groups[6].Value -eq '0') ''
+Check 'no ProjHit frame is rejected' ($hitLine -and [int]$hitLine.Matches[0].Groups[3].Value -eq 0) $(if ($hitLine) { "$($hitLine.Matches[0].Groups[3].Value) rejected" } else { '' })
+$hitLines = ($text | Select-String -Pattern '^hit t=\d\d:\d\d:\d\d\.\d\d\d pid=123671 oid=454238 playerproj=0 player=\(').Count
+Check 'each decoded hit is written to the log' ($hitLines -gt 10) "$hitLines lines"
+
 $cand = $text | Select-String -Pattern 'discover candidates after phase 4: (\d+)' | Select-Object -Last 1
 Check 'the four-phase scan leaves exactly one candidate' ($cand -and [int]$cand.Matches[0].Groups[1].Value -eq 1) $(if ($cand) { $cand.Matches[0].Groups[1].Value + ' candidates' } else { '' })
 $found = $text | Select-String -Pattern 'discover FOUND moveangle=0x([0-9a-f]+) .* moving=0x([0-9a-f]+)'
@@ -178,6 +186,28 @@ $zoneLine = $wt | Select-String -Pattern 'projmem state=\d+ .*zone=(\d+)' | Sele
 Check 'the walk publishes a zone generation' `
     ($zoneLine -and [int]$zoneLine.Matches[0].Groups[1].Value -ge 1) `
     $(if ($zoneLine) { "zone=$($zoneLine.Matches[0].Groups[1].Value)" } else { '' })
+
+# THE LIVE REGRESSION OF 2026-12-09, KEPT AS A GUARD.  The own-shot filter that the
+# 17:47 run shipped assumed the `HitsPlayer`/`PlayerOwned` booleans were at
+# `BaseSize - 96`; against the real client that offset read a zero field, so the
+# "never both true" check passed on (0,0) and the filter withheld EVERY projectile
+# (dodge.log: threats=0 for 71 s).  The filter was reverted (see
+# `HANDOFF-20261209-AUTODODGE-LIVE.md`); this fake object has no boolean run either,
+# and the walk must publish its bullets anyway -- an unknown owner is not evidence
+# of danger, so the safe failure is to publish.
+Write-Host "`nprojectile memory walk, an object with no owner run:`n"
+$noLog = Join-Path $outDir 'world-noowner.log'
+if (Test-Path -LiteralPath $noLog) { Remove-Item -LiteralPath $noLog -Force }
+$env:SH_NOOWNER = '1'
+$noExit = Invoke-Host @('--world', $dll, $noLog, '10')
+Remove-Item Env:\SH_NOOWNER -ErrorAction SilentlyContinue
+$not = if (Test-Path -LiteralPath $noLog) { Get-Content -LiteralPath $noLog } else { @() }
+Check 'no filter is invented from a zero-filled object' `
+    ($null -eq ($not | Select-String -Pattern 'projmem owner filter: hits=' ))
+$noCount = $not | Select-String -Pattern 'projmem state=2 .* count=([1-9]\d*) ' | Select-Object -Last 1
+Check 'bullets are still published when the owner is unknown' `
+    ($null -ne $noCount) `
+    $(if ($noCount) { $noCount.Line.Trim() } else { '' })
 
 # The fallback: World.Player points at an object that is not in the layer, which
 # is what a wrong player offset looks like. The position witness must find it.

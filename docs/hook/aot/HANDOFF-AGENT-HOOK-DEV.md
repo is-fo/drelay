@@ -946,3 +946,25 @@ process.
 `feat/autododge`): the second live run, the operator's "does not correctly determine where the
 projectiles actually are", the wire-versus-memory answer, the model's measured accuracy against
 the client's own hits, and the `ProjHit`-publishing work order that follows from it.
+
+## 19. Seventh session — the wire's hit stream is now what removes a threat (2026-12-09)
+
+**Read [HANDOFF-20261209-HITS-DUMP-AND-SPEEDS.md](HANDOFF-20261209-HITS-DUMP-AND-SPEEDS.md);
+this section is the summary.** The previous handoff's work order — publish `ProjHit`, dump
+threats, calibrate speed per owner type — is implemented and offline-tested.
+
+| what changed | evidence |
+|---|---|
+| **`ProjHit` (0x66) is decoded in the DLL** on the send hook, published to a third block `drelayHits` (256 × 24 B: `qpc`, `ProjectileId`, `ObjectId`, `PlayerProj`), with a durable `hit` line under `hitlog=1` | `Test-StateProbe.ps1` 27/27, including one real 5.9.0 capture frame (pid 123671, oid 454238) sent by the synthetic host |
+| **a hit removes the bullet it names** from `ThreatBook`, and the host logs its predicted position at the hit against the player's actual position | `DodgeHost` selftest: a 5-bullet fan loses exactly one bullet; `read` against the real offsets: `threats (0)` after the hit, `hit … matched=1 … gap=2.121 far=1` |
+| **`--dump-threats`** writes one line per threat per decision (owner, type, start, bullet, age, live position, `toPlayer`, sampled `min`, chosen heading) | `read --dump-threats` in `Test-DodgeHost.ps1`; `dodge_report.py` bins a log by age/distance/family |
+| **`--speed-table <json>`** overrides the per-owner-type speed from a measured table, with no silent fallback on a bad entry | selftest plus the `read` check that the table changes the predicted x |
+| **the model tools run from the probe log alone** — `hit_join.py`/`hit_angle.py` accept the probe's own `hit` lines, no relay | rebuilt the probe-style log from the real corpus: 32 joined, speed p50 10.3 u/s, perp p50 0.214 u — identical to the relay path |
+
+`live` now **requires** `drelayHits` (exit 2 without it): a host without the hit stream would
+dodge ghosts, which is the defect the session was for. `Test-DodgeHost.ps1` is now 40 checks
+(23 selftest + sim + a 13-check `read`).
+
+What is still not done is the same list as before, in the same order: a dungeon run that fills
+the speed table and reads the first gap distribution (the next evidence), then the memory read
+(D) and the AoE/laser/sweep decode (E).
