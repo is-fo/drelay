@@ -39,7 +39,8 @@
 param(
     [switch]$Quiet,
     # The install to point the metadata reader's self-test at, when it has moved.  Default: the
-    # `recordedFrom` path in known-build.json, which is where the build the record describes was.
+    # installed client found by Find-GamePath.ps1, then the `recordedFrom` path in
+    # known-build.json.
     [string]$GamePath
 )
 
@@ -47,6 +48,7 @@ $ErrorActionPreference = 'Stop'
 $tools = Split-Path -Parent $MyInvocation.MyCommand.Path
 $hookRoot = Split-Path -Parent $tools
 $outDir = Join-Path $hookRoot 'out'
+. (Join-Path $tools 'Find-GamePath.ps1')
 
 function Write-Step { param([string]$t) if (-not $Quiet) { Write-Host $t -ForegroundColor Cyan } }
 function Write-Ok   { param([string]$t) Write-Host $t -ForegroundColor Green }
@@ -119,16 +121,29 @@ Invoke-Check 'ABI self-test' {
 
 # The PE/CLI metadata reader against the signatures the documents state for THIS BUILD.
 #
-# IT READS THE INSTALLED ASSEMBLY, SO IT IS GAME-PINNED -- see the header. The assembly is resolved
-# the way `il_index.py` resolves it (the `recordedFrom` path plus the assembly's file name in
-# known-build.json) unless -GamePath says the install has moved, and when it is not there the check
-# is NAMED as not run rather than failed: a machine without the game has not discovered a defect.
+# IT READS THE INSTALLED ASSEMBLY, SO IT IS GAME-PINNED -- see the header. The install is
+# discovered (Steam registry/library/manifest, then the `recordedFrom` path in known-build.json)
+# unless -GamePath says it has moved, and when the assembly is not there the check is NAMED as
+# not run rather than failed: a machine without the game has not discovered a defect.
 $selfTestAssembly = $null
 try {
     $record = Get-Content -LiteralPath (Join-Path $hookRoot 'known-build.json') -Raw | ConvertFrom-Json
-    $selfTestDir = if ($GamePath) { $GamePath } else { $record.recordedFrom }
+    $selfTestDir = $GamePath
+    if (-not $selfTestDir) {
+        $discovered = Find-DarzaGamePath
+        if ($discovered) { $selfTestDir = $discovered.Path }
+    }
     if ($selfTestDir -and $record.assembly.file) {
         $selfTestAssembly = Join-Path $selfTestDir $record.assembly.file
+    }
+    # A DISCOVERED INSTALL CAN BE A DIFFERENT BUILD.  The Steam install may be the current one
+    # while the record describes the assembly this self-test was written for; when the
+    # discovered directory does not carry that assembly, the recorded location gets its turn
+    # rather than turning a runnable check into "not run".
+    if (($selfTestAssembly -and -not (Test-Path -LiteralPath $selfTestAssembly)) -and
+        $record.recordedFrom -and $record.assembly.file) {
+        $recordedAssembly = Join-Path $record.recordedFrom $record.assembly.file
+        if (Test-Path -LiteralPath $recordedAssembly) { $selfTestAssembly = $recordedAssembly }
     }
 } catch {
     Write-Note "could not read known-build.json to locate the assembly: $($_.Exception.Message)"

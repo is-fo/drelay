@@ -44,7 +44,7 @@ param(
     [int] $Settle = 2000,
     [int] $WaitForProcess = 90,
     [string] $OutDir = '',
-    [string] $GamePath = "E:\SteamLibrary\steamapps\common\Darza's Dominion",
+    [string] $GamePath,
     [switch] $KeepGame,
     [switch] $NoElevate,
     [switch] $Elevated,
@@ -61,6 +61,14 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)))
+. (Join-Path (Split-Path -Parent $PSScriptRoot) 'Find-GamePath.ps1')
+try {
+    $game = Resolve-DarzaGamePath -GamePath $GamePath
+} catch {
+    Write-Host "refused: $($_.Exception.Message)" -ForegroundColor Red
+    exit 2
+}
+$GamePath = $game.Path
 $probeSrc = Join-Path $root 'hook\tools\native\N1Probe\bin\DrelayNativeProbe.dll'
 $injectorExe = Join-Path $root 'hook\obj\native\bin\NativeInject.exe'
 $reporter = Join-Path $root 'hook\tools\native\probe_report.py'

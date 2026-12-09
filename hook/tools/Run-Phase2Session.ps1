@@ -43,7 +43,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string] $GamePath = "E:\SteamLibrary\steamapps\common\Darza's Dominion",
+    [string] $GamePath,
     [string] $RunRoot = (Join-Path $env:LOCALAPPDATA 'drelay\hook'),
     [int]    $Minutes = 30,
     [int]    $CollectDelayMs = 25000,
@@ -52,6 +52,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'Find-GamePath.ps1')
 
 $repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $out = Join-Path $repo 'hook\out'
@@ -79,7 +80,9 @@ if ($AnalyseOnly) {
     Write-Host "analysing     : $($runDir.FullName)" -ForegroundColor Yellow
 } else {
     if (-not (Test-Path -LiteralPath $launcher)) { throw "no launcher at $launcher -- run build.ps1 first" }
-    if (-not (Test-Path -LiteralPath $GamePath)) { throw "no game at $GamePath" }
+    $game = Resolve-DarzaGamePath -GamePath $GamePath
+    $GamePath = $game.Path
+    Write-Host "game          : $GamePath  (from $($game.Source))"
 
     # The game must not already be running: a stale process holds the hook DLL and the
     # next launch's injection fails in a way that looks like the hook refusing to install.

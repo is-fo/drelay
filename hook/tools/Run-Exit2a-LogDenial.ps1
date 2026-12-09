@@ -49,7 +49,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string] $GamePath = "E:\SteamLibrary\steamapps\common\Darza's Dominion",
+    [string] $GamePath,
     [string] $RunRoot = (Join-Path $env:LOCALAPPDATA 'drelay\hook'),
     [int]    $CollectDelay = 20000,
     [int]    $LiveSeconds = 20,
@@ -60,12 +60,15 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'Find-GamePath.ps1')
 
 $repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $out = Join-Path $repo 'hook\out'
 $launcher = Join-Path $out 'Drelay.Launcher.exe'
 if (-not (Test-Path -LiteralPath $launcher)) { throw "no launcher at $launcher -- run build.ps1 first" }
-if (-not (Test-Path -LiteralPath $GamePath)) { throw "no game at $GamePath" }
+$game = Resolve-DarzaGamePath -GamePath $GamePath
+$GamePath = $game.Path
+Write-Host "game          : $GamePath  (from $($game.Source))"
 if (-not $CaseDir) { $CaseDir = Join-Path $repo 'hook\obj\cases\exit2a-logdenial' }
 
 New-Item -ItemType Directory -Force -Path $CaseDir | Out-Null

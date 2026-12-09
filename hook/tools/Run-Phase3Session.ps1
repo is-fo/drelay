@@ -117,7 +117,7 @@
 param(
     [ValidateSet('Sweep', 'Hold', 'Escape', 'Dodge', 'All')]
     [string] $Experiment = 'Sweep',
-    [string] $GamePath = "E:\SteamLibrary\steamapps\common\Darza's Dominion",
+    [string] $GamePath,
     [string] $RunRoot = (Join-Path $env:LOCALAPPDATA 'drelay\hook'),
     [int]    $Seconds = 240,
     [int]    $HoldDegrees = 90,
@@ -152,6 +152,7 @@ param(
 # collected and reported here instead.
 # ---------------------------------------------------------------------------
 $ErrorActionPreference = 'Continue'
+. (Join-Path $PSScriptRoot 'Find-GamePath.ps1')
 
 # ---------------------------------------------------------------------------
 # THE TWO NAMES THAT DO NOT EXIST, NAMED SO THE CALLER LEARNS THE REAL ONES.
@@ -272,6 +273,17 @@ if ($AnalyseOnly) {
         Write-Host "no launcher at $launcher -- run hook\build.ps1 first" -ForegroundColor Red
         exit 2
     }
+
+    # THE GAME IS DISCOVERED UNLESS -GamePath SAID WHERE IT IS.  A run that cannot say which
+    # install it is about to start is stopped here, before a run root is touched.
+    try {
+        $game = Resolve-DarzaGamePath -GamePath $GamePath
+    } catch {
+        Write-Host $_.Exception.Message -ForegroundColor Red
+        exit 2
+    }
+    $GamePath = $game.Path
+    Write-Host "  game        : $GamePath  (from $($game.Source))" -ForegroundColor DarkGray
 
     # PRE-FLIGHT, AND IT IS THE CHECK THAT WAS MISSING. A run root this process cannot write
     # to makes the launcher fail before the game starts, and the only symptom is one line the

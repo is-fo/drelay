@@ -11,11 +11,16 @@
 #
 #   $g = .\Enter-World.ps1 -DllPath ..\native\StateProbe\bin\DrelayState.dll
 #   $g = .\Enter-World.ps1 -NoLaunch -Pid 1234 -DllPath ...
+#   $g = .\Enter-World.ps1 -GamePath "D:\Games\Darza's Dominion" -DllPath ...
+#
+# -GamePath is optional and is passed straight to Launch-Game.ps1, which discovers the
+# installed client when it is not given.
 #
 # Returns: Id, Handle, LogTail, Injected
 [CmdletBinding()]
 param(
     [string] $DllPath,
+    [string] $GamePath,
     [switch] $NoLaunch,
     [int] $TargetPid = 0,
     [int] $TimeoutSeconds = 60,
@@ -38,7 +43,9 @@ function Get-GameProcess {
 }
 
 if (-not $NoLaunch) {
-    $g = & (Join-Path $here 'Launch-Game.ps1') -KillExisting
+    $launch = @{ KillExisting = $true }
+    if ($GamePath) { $launch.GamePath = $GamePath }
+    $g = & (Join-Path $here 'Launch-Game.ps1') @launch
     $gamePid = $g.Id
     Start-Sleep -Seconds 7
 } else {

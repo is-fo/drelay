@@ -15,10 +15,13 @@
     Exit codes: 0 = dumped, 1 = could not resolve, 2 = the game directory is wrong.
 #>
 [CmdletBinding()]
-param([string] $GamePath = "E:\SteamLibrary\steamapps\common\Darza's Dominion")
+param([string] $GamePath)
 
 $ErrorActionPreference = 'Stop'
-Write-Host "JIT vtable dump from $GamePath"
+. (Join-Path $PSScriptRoot 'Find-GamePath.ps1')
+$game = Resolve-DarzaGamePath -GamePath $GamePath
+$GamePath = $game.Path
+Write-Host "JIT vtable dump from $GamePath  (from $($game.Source))"
 Write-Host ''
 
 $clrjit = Join-Path $GamePath 'clrjit.dll'

@@ -8,7 +8,7 @@ it says what is proven, what is missing, and what to build next.
 
 | file | what it does | verified |
 |---|---|---|
-| `Launch-Game.ps1` | starts `DarzasDominionGame.exe` directly with `SteamAppId`, waits for the real window, returns pid/hwnd | yes, 5.9.0, 2026-12-08 |
+| `Launch-Game.ps1` | starts `DarzasDominionGame.exe` directly with `SteamAppId`, waits for the real window, returns pid/hwnd. Without `-GamePath` it discovers the install through [`..\Find-GamePath.ps1`](../Find-GamePath.ps1) (Steam registry → library list → app manifest, then the pinned record, a running client, and the common library layouts) | yes, 5.9.0, 2026-12-08; discovery measured 2026-12-09 on `C:\Program Files (x86)\Steam` |
 | `GamePilot.ps1` | focus, capture the window to PNG, `SendInput` keys and clicks | yes: menu → character → Nexus, WASD |
 | `Enter-World.ps1` | launch → PLAY → character → Play → wait for `[Client] Connected` → click an empty world spot → focus → inject a DLL; window-relative coordinates | yes, 5.9.0, 2026-12-08 |
 | `Steer-Live.ps1` | the decision-host seam: read the probe's `drelayState` block, write `cmdAngle`/`cmdSteer`, report where the character actually went | yes: π/2 → +Y residual −0.0000, 3π/2 → −Y residual 0.01 |
@@ -49,6 +49,8 @@ to `UIntPtr`, so the P/Invoke SIZE_T parameters are `IntPtr`) and the .NET Core-
 ```powershell
 # launch, or attach to an already running client
 $game = .\Launch-Game.ps1 -KillExisting
+# the install is found automatically; say so explicitly only when discovery guesses wrong:
+$game = .\Launch-Game.ps1 -KillExisting -GamePath "D:\Games\Darza's Dominion"
 .\GamePilot.ps1 -Focus -Shot G:\coding\javamapp\drelay\hook\obj\shot.png
 .\GamePilot.ps1 -Key ([char]0x1B)          # Escape -> main menu
 .\GamePilot.ps1 -Click -ClickX 422 -ClickY 654   # screen coords; use -Virtual for absolute

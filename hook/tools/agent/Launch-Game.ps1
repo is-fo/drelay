@@ -6,17 +6,28 @@
 #
 # The image is a two-stage self-relaunching launcher: the first process can exit after ~1 s.
 # This script waits for the process that actually owns a window titled "Darza's Dominion".
+#
+# WHERE THE GAME IS.  -GamePath wins when it is given.  Without it the install is discovered
+# (Steam registry, library list, app manifest, the pinned record, a running client, the
+# common library layouts) by `..\Find-GamePath.ps1` -- the PowerShell counterpart of the
+# launcher's own discovery, because a pinned `E:\SteamLibrary\...` is correct on exactly one
+# machine and raises `DriveNotFoundException` on the next.
 [CmdletBinding()]
 param(
-    [string] $GamePath = "E:\SteamLibrary\steamapps\common\Darza's Dominion",
+    [string] $GamePath,
     [string] $SteamAppId = '1895130',
     [int] $TimeoutSeconds = 45,
     [switch] $KillExisting
 )
 
 $ErrorActionPreference = 'Stop'
-$exe = Join-Path $GamePath 'DarzasDominionGame.exe'
-if (-not (Test-Path -LiteralPath $exe)) { throw "not found: $exe" }
+$here = Split-Path -Parent $MyInvocation.MyCommand.Path
+. (Join-Path (Split-Path -Parent $here) 'Find-GamePath.ps1')
+
+$game = Resolve-DarzaGamePath -GamePath $GamePath
+$GamePath = $game.Path
+$exe = $game.Executable
+Write-Host "game: $GamePath  (from $($game.Source))"
 
 if ($KillExisting) {
     Get-Process DarzasDominionGame -ErrorAction SilentlyContinue | Stop-Process -Force

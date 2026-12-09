@@ -19,8 +19,9 @@
       6. the target-method IL hashes                -- reported as a gap until Phase 0 generates them
 
 .PARAMETER GamePath
-    The game install directory, e.g. "E:\SteamLibrary\steamapps\common\Darza's Dominion".
-    Defaults to the Steam library location recorded in known-build.json's "recordedFrom".
+    The game install directory. Defaults to the installed client found by
+    Find-GamePath.ps1 (Steam registry, library list, app manifest, then the
+    `recordedFrom` path in known-build.json).
 
 .PARAMETER Quiet
     Print only the verdict line.
@@ -51,10 +52,15 @@ if (-not (Test-Path $recordPath)) {
 }
 $known = Get-Content $recordPath -Raw | ConvertFrom-Json
 
+# The install is discovered unless -GamePath says where it is.  The pinned record is one of
+# the probes, not the only one: "recordedFrom no longer exists" is exactly the cross-machine
+# failure discovery exists to remove.
 if (-not $GamePath) {
-    $GamePath = $known.recordedFrom
-    if ($GamePath -and -not (Test-Path $GamePath)) {
-        Write-Error "The recorded install path no longer exists: $GamePath`nPass -GamePath explicitly."
+    . (Join-Path $here 'Find-GamePath.ps1')
+    try {
+        $GamePath = (Resolve-DarzaGamePath).Path
+    } catch {
+        Write-Error $_.Exception.Message
         exit 2
     }
 }

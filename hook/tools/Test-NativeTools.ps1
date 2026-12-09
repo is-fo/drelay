@@ -22,7 +22,7 @@
 # 2 = a tool could not be run at all.
 [CmdletBinding()]
 param(
-    [string] $Image = "E:\SteamLibrary\steamapps\common\Darza's Dominion\DarzasDominionGame.exe",
+    [string] $Image,
     [string] $Sha256 = '',
     [switch] $Rebuild
 )
@@ -34,6 +34,19 @@ $skipped = 0
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $native = Join-Path $here 'native'
 $record = Join-Path (Split-Path -Parent $here) 'known-build-aot.json'
+. (Join-Path $here 'Find-GamePath.ps1')
+
+# No -Image: the installed client, discovered the same way the launcher scripts find it.
+# A machine with no game still ends as NOT RUN rather than as a failed check.
+if (-not $Image) {
+    try {
+        $Image = (Resolve-DarzaGamePath).Executable
+    } catch {
+        Write-Host $_.Exception.Message
+        Write-Host "  NOT RUN: every check needs the image; pass -Image PATH"
+        exit 0
+    }
+}
 
 function Check {
     param([string] $Name, [bool] $Ok, [string] $Detail = '')

@@ -23,6 +23,7 @@
 #   .\Start-DodgeRun.ps1 -Seconds 900                  # launch, inject, pause, dodge
 #   .\Start-DodgeRun.ps1 -NoLaunch -Seconds 900        # attach to an injected client
 #   .\Start-DodgeRun.ps1 -NoPause -Seconds 120         # start the dodge immediately
+#   .\Start-DodgeRun.ps1 -GamePath "D:\Games\Darza's Dominion"   # skip auto-discovery
 #
 # The client is left running (the probe's own `seconds` keeps it) so the capture and the
 # `ProjHit` join can be read afterwards.
@@ -36,6 +37,7 @@ param(
     [switch] $NoPause,
     [int] $ProbeSeconds = 7200,
     [string] $SteerKey = 'd',
+    [string] $GamePath,
     [double] $Speed = 10.0,
     [double] $PlayerRadius = 0.25,
     [double] $BulletRadius = 0.16,
@@ -87,7 +89,9 @@ spawnlog=1
     Set-Content -LiteralPath (Join-Path $probe 'bin\drelay-state.ini') -Value $ini -Encoding ascii
 
     Write-Host "launching, reaching a world, injecting the probe..."
-    $game = & (Join-Path $here 'Enter-World.ps1') -DllPath $dll
+    $enter = @{ DllPath = $dll }
+    if ($GamePath) { $enter.GamePath = $GamePath }
+    $game = & (Join-Path $here 'Enter-World.ps1') @enter
     Write-Host "client pid=$($game.Id); waiting for the movement-integrator hook..."
 
     $deadline = (Get-Date).AddSeconds(90)

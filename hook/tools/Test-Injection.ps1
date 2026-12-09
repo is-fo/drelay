@@ -42,11 +42,12 @@
 #>
 [CmdletBinding()]
 param(
-    [string] $GamePath = "E:\SteamLibrary\steamapps\common\Darza's Dominion",
+    [string] $GamePath,
     [switch] $Keep
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'Find-GamePath.ps1')
 
 $hookRoot = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $outDir = Join-Path $hookRoot 'out'
@@ -79,8 +80,11 @@ foreach ($required in @('Drelay.Hook.dll', 'Drelay.Bootstrap.dll', 'Drelay.Launc
         exit 2
     }
 }
-if (-not (Test-Path -LiteralPath $GamePath)) {
-    Write-Bad "the game directory does not exist: $GamePath"
+try {
+    $game = Resolve-DarzaGamePath -GamePath $GamePath
+    $GamePath = $game.Path
+} catch {
+    Write-Bad $_.Exception.Message
     exit 2
 }
 

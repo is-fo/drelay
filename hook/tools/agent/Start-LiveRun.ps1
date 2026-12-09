@@ -9,7 +9,9 @@
 #   .\Start-LiveRun.ps1                       # capture "live", waits for Enter
 #   .\Start-LiveRun.ps1 -Tag ambush -Seconds 1800
 #   .\Start-LiveRun.ps1 -NoWait               # do not block on Read-Host
+#   .\Start-LiveRun.ps1 -GamePath "D:\Games\Darza's Dominion"
 #
+# The client's install is discovered when -GamePath is not given (see Find-GamePath.ps1).
 # The probe keeps running until the client exits or `seconds` elapses; there is
 # no unload, so the evidence is complete when the game is closed.  The relay's
 # own structured log is the ground truth for the same window: `proxy\work\logs\
@@ -19,6 +21,7 @@ param(
     [string] $Tag = 'live',
     [int] $Seconds = 3600,
     [string] $SteerKey = 'd',
+    [string] $GamePath,
     [switch] $NoWait,
     [switch] $NoLaunch,
     [int] $TargetPid = 0
@@ -61,6 +64,7 @@ Set-Content -LiteralPath (Join-Path $probe 'bin\drelay-state.ini') -Value $ini -
 
 Write-Host "launching, reaching a world, injecting the probe..."
 $enter = @{ DllPath = $dll }
+if ($GamePath) { $enter.GamePath = $GamePath }
 if ($NoLaunch) { $enter.NoLaunch = $true }
 if ($TargetPid -gt 0) { $enter.TargetPid = $TargetPid }
 $game = & (Join-Path $here 'Enter-World.ps1') @enter
@@ -102,14 +106,16 @@ Write-Host "  1. walk through a portal into a dungeon with enemies"
 Write-Host "  2. let enemies shoot at you -- take real projectile hits, do not just"
 Write-Host "     kite out of range; a few deaths are fine and useful"
 Write-Host "  3. if the map allows it, stand still in the open for 20-30 s while a"
-Write-Host "     shooter fires, so the layer scan sees a clean set of live bullets"
-Write-Host "  4. finish by returning to the Nexus or closing the client"
+Write-Host "     shooter fires, so the walk sees a clean set of live bullets"
+Write-Host "  4. CHANGE ZONE at least once (another portal, or die and respawn): the"
+Write-Host "     World object is replaced at a transition and the walk must follow it"
+Write-Host "  5. finish by returning to the Nexus or closing the client"
 Write-Host ""
 Write-Host "This run is a MEMORY capture: the probe reads the client's own projectile"
 Write-Host "objects every logic tick and logs what it found (projfind / projvote /"
-Write-Host "projmem lines).  Nothing needs typing into the game; do not run other"
-Write-Host "steering scripts during the capture.  When you are done, press Enter here"
-Write-Host "so the run is closed out with a summary."
+Write-Host "projmem / projlearn lines).  Nothing needs typing into the game; do not run"
+Write-Host "other steering scripts during the capture.  When you are done, press Enter"
+Write-Host "here so the run is closed out with a summary."
 Write-Host "============================================"
 Write-Host ""
 
@@ -124,8 +130,8 @@ if (Test-Path -LiteralPath $log) {
 }
 $proj = @()
 if (Test-Path -LiteralPath $log) {
-    $proj = Select-String -Path $log -Pattern 'projfind|projmem|projvote|projwalk' |
-            Select-Object -First 6 | ForEach-Object { $_.Line }
+    $proj = Select-String -Path $log -Pattern 'projlearn|pinned layer|projfind|projmem|projvote|projwalk' |
+            Select-Object -First 12 | ForEach-Object { $_.Line }
 }
 $relayLog = Get-ChildItem -Path (Join-Path $repo 'proxy\work\logs') -Filter 'events-*.jsonl' -ErrorAction SilentlyContinue |
             Where-Object { $_.Length -gt 0 } |

@@ -99,7 +99,7 @@ param(
     [int] $Settle = 2000,
     [int] $WaitForProcess = 90,
     [string] $OutDir = '',
-    [string] $GamePath = "E:\SteamLibrary\steamapps\common\Darza's Dominion",
+    [string] $GamePath,
     [switch] $KeepGame,
     [switch] $NoElevate,
     [switch] $Elevated,
@@ -113,6 +113,14 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)))
+. (Join-Path (Split-Path -Parent $PSScriptRoot) 'Find-GamePath.ps1')
+try {
+    $game = Resolve-DarzaGamePath -GamePath $GamePath
+} catch {
+    Write-Host $_.Exception.Message -ForegroundColor Red
+    exit 2
+}
+$GamePath = $game.Path
 $gateSrc = Join-Path $root 'hook\tools\native\Gate1Probe\bin\DrelayGate1.dll'
 $injectorExe = Join-Path $root 'hook\obj\native\bin\NativeInject.exe'
 # The log writes "25.072 ms"; a Swedish shell would print that back as "25,072" and

@@ -14,10 +14,13 @@
 [CmdletBinding()]
 param(
     [string] $HookDll = (Join-Path (Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)) 'out\Drelay.Hook.dll'),
-    [string] $GamePath = "E:\SteamLibrary\steamapps\common\Darza's Dominion"
+    [string] $GamePath
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'Find-GamePath.ps1')
+$game = Resolve-DarzaGamePath -GamePath $GamePath
+$GamePath = $game.Path
 $failed = 0
 
 function Check {

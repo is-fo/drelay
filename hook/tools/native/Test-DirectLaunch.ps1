@@ -103,9 +103,9 @@ Write-Host "exit code : $($p.ExitCode)"
 Write-Host "elapsed   : $([math]::Round($sw.Elapsed.TotalSeconds, 2)) s"
 Write-Host "window    : $(if ($sawWindow) { 'appeared' } else { 'never' })"
 Write-Host "foreign   : [$($foreign -join ', ')]"
-Write-Host "stdout    : $([string]::IsNullOrEmpty($stdout) ? '<empty>' : '')"
+Write-Host "stdout    : $(if ([string]::IsNullOrEmpty($stdout)) { '<empty>' } else { '' })"
 if (-not [string]::IsNullOrEmpty($stdout)) { Write-Host $stdout }
-Write-Host "stderr    : $([string]::IsNullOrEmpty($stderr) ? '<empty>' : '')"
+Write-Host "stderr    : $(if ([string]::IsNullOrEmpty($stderr)) { '<empty>' } else { '' })"
 if (-not [string]::IsNullOrEmpty($stderr)) { Write-Host $stderr }
 
 if (Test-Path -LiteralPath $appIdPath) { Remove-Item -LiteralPath $appIdPath -Force }
