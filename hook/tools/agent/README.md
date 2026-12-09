@@ -19,6 +19,7 @@ it says what is proven, what is missing, and what to build next.
 | `Drelay.Inject.psm1` | the injection as a function (`Invoke-DllInjection`) so the run scripts can use it as `-Injector ps` without spawning anything | yes, both run scripts' self-tests |
 | `Read-Memory.ps1` | `ReadProcessMemory` primitive: dwords/qwords by RVA or VA, non-zero cells by default, loud on an unreadable address | yes, used to read the GC counters (GATE1 §F16) |
 | `Read-Projectiles.ps1` | reads the probe's `drelayProjectiles` spawn ring (last N spawns + counters); the event-queue half of the decision-host seam | yes: 12 live Nexus spawns, 0 rejected, amount/gap/owner fields plausible |
+| `Dodge-Live.ps1` | **the first autododge**: starts [`hook/tools/DodgeHost`](../DodgeHost) against the probe's two blocks. `-Read` (seam + ring + one decision), `-DryRun` (decide and log, never steer), `-Stop`; writes an evidence directory with `dodge.log` | offline: 16 checks green; **not yet flown live** — [§18](../../../docs/hook/aot/HANDOFF-AGENT-HOOK-DEV.md) |
 
 `Read-Memory.ps1` is also the seed of the N2 reader: it is the same `OpenProcess` +
 `ReadProcessMemory` pair the player search needs, and it makes "readable but wrong" visible
@@ -30,6 +31,12 @@ DSH refuses `OpenProcess` to a **spawned helper EXE** (`NativeInject.exe` gets
 `error 5 Access denied`) while the same call from the `pwsh` host succeeds. `Inject-Dll.ps1`
 therefore does the whole injection in-process with `Add-Type` P/Invoke. Do not replace it with
 a helper executable and do not call `NativeInject.exe` from this harness — see the handoff §3.
+
+The one exception is `Dodge-Live.ps1`: its decision code is the legacy solver
+(`hook/tools/DodgeHost` compiles the same source files), so a PowerShell re-implementation
+would be a second solver. The wrapper starts it through `dotnet DodgeHost.dll`, because an
+agent harness can launch a workspace executable with a token that opens the probe's shared
+block for read but not for write; a human shell can use the apphost.
 
 The scripts run under **both Windows PowerShell 5.1 and pwsh 7**, because the operator's own
 shell is 5.1. Two things are avoided for that: `UIntPtr` casts (5.1 cannot convert an `Int32`

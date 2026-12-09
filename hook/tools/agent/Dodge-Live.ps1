@@ -1,0 +1,182 @@
+# Dodge-Live.ps1 -- start the autododge host against an injected DrelayState probe.
+#
+# WHAT THIS IS.  `hook/tools/DodgeHost` is the decision host: it reads the probe's
+# `drelayState` (player position) and `drelayProjectiles` (spawns), runs the legacy
+# `DodgeSolver` -- compiled from `hook/managed/Drelay.Bootstrap/DodgeSolver.cs`, the same
+# source the offline harness tests -- and writes `cmdAngle`/`cmdSteer`.  The probe applies
+# the heading inside the client's own movement integrator: no key is synthesised, and the
+# game does not need the foreground.
+#
+# BEFORE IT STARTS, THE PROBE MUST BE CAPTURING.  It needs `live=1`, `hook=1` and `capture=1`
+# in `bin\drelay-state.ini`; `Start-LiveRun.ps1` writes all three.  `-Read` shows whether they
+# are in force (`hookState 1` on the integrator, a `ring` section with a moving head).
+#
+# READ THIS BEFORE THE FIRST LIVE RUN.  The dodge *steers the character*.  Start it in the
+# Nexus, where other players' projectiles are enough spawns to watch it decide; only then take
+# it into a dungeon.  While it is steering, it owns the heading -- the operator's own hands and
+# the client's keyboard are not consulted -- and `cmdSteer` is held until the threat set
+# empties.  The host releases the command on Ctrl+C, on the probe dying, and on every exit.
+#
+#   .\Dodge-Live.ps1 -Read                 # seam + ring + one decision, no writes
+#   .\Dodge-Live.ps1 -DryRun -Seconds 60   # decide and log, never steer
+#   .\Dodge-Live.ps1 -Seconds 600          # dodge live (Nexus first)
+#   .\Dodge-Live.ps1 -Stop                 # release cmdSteer from this shell
+#
+# The decision log lands in `hook\obj\native\dodge-<tag>-<stamp>\dodge.log`; one line per
+# decision, with the solver's action, reason, candidate counts and durability.  Compare
+# `ProjHit` counts before and after with `hook\tools\native\hit_join.py`.
+[CmdletBinding()]
+param(
+    [int] $Seconds = 600,
+    [string] $Tag = 'dodge',
+    [ValidateSet('balanced', 'assist', 'evasive')]
+    [string] $Preset = 'balanced',
+    [switch] $DryRun,
+    [double] $Speed = 10.0,
+    [double] $PlayerRadius = 0.25,
+    [double] $BulletRadius = 0.16,
+    [double] $MaxAge = 2.0,
+    [int[]] $IgnoreOwner = @(),
+    [switch] $Read,
+    [switch] $Stop,
+    [switch] $Quiet
+)
+
+$ErrorActionPreference = 'Stop'
+try { [void][System.Reflection.Assembly]::LoadWithPartialName('System.Core') } catch { }
+
+$here = Split-Path -Parent $MyInvocation.MyCommand.Path
+$repo = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $here))
+$project = Join-Path $repo 'hook\tools\DodgeHost'
+$dll = Join-Path $project 'bin\Release\DodgeHost.dll'
+$exe = Join-Path $project 'bin\Release\DodgeHost.exe'
+
+
+# ------------------------------------------------------------------------- -Stop
+if ($Stop) {
+    try {
+        $mmf = [System.IO.MemoryMappedFiles.MemoryMappedFile]::OpenExisting('drelayState')
+        $v = $mmf.CreateViewAccessor()
+    } catch {
+        throw "no drelayState shared block: is DrelayState.dll injected? ($($_.Exception.Message))"
+    }
+    $v.Write(192, [int]0)
+    $v.Dispose(); $mmf.Dispose()
+    Write-Host "cmdSteer=0 (dodge released)"
+    return
+}
+
+# ------------------------------------------------------------------------- build if needed
+$dotnet = Get-Command dotnet -ErrorAction SilentlyContinue
+if (-not (Test-Path -LiteralPath $dll)) {
+    if (-not $dotnet) {
+        throw "DodgeHost is not built ($dll) and dotnet is not on PATH; build it with: dotnet build -c Release $project"
+    }
+    Write-Host "building DodgeHost..."
+    Push-Location $project
+    try {
+        & $dotnet.Source build -c Release --nologo -v q
+        if ($LASTEXITCODE -ne 0) { throw "DodgeHost did not build" }
+    } finally { Pop-Location }
+}
+
+# `dotnet DodgeHost.dll` is preferred over the apphost: it is the same code, and it works from
+# every shell including an agent harness that launches workspace executables with a token that
+# cannot open the probe's shared block for write.  The apphost remains for a machine without
+# the SDK.
+if ($dotnet) {
+    $program = $dotnet.Source
+    $prefix = @($dll)
+} else {
+    $program = $exe
+    $prefix = @()
+}
+
+$culture = [System.Globalization.CultureInfo]::InvariantCulture
+$num = {
+    param([double] $v)
+    return $v.ToString('0.0####', $culture)
+}
+
+# ------------------------------------------------------------------------- -Read
+if ($Read) {
+    & $program @prefix read
+    exit $LASTEXITCODE
+}
+
+# ------------------------------------------------------------------------- live
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$evidence = Join-Path $repo "hook\obj\native\$Tag-$stamp"
+New-Item -ItemType Directory -Force -Path $evidence | Out-Null
+$log = Join-Path $evidence 'dodge.log'
+
+$hostArgs = @(
+    'live',
+    '--seconds', "$Seconds",
+    '--hz', '50',
+    '--preset', $Preset,
+    '--speed', (& $num $Speed),
+    '--player-radius', (& $num $PlayerRadius),
+    '--bullet-radius', (& $num $BulletRadius),
+    '--max-age', (& $num $MaxAge),
+    '--log', $log
+)
+if ($DryRun) { $hostArgs += '--dry-run' }
+if ($Quiet) { $hostArgs += '--quiet' }
+foreach ($owner in $IgnoreOwner) { $hostArgs += @('--ignore-owner', "$owner") }
+
+Write-Host ""
+Write-Host "autododge host"
+Write-Host "  preset     : $Preset"
+Write-Host "  dry run    : $([bool]$DryRun)"
+Write-Host "  seconds    : $Seconds"
+Write-Host "  evidence   : $evidence"
+Write-Host ""
+Write-Host "The dodge steers the character. Start it in the Nexus; a dungeon only after the"
+Write-Host "decisions look sane. While cmdSteer is set the host owns the heading. Ctrl+C"
+Write-Host "releases the command, and so does the host on every exit path."
+Write-Host ""
+
+& $program @prefix @hostArgs
+$code = $LASTEXITCODE
+
+# ------------------------------------------------------------------------- summary
+$lines = @()
+if (Test-Path -LiteralPath $log) {
+    $lines = Get-Content -LiteralPath $log -ErrorAction SilentlyContinue
+}
+$actions = @{}
+foreach ($line in $lines) {
+    if ($line -match ' action=(\w+)') {
+        $a = $Matches[1]
+        if ($actions.ContainsKey($a)) { $actions[$a]++ } else { $actions[$a] = 1 }
+    }
+}
+$reasons = @{}
+foreach ($line in $lines) {
+    if ($line -match ' reason=(\w+)') {
+        $r = $Matches[1]
+        if ($reasons.ContainsKey($r)) { $reasons[$r]++ } else { $reasons[$r] = 1 }
+    }
+}
+$moves = if ($actions.ContainsKey('Move')) { $actions['Move'] } else { 0 }
+
+Write-Host ""
+[pscustomobject]@{
+    Exit      = $code
+    Decisions = $lines.Count
+    Moves     = $moves
+    Actions   = (($actions.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' ')
+    Reasons   = (($reasons.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' ')
+    Log       = $log
+} | Format-List
+
+switch ($code) {
+    0 { break }
+    2 { Write-Warning "the probe's shared blocks were not found; inject DrelayState.dll first (Start-LiveRun.ps1)" }
+    3 { Write-Warning "the movement integrator is not hooked; the probe needs hook=1 (Start-LiveRun.ps1 writes it)" }
+    4 { Write-Warning "drelayState was not the probe's block, or the probe died mid-run" }
+    5 { Write-Warning "the probe stopped publishing frames mid-run" }
+    default { Write-Warning "DodgeHost exited $code" }
+}
+exit $code
