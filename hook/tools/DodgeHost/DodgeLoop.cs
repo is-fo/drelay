@@ -269,7 +269,12 @@ namespace Drelay.DodgeHost
             DodgeDecision lastDecision = default(DodgeDecision);
 
             SharedState first = _state.Read();
-            _book.Prime(_ring == null ? 0 : _ring.Head);
+            // Start at the beginning of the ring's retained window, not at `head`: a host that
+            // starts while a volley is already in the air must see it.  Age is what makes that
+            // safe -- the book expires everything past `--max-age` on the first ingest, so this
+            // replays at most the two seconds the ring still holds, not the run before it.
+            long head = _ring == null ? 0 : _ring.Head;
+            _book.Prime(Math.Max(0, head - ProjectileRing.Capacity));
             _lastProbeFrames = first.Frames;
             _lastProbeFrameSeconds = start;
             _lastSummarySeconds = start;
