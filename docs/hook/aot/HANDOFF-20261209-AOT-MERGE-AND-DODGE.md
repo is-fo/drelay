@@ -2,8 +2,9 @@
 
 **Written:** 2026-12-09, at the end of the live-session block that began on the evening of
 2026-12-08.
-**Audience:** the next session, which first merges `feat/aot-direct-call` (`fd734d9`) and then
-continues with the live dodge.
+**Audience:** the next session. The merge of `feat/aot-direct-call` (`fd734d9`) is **done**
+(merge commit `796d519`, §4); the live seam is now the direct actuator. What remains is the
+live dodge in §5.
 **Read with:** [`HANDOFF-AGENT-HOOK-DEV.md`](HANDOFF-AGENT-HOOK-DEV.md) §15–§16 (the running
 state), [`WIRE-STATE-SPEC.md`](WIRE-STATE-SPEC.md) (what the wire carries),
 [`NATIVE-OPERATOR-RUNS.md`](NATIVE-OPERATOR-RUNS.md) §E (the operator protocol).
@@ -25,8 +26,8 @@ the enemy positions.
 
 The immediate work order:
 
-1. ~~**Fetch and merge `feat/aot-direct-call`**~~ — **done 2026-12-09**, see §4. The live seam is
-   now the direct actuator (no `SendInput`); `hook=1` is written by `Start-LiveRun.ps1`.
+1. ~~**Fetch and merge `feat/aot-direct-call`**~~ — **done 2026-12-09 (`796d519`)**, see §4. The
+   live seam is now the direct actuator (no `SendInput`); `hook=1` is written by `Start-LiveRun.ps1`.
 2. **Prove the merge** — `Test-StateProbe.ps1` (22 checks), `Test-NativeTools.ps1`, then a
    Nexus smoke run (`Start-LiveRun.ps1`) and check `spawn`, `projectiles frames=`, and a
    steering command still behave.
@@ -113,9 +114,9 @@ pick a default (10 u/s) and a slow-family exception.
 
 ## 4. Merging `feat/aot-direct-call` (`fd734d9`)
 
-**Done, 2026-12-09.** The branch was one commit (`fd734d9`) on top of merge-base `a8c4c4d`, with
-`master` eight commits ahead of that base. It is a real 3-way merge, not a fast-forward.
-Resolution decisions worth keeping:
+**Done, 2026-12-09 (merge commit `796d519`).** The branch was one commit (`fd734d9`) on top of
+merge-base `a8c4c4d`, with `master` eight commits ahead of that base. It is a real 3-way merge,
+not a fast-forward. Resolution decisions worth keeping:
 
 - **`StateProbe.cpp` keeps both halves.** The projectile ring (`ProjShared`, `ParseProjectiles`,
   `PushProjectile`, `spawn` log) is untouched and still frame-source agnostic. The direct-call

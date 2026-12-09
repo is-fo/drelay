@@ -824,7 +824,8 @@ still press keys to find and calibrate `MoveAngle`; they are measurement tools, 
 | **the frame anchor moved** | the pinned `0x2c60e5` is not called on this machine's path; the live once-per-frame site is `0x6e91a1` at ~90 Hz |
 | **new tools** | `hook/tools/agent/Drive-Live.ps1` (`-Read`, `-Drive`, `-Call`, `-Cardinals`, `-Stop`); `StateProbe` gained `hook`/`watch`/`objdump` modes and the direct-call shared block |
 
-**Merged into `master` 2026-12-09 (`fd734d9`).** `ControlThread` is now bookkeeping only: the
+**Merged into `master` 2026-12-09 (merge commit `796d519`, branch tip `fd734d9`).**
+`ControlThread` is now bookkeeping only: the
 live `cmdAngle`/`cmdSteer` seam is applied by the integrator detour, so `SendInput` is no longer
 on the live path (it survives in discovery/watch, which use keys to find and calibrate the
 field). The `Shared` block keeps the direct-call fields at 200–268 and moved `steerCopies`/
