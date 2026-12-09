@@ -1,0 +1,166 @@
+# Test-DodgeHost.ps1 -- the host's own checks, a synthetic live loop, and a seam read.
+#
+# THREE LAYERS, EACH NAMED FOR WHAT IT CAN PROVE.
+#
+#   selftest   the adapter and the real solver on hand-built snapshots: the spawn model, the fan
+#              expansion, the ring cursor, the command mapping.  No game, no probe, no mapping.
+#   sim        the production live loop against an in-process synthetic probe: polling, the
+#              staleness guard, the decision, the write, and the release on shutdown.  Every
+#              line above the probe boundary is the same code a live run executes.
+#   read       the real memory-mapped offsets, against a block this script creates with
+#              StateProbe.cpp's layout.  This is the check that catches a field that moved:
+#              selftest and sim would both still pass, and every live decision would be wrong.
+#
+#   .\Test-DodgeHost.ps1              # build, then all three
+#   .\Test-DodgeHost.ps1 -NoBuild     # use the last build
+#
+# Exit codes: 0 = every check passed, 1 = a check failed, 2 = the host would not build.
+[CmdletBinding()]
+param([switch] $NoBuild)
+
+$ErrorActionPreference = 'Stop'
+try { [void][System.Reflection.Assembly]::LoadWithPartialName('System.Core') } catch { }
+
+$here = Split-Path -Parent $MyInvocation.MyCommand.Path
+$dll = Join-Path $here 'bin\Release\DodgeHost.dll'
+$exe = Join-Path $here 'bin\Release\DodgeHost.exe'
+$obj = Join-Path (Split-Path -Parent (Split-Path -Parent $here)) 'obj\DodgeHost'
+$ev = Join-Path $obj ('test-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+
+$failed = 0
+function Check {
+    param([string] $Name, [bool] $Ok, [string] $Detail = '')
+    $word = if ($Ok) { 'PASS' } else { 'FAIL' }
+    $colour = if ($Ok) { 'Green' } else { 'Red' }
+    Write-Host ("  {0,-58} {1}  {2}" -f $Name, $word, $Detail) -ForegroundColor $colour
+    if (-not $Ok) { $script:failed++ }
+}
+
+# The apphost works for a human shell.  Under the agent's harness the apphost can be launched
+# with a restricted token that cannot open a shared section for write; `dotnet DodgeHost.dll`
+# runs the same code through the SDK host and does not have that problem.  Prefer `dotnet` so
+# this test means the same thing in both places.
+$dotnet = Get-Command dotnet -ErrorAction SilentlyContinue
+function Host-Program { if ($dotnet) { return @($dotnet.Source, $dll) } return @($exe) }
+
+# ------------------------------------------------------------------------- build
+if (-not $NoBuild) {
+    Push-Location $here
+    try {
+        $out = & dotnet build -c Release --nologo -v q 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host ($out -join "`n")
+            Write-Host "the host did not build"
+            exit 2
+        }
+    } finally { Pop-Location }
+}
+if (-not (Test-Path -LiteralPath $dll)) {
+    Write-Host "no build at $dll"
+    exit 2
+}
+
+function Invoke-Host {
+    param([string[]] $HostArgs)
+    $prog = Host-Program
+    $program = $prog[0]
+    $rest = @($prog | Select-Object -Skip 1) + $HostArgs
+    $out = & $program @rest 2>&1
+    return [pscustomobject]@{ Code = $LASTEXITCODE; Lines = @($out); Text = ($out -join "`n") }
+}
+
+# ------------------------------------------------------------------------- selftest
+Write-Host "selftest"
+$r = Invoke-Host @('selftest')
+Write-Host $r.Text
+Check 'selftest exits green' ($r.Code -eq 0) "exit=$($r.Code)"
+
+# ------------------------------------------------------------------------- sim
+Write-Host ""
+Write-Host "sim -- the production loop against a synthetic probe"
+$s = Invoke-Host @('sim', '--seconds', '3', '--quiet')
+Write-Host $s.Text
+Check 'sim exits 0' ($s.Code -eq 0) "exit=$($s.Code)"
+Check 'sim reports PASS' ($s.Text -match 'sim PASS') ''
+Check 'sim dodged and released' ($s.Text -match 'steerSaw=True' -and $s.Text -match 'steerAtEnd=False') ''
+
+# ------------------------------------------------------------------------- read
+Write-Host ""
+Write-Host "read -- the real shared-block offsets"
+
+function Write-F32 {
+    param($View, [int] $Offset, [double] $Value)
+    $bits = [BitConverter]::ToInt32([BitConverter]::GetBytes([single]$Value), 0)
+    $View.Write($Offset, $bits)
+}
+function Read-F32 {
+    param($View, [int] $Offset)
+    $bytes = [BitConverter]::GetBytes($View.ReadInt32($Offset))
+    return [BitConverter]::ToSingle($bytes, 0)
+}
+
+if (-not (Test-Path -LiteralPath $ev)) { New-Item -ItemType Directory -Force -Path $ev | Out-Null }
+
+$stateMap = $null
+$ringMap = $null
+try {
+    $stateMap = [System.IO.MemoryMappedFiles.MemoryMappedFile]::CreateNew('drelayState', 4096)
+    $state = $stateMap.CreateViewAccessor()
+    $state.Write(0, [uint32]0x44525354)     # DRST
+    $state.Write(4, [uint32]1)
+    $state.Write(8, [uint32]$PID)
+    $state.Write(16, [long]123)
+    Write-F32 $state 56 12.5                # playerX
+    Write-F32 $state 60 -3.25               # playerY
+    $state.Write(64, [uint32]77)
+    $state.Write(80, [uint32]420)
+    $state.Write(84, [uint32]500)
+    $state.Write(216, [int]1)               # hookState
+
+    $ringMap = [System.IO.MemoryMappedFiles.MemoryMappedFile]::CreateNew('drelayProjectiles', 48 + 80 * 256)
+    $ring = $ringMap.CreateViewAccessor()
+    $ring.Write(0, [uint32]0x44525052)      # DRPR
+    $ring.Write(4, [uint32]1)
+    $ring.Write(8, [uint32]$PID)
+    $ring.Write(16, [long]1)                # head: one record
+    $ring.Write(24, [long]1)                # spawns
+    $ring.Write(32, [long]1)                # frames
+    $o = 48
+    $qpf = [System.Diagnostics.Stopwatch]::Frequency
+    $qpc = [System.Diagnostics.Stopwatch]::GetTimestamp() - [long](0.6 * $qpf)
+    $ring.Write($o + 0, [long]$qpc)
+    Write-F32 $ring ($o + 8) 17.5           # x: five units east of the player at (12.5,-3.25)
+    Write-F32 $ring ($o + 12) -3.25         # y
+    Write-F32 $ring ($o + 16) ([math]::PI)  # angle: west, at the player
+    Write-F32 $ring ($o + 20) 0.0           # angleGap
+    $ring.Write($o + 40, [int]777)          # ownerId
+    $ring.Write($o + 44, [int]9000)         # startId
+    $ring.Write($o + 48, [int]1136)         # ownerType
+    $ring.Write($o + 56, [int]25)           # damage
+    $ring.Write($o + 72, [byte]0)           # index
+    $ring.Write($o + 73, [byte]0)           # slotIndex
+    $ring.Write($o + 74, [byte]1)           # amount
+
+    $read = Invoke-Host @('read')
+    $readFile = Join-Path $ev 'read.txt'
+    Set-Content -LiteralPath $readFile -Value $read.Text
+    Write-Host $read.Text
+    Check 'read exits 0' ($read.Code -eq 0) "exit=$($read.Code)"
+    Check 'read finds the state block' ($read.Text -match 'magic\s+0x44525354') ''
+    Check 'read decodes the player position' ($read.Text -match 'player\s+\(12\.500, -3\.250\)') ''
+    Check 'read decodes the ring header' ($read.Text -match 'spawns 1\s+frames 1') ''
+    Check 'read expands the spawn into one threat' ($read.Text -match 'threats \(1\)') ''
+    Check 'read decides on it' ($read.Text -match 'decision' -and $read.Text -match '(Move|Escape|NoAdmissible)') ''
+} finally {
+    if ($ringMap) { $ringMap.Dispose() }
+    if ($stateMap) { $stateMap.Dispose() }
+}
+
+if ($failed -eq 0) {
+    Write-Host ""
+    Write-Host "all DodgeHost checks PASS" -ForegroundColor Green
+    exit 0
+}
+Write-Host ""
+Write-Host "$failed check(s) FAILED; evidence kept at $ev" -ForegroundColor Red
+exit 1

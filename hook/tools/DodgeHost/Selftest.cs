@@ -1,0 +1,300 @@
+// Selftest.cs -- the offline checks for the host's own half.
+//
+// WHAT THESE PROVE, AND WHAT THEY DO NOT.
+//
+// They prove the adapter: that the spawn model produces the trajectory the solver expects
+// (age-anchored, fan-expanded, frozen past its assumed lifetime), that the ring cursor wraps
+// and counts what it lost, that the settings that are supposed to be measurements are the
+// measured values, and that the host maps a decision to a command the way the probe's two
+// cells require.  They also exercise the real `DodgeSolver` on hand-built threats, so a change
+// to the solver that breaks "a head-on threat produces a safe move" fails here.
+//
+// They do NOT prove the client.  Only a live run can say whether a straight line at 10 u/s is
+// a good model of the projectile that is actually flying at the character; the solver's own
+// `DodgeSnapshot` contract and the join of `ProjHit` to its spawn are the instruments for that
+// question, and they live in the capture evidence, not here.
+
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using Drelay.Bootstrap;
+
+namespace Drelay.DodgeHost
+{
+    internal static class Selftest
+    {
+        private static int _passed;
+        private static int _failed;
+
+        public static int Run()
+        {
+            _passed = 0;
+            _failed = 0;
+            HostOptions options = new HostOptions();
+            double now = 100.0;
+
+            Check("empty snapshot is NoThreat", () =>
+            {
+                DodgeSnapshot s = NewSnapshot(options, now);
+                DodgeDecision d = NewSolver(options).Decide(s);
+                return d.Action == DodgeAction.None && d.Reason == DodgeReason.NoThreat;
+            });
+
+            Check("a stale snapshot is Degraded", () =>
+            {
+                DodgeSnapshot s = NewSnapshot(options, now, stale: true);
+                DodgeDecision d = NewSolver(options).Decide(s);
+                return d.Action == DodgeAction.Degraded;
+            });
+
+            Check("head-on threat produces a safe move", () =>
+            {
+                DodgeSnapshot s = NewSnapshot(options, now);
+                // Bullet spawned 8 units east 0.2 s ago, travelling west at the measured 10 u/s.
+                AddLinear(s, options, 8.0f, 0.0f, (float)Math.PI, 0.2f, now);
+                DodgeDecision d = NewSolver(options).Decide(s);
+                if (d.Action != DodgeAction.Move) return false;
+                double sep = MinSeparation(s, d.HeadingRadians, 0.5);
+                double toward = Math.Abs(Math.Atan2(Math.Sin(d.HeadingRadians), Math.Cos(d.HeadingRadians)));
+                bool intoTheBullet = toward < (Math.PI / 4.0);   // heading within 45 deg of due east
+                return !intoTheBullet && sep > 0.5;
+            });
+
+            Check("an already-touching threat still evaluates the frame", () =>
+            {
+                DodgeSnapshot s = NewSnapshot(options, now);
+                AddLinear(s, options, 0.1f, 0.0f, (float)Math.PI, 0.0f, now);
+                DodgeDecision d = NewSolver(options).Decide(s);
+                return d.Action != DodgeAction.Degraded && d.EvaluatedCount > 0;
+            });
+
+            Check("trajectory is age-anchored and 21 x 30 ms", () =>
+            {
+                DodgeSnapshot s = NewSnapshot(options, now);
+                AddLinear(s, options, 8.0f, 0.0f, (float)Math.PI, 0.2f, now);
+                Trajectory t = s.Threats[0];
+                // At age 0.2 the bullet is 2.0 units west of its spawn, i.e. at (6,0).
+                bool liveOk = Math.Abs(t.LiveX - 6.0f) < 0.01f && Math.Abs(t.LiveY) < 0.01f;
+                bool gridOk = t.Count == 21 && Math.Abs(t.StepMs - 30.0f) < 0.001f;
+                // And 300 ms later it is at (3,0), which the sample grid must carry.
+                bool sampleOk = Math.Abs(t.XAt(10) - 3.0f) < 0.05f;
+                return liveOk && gridOk && sampleOk;
+            });
+
+            Check("samples freeze past the assumed lifetime", () =>
+            {
+                HostOptions shortLife = new HostOptions { Lifetime = 2.0 };
+                DodgeSnapshot s = NewSnapshot(shortLife, now);
+                AddLinear(s, shortLife, 8.0f, 0.0f, (float)Math.PI, 1.9f, now);
+                Trajectory t = s.Threats[0];
+                int n = t.Count;
+                return Math.Abs(t.Xs[n - 1] - t.Xs[n - 2]) < 1e-5f;
+            });
+
+            Check("a fan is expanded per bullet, 72 degrees apart", () =>
+            {
+                HostOptions o = new HostOptions();
+                ThreatBook book = new ThreatBook();
+                SpawnRec rec = SyntheticSpawn(10.0f, 0.0f, 0.0f, now - 0.1, o);
+                rec.Amount = 5;
+                rec.AngleGap = 72.0f;
+                book.Add(rec);
+                DodgeSnapshot s = NewSnapshot(o, now);
+                book.Expire(now, o);
+                book.Fill(s, now, o);
+                if (s.Threats.Count != 5) return false;
+                List<double> angles = new List<double>();
+                for (int i = 0; i < s.Threats.Count; i++)
+                {
+                    Trajectory t = s.Threats[i];
+                    angles.Add(Math.Atan2(t.Ys[1] - t.Ys[0], t.Xs[1] - t.Xs[0]) * (180.0 / Math.PI));
+                }
+                angles.Sort();
+                for (int i = 0; i < angles.Count; i++)
+                {
+                    double expected = -144.0 + (72.0 * i);
+                    if (Math.Abs(angles[i] - expected) > 0.01) return false;
+                }
+                return true;
+            });
+
+            Check("spawns older than --max-age are dropped", () =>
+            {
+                HostOptions o = new HostOptions();
+                ThreatBook book = new ThreatBook();
+                book.Add(SyntheticSpawn(5.0f, 0.0f, 0.0f, now - 3.0, o));
+                book.Expire(now, o);
+                return book.SpawnCount == 0;
+            });
+
+            Check("ring cursor wraps, counts drops, and re-primes", () =>
+            {
+                RingCursor c = default(RingCursor);
+                c.Prime(0);
+                long first;
+                int count;
+                c.Advance(3, 256, out first, out count);
+                if (first != 0 || count != 3 || c.Dropped != 0) return false;
+                c.Advance(300, 256, out first, out count);
+                if (first != 44 || count != 256 || c.Dropped != 41) return false;
+                c.Advance(300, 256, out first, out count);
+                if (count != 0) return false;
+                c.Advance(5, 256, out first, out count);   // probe restarted
+                return count == 0 && c.Next == 5;
+            });
+
+            Check("the measured speed law is the configured one", () =>
+            {
+                HostOptions o = new HostOptions();
+                return Math.Abs(ThreatBook.SpeedFor(1136, o) - 4.8f) < 1e-4f
+                    && Math.Abs(ThreatBook.SpeedFor(999, o) - 10.0f) < 1e-4f;
+            });
+
+            Check("AngleGap is converted from degrees", () =>
+            {
+                HostOptions o = new HostOptions();
+                return Math.Abs(ThreatBook.GapRadians(90.0f, o) - (Math.PI / 2.0)) < 1e-5
+                    && Math.Abs(ThreatBook.GapRadians(90.0f, new HostOptions { GapIsDegrees = false }) - 90.0f) < 1e-5;
+            });
+
+            Check("only Move becomes a command", () =>
+            {
+                DodgeDecision move = default(DodgeDecision); move.Action = DodgeAction.Move;
+                DodgeDecision none = default(DodgeDecision); none.Action = DodgeAction.None;
+                DodgeDecision escape = default(DodgeDecision); escape.Action = DodgeAction.Escape;
+                DodgeDecision degraded = default(DodgeDecision); degraded.Action = DodgeAction.Degraded;
+                return DodgeLoop.ShouldSteer(move) && !DodgeLoop.ShouldSteer(none)
+                    && !DodgeLoop.ShouldSteer(escape) && !DodgeLoop.ShouldSteer(degraded);
+            });
+
+            Check("the preset is a real preset", () =>
+            {
+                HostOptions o = new HostOptions { Preset = "assist" };
+                DodgeConfig c = DodgeLoop.ConfigFor(o);
+                return c.PresetName == "assist" && c.SampleCount == 21;
+            });
+
+            Console.WriteLine();
+            Console.WriteLine("{0}/{1} PASS", _passed, _passed + _failed);
+            return _failed == 0 ? 0 : 1;
+        }
+
+        private static DodgeSolver NewSolver(HostOptions options)
+        {
+            return new DodgeSolver(DodgeLoop.ConfigFor(options));
+        }
+
+        private static DodgeSnapshot NewSnapshot(HostOptions options, double now, bool stale = false)
+        {
+            DodgeSnapshot s = new DodgeSnapshot();
+            s.Frame = 0;
+            s.ClockMs = (float)(now * 1000.0);
+            s.FrameSeconds = 1.0f / 60.0f;
+            s.Stale = stale;
+            s.Grid = default(CollisionWindow);
+
+            PlayerView p = default(PlayerView);
+            p.X = 0.0f;
+            p.Y = 0.0f;
+            p.Radius = (float)options.PlayerRadius;
+            p.Health = 100.0;
+            p.SpeedPerSecond = (float)options.Speed;
+            p.Moving = true;
+            p.IntentValid = false;
+            p.Dead = false;
+            p.SafeWorld = false;
+            s.Player = p;
+            return s;
+        }
+
+        /// <summary>Adds one wire-equivalent bullet: spawn position, heading, flight age.</summary>
+        private static void AddLinear(DodgeSnapshot s, HostOptions options,
+                                      float spawnX, float spawnY, float angle, float age, double now)
+        {
+            SpawnRec rec = SyntheticSpawn(spawnX, spawnY, angle, now - age, options);
+            ThreatBook.Candidate c = default(ThreatBook.Candidate);
+            c.Spawn = rec;
+            c.Bullet = 0;
+            c.Amount = 1;
+            c.Angle = angle;
+            c.Age = age;
+            Trajectory t = new Trajectory();
+            ThreatBook.FillTrajectory(t, c, options);
+            s.Threats.Add(t);
+        }
+
+        private static SpawnRec SyntheticSpawn(float x, float y, float angle, double spawnSeconds, HostOptions options)
+        {
+            SpawnRec rec = default(SpawnRec);
+            rec.X = x;
+            rec.Y = y;
+            rec.Angle = angle;
+            rec.AngleGap = 0.0f;
+            rec.Amount = 1;
+            rec.OwnerType = 0;
+            rec.Index = 0;
+            rec.StartId = 1;
+            rec.OwnerId = 2;
+            rec.SpawnSeconds = spawnSeconds;
+            rec.Damage = 10;
+            return rec;
+        }
+
+        /// <summary>
+        /// The closest approach over `horizon` seconds between the player walking a straight
+        /// line at the configured speed along `heading` and the threat's sampled path.  This is
+        /// deliberately a different arithmetic from the solver's own test: if the solver and the
+        /// check agreed because they share code, the check would prove nothing.
+        /// </summary>
+        private static double MinSeparation(DodgeSnapshot s, float heading, double horizon)
+        {
+            double speed = s.Player.SpeedPerSecond;
+            double min = double.MaxValue;
+            for (int i = 0; i <= 200; i++)
+            {
+                double t = horizon * i / 200.0;
+                double px = s.Player.X + speed * t * Math.Cos(heading);
+                double py = s.Player.Y + speed * t * Math.Sin(heading);
+                foreach (Trajectory tr in s.Threats)
+                {
+                    double bx = SampleAt(tr, t, true);
+                    double by = SampleAt(tr, t, false);
+                    double dx = bx - px;
+                    double dy = by - py;
+                    double d = Math.Sqrt((dx * dx) + (dy * dy));
+                    if (d < min) min = d;
+                }
+            }
+            return min;
+        }
+
+        private static double SampleAt(Trajectory t, double seconds, bool xAxis)
+        {
+            double index = (seconds * 1000.0) / t.StepMs;
+            if (index <= 0.0) return xAxis ? t.Xs[0] : t.Ys[0];
+            if (index >= t.Count - 1) return xAxis ? t.Xs[t.Count - 1] : t.Ys[t.Count - 1];
+            int i = (int)index;
+            double f = index - i;
+            double a = xAxis ? t.Xs[i] : t.Ys[i];
+            double b = xAxis ? t.Xs[i + 1] : t.Ys[i + 1];
+            return a + ((b - a) * f);
+        }
+
+        private static void Check(string name, Func<bool> body)
+        {
+            string detail = "";
+            bool ok;
+            try
+            {
+                ok = body();
+            }
+            catch (Exception ex)
+            {
+                ok = false;
+                detail = ex.GetType().Name + ": " + ex.Message;
+            }
+            if (ok) _passed++; else _failed++;
+            Console.WriteLine("  {0,-58} {1}  {2}", name, ok ? "PASS" : "FAIL", detail);
+        }
+    }
+}
