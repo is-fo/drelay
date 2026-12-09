@@ -13,8 +13,8 @@ managed build's **sensor half** (`DodgeAdapter`, `TrajectorySampler`, `EnemyRead
 `DungeonMap`) and its **actuator conversions** (`SteeringPilot`). This pass ports every piece
 of that half the probe's data can support: the measured player speed and course, the player's
 own input as intent, the `MoveSpeed` multiplier, the `stand` → `Stop` policy that the presets
-carry, and the old admission test (`CouldReach` + the linearity gate). Offline: **29/29 host
-selftest, 30 host checks, 63 probe checks, 0 failed.** What cannot be ported yet is named in
+carry, and the old admission test (`CouldReach` + the linearity gate). Offline: **33/33 host
+selftest, 28 host checks, 64 probe checks, 0 failed.** What cannot be ported yet is named in
 §3 with the offset or read it needs — that is the honest end of the current sensor.
 
 ---
@@ -144,15 +144,15 @@ The full inventory of the old build's modules and what each does is
 
 ## 4. Offline coverage
 
-- **`DodgeHost selftest`: 29/29.** Seven new checks for the port: speed from consecutive
+- **`DodgeHost selftest`: 33/33.** Nine new checks for the port: speed from consecutive
   positions, the written-scale divisor, a blocked frame holding speed and course for exactly
   `CourseHoldFrames`, `Normalize`, the command-conversion mirror, `CouldReach` (crossing admitted, passing refused), and
   `Projectable` (moving true, stationary false). The command check now asserts the three-way
   `Move` / `StandSafe+StandStops` / nothing mapping.
-- **`Test-DodgeHost.ps1`: 27 checks.** The fabricated `drelayState` now carries the input
+- **`Test-DodgeHost.ps1`: 28 checks.** The fabricated `drelayState` now carries the input
   fields; `read` must print them, and a one-second **live** run (no `--dry-run`) must leave
   `cmdSteer=0` and a real `cmdScale` in the block — the release and the multiplier, end to end.
-- **`Test-StateProbe.ps1`: 63 checks.** The fabricated world now has the scene → input chain the
+- **`Test-StateProbe.ps1`: 64 checks.** The fabricated world now has the scene → input chain the
   integrator resolves, and the detour must log `input read angle=1.25000 moving=1 speed=0.7000`
   with `valid=1` — i.e. the whole `World+0x278 → scene+0x2D0 → fields` read is covered offline.
 
@@ -227,3 +227,100 @@ fabricated `World+0x278 → scene+0x2D0 → input` chain).
    trajectories become the client's own; the observed-velocity model is the honest stopgap.
 4. **Enemy bodies** (rule 7) — `World.GetEnemies()` or a second learned table.
 5. **Player radius / dead / safe** — the cheap remaining fields.
+
+---
+
+## 8. The first live run, and the defect it found
+
+`projmem11-20261209-172141` (`dodge.log`, 7 571 decisions over 151 s at 50 Hz) and its probe log
+`dodgerun-projmem11-20261209-172046`. The operator's report: *"projectile/danger detection is a
+bit off, it is possible to manually walk into a projectile and the autododge does not dodge as
+much as it could … worse than the JIT implementation."*
+
+**What the run shows.** `src=M` on every frame (the memory walk decided), zone 3 throughout,
+`mt=0x7ff76ed10db0` with `count` 6-8 and `vel` 4-6 (the reader working), threats present on
+4 911 of 7 571 frames (max 9), 15 hp drops. So detection existed and the dodge did move
+(`steer=1` on 2 902 frames, `Move` on 2 841, `cmdScale` 0.35/0.7 used on 1 153). And yet:
+
+```
+spd  mean 37.6, max 40.0, min 8.2        # 40 u/s is the PlayerMotion clamp
+player displacement per host frame:  zero on 7 430 of 7 570 frames, 2-8.6 u on the rest
+probe:  moves=807-817   (wire Move packets)      projmem frames≈14 352  (walks)
+```
+
+**The defect: the dodge steered on the wire's player position.** `drelayState.playerX/Y` is the
+`Move` packet's position and updates at ~5 Hz; the managed adapter read `Player.Position` from
+the object every frame (~52 Hz). Two consequences, both exactly what the operator felt:
+
+1. **Every distance was computed from a stale character.** A bullet about to reach the player
+   looks far away when the position it is measured against is up to 200 ms and several units
+   behind — so the frame reads `NoThreat`/`IntentSafe`. 13 of the 15 hits landed on frames
+   whose decision was `NoThreat` (1-2 threats visible, none "reaching").
+2. **The speed measurement was garbage, and pinned at its ceiling.** A 2-8 u jump divided by one
+   20 ms frame is 100-430 u/s, clamped to 40 — thirteen times a real walk. The solver's
+   candidate budget is `SpeedPerSecond * frameSeconds` (`DodgeSolver.cs:1104`), so it believed
+   it could outrun anything, which is precisely "does not dodge as much as it could". The old
+   `Hysteresis`/`IntentSafe` verdicts are then built on that false reach.
+
+**The fix.** The walk already reads the live player position on every tick
+(`PmReadPlayerPos`, the same `World+0x3E8 → Player+0x148`); it now publishes it as the
+authority:
+
+- `drelayProjMem.playerOK` at `+108`: the object read succeeded this walk. A failed read
+  publishes `(0,0)`, and the flag is what stops a host steering the character to the origin.
+- the periodic line carries `pok=N ppos=(x,y)`, so the two positions can be compared after a
+  run;
+- `DodgeLoop.PreferLivePosition` uses the walk's position when `playerOK`, else the wire's;
+  `PlayerMotion` updates **only** from the live source (a 5 Hz position must not be measured);
+- the speed divides by the **unclamped** frame time: the solver's `FrameSeconds` stays clamped
+  to 1/30 so a stalled frame cannot buy a huge candidate budget, but clamping the *measurement*
+  turns a 100 ms stall into a 3x speed;
+- liveness gains `drelayProjMem.frames` as a witness — a quiet second (standing still, nothing
+  received) froze `moveSeq`/`sendFrames`/`recvFrames` and degraded 199 of this run's frames,
+  while the walk publishes every logic tick;
+- the decision log carries `pos=L|W`, so the next run says which source decided, per frame.
+
+Offline: 33/33 host selftest (four new checks: the position preference with a failed read,
+the walk's counter keeping a quiet client alive, the blind rule, and the ring's freshness test),
+28 host checks (the fabricated block's wire player is now deliberately wrong, and the decision
+must still put the threat 5.00 u away), and 64 probe checks (`pok=1 ppos=…`).
+
+### 8.1 The second finding: a walk that learns a static class is silently blind
+
+The capture the operator pointed at (`projmem11-20261209-164357`) is a different failure, and
+it is not the consumer's: the learning pass picked the **static anchor class** again.
+
+```
+projnear spawn=(104.09,126.16) ang=5.933 n=1 | 0x7ff70975b1b0@13.09 dir=(0.00,1.00)
+projfind mt=0x7ff70975b1b0 LEARNED from 7/7 votes moved=0 after 2594 frames watched=0.76s
+          (of 1 tables: 0x7ff70975b1b0:7/0)
+projmem bullets n=12 first=(120.744,113.912) vel=(0.00,0.00) mt=0x7ff70975b1b0
+projmem vel NONE: 181 frames of 6 bullets with no velocity (prevmiss=27 … same=2633)
+… then count=0 for the remaining ~29 000 walks
+```
+
+`moved=0` means the movement rule could not choose (no second table voted), so the **vote
+fallback** decided on 7/7 ballots — the same failure runs 3/B/5/7/8 recorded, from the class
+standing at the announcements with `dir=(0,1)`. The class that *was* moving
+(`0x7ff709767df0` 12-21/18-21, `0x7ff709760bc0` 9-11/11-18) never received a vote: the matcher's
+distance gate is still the open item (`listoff=392` / vote geometry, handoff §2 of the reader
+page). Note also that `projmove` claims "plus the learned one" but only lists the learned table
+when it is already among the top movers, so this log never shows it at all — an instrument gap,
+not a decision one.
+
+For a dodge run the consequence is total: `state=2` with `count=0` for ever is a host that
+decides `NoThreat` every frame while bullets fly. So the host now guards it:
+
+- **`DodgeLoop.WalkIsBlind`**: armed + no bullets + **the wire has a spawn younger than
+  `BlindSeconds` (1.5 s)** + the walk has been empty that long. All four conditions, because a
+  quiet zone is not blindness.
+- The fallback is the wire ring — the JIT build's own model — so it is never worse than the old
+  implementation, and `blind=YES, for N frames` is printed by `DodgeHost read` with `src=R` in
+  the decision log.
+- **It applies to `--source auto` only.** `--source mem` means memory, blindness included: a run
+  that wants to see the walk's defect must not be handed the wire model underneath it.
+
+**What the next run must show.** `pos=L` on essentially every frame, `spd=` in the 8-12 band for
+a normal walk (not 40), and the hit frames to carry a threat that the solver calls reaching.
+If `pos=W` appears while `projmem state=2`, the walk's player read is failing (`pok=0`) and the
+fallback is the wire position — the fix is then `playerxoff`-style, not the host's.

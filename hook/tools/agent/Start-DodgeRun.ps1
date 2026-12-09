@@ -70,6 +70,11 @@ if (-not $NoLaunch) {
     # `dumpwire=0`: the dodge needs `capture=1` for the recv hook that parses 0x56, but not
     # the hex dumps of every frame.  `spawnlog=1` keeps the durable spawn lines, which are
     # the after-run evidence for what the host was reacting to.
+    #
+    # `projmem=1` IS THE POINT OF THIS RUN. The host's default source is `auto`, which uses
+    # the memory walk the moment it is armed and only falls back to the wire ring before
+    # that. Without this line there is no `drelayProjMem`, every frame reads `src=ring`, and
+    # the run would prove nothing about the live bullets (HANDOFF-20261209-PROJMEM-CONSUMER).
     $ini = @"
 log=$probeLog
 frameriva=0x2c60e5
@@ -85,6 +90,8 @@ hookrva=0x45b350
 steerkey=$SteerKey
 focusguard=1
 spawnlog=1
+projmem=1
+projfind=1
 "@
     Set-Content -LiteralPath (Join-Path $probe 'bin\drelay-state.ini') -Value $ini -Encoding ascii
 

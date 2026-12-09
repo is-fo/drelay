@@ -166,6 +166,11 @@ Check 'every published bullet carries its velocity in the snapshot' `
     (($wt | Select-String -Pattern 'projmem state=2 .*count=([1-9]\d*) vel=([1-9]\d*)').Count -gt 0)
 Check 'the walk is armed (state=2) and publishes a non-zero count' `
     (($wt | Select-String -Pattern 'projmem state=2 mt=0x[0-9a-f]+ count=[1-9]').Count -gt 0)
+# The LIVE player position: read from the player object on every walk, with a validity flag.
+# The dodge must steer on this, not on `drelayState.playerX` (the wire `Move` position, ~5 Hz):
+# run projmem11 measured zero displacement on 7 430 of 7 570 host frames with the wire source.
+$pok = $wt | Select-String -Pattern 'projmem state=\d+ .*pok=1 ppos=\([-0-9.]+,[-0-9.]+\)' | Select-Object -First 1
+Check 'the walk publishes the live player position and its validity' ($null -ne $pok) $(if ($pok) { $pok.Line.Trim() } else { '' })
 # The record serial is zone-scoped (run 9 saw 1457/1458 in two consecutive zones),
 # so a consumer keyed on it must know when the zone changed. The walk publishes the
 # generation; zero means it never adopted a layer, which would be a silent identity bug.

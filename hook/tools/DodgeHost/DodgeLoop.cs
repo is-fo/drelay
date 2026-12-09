@@ -53,6 +53,10 @@ namespace Drelay.DodgeHost
         private ProjMemBlock _projmem;
         private ProjMemSnapshot _projSnap;
         private string _projError;
+        private bool _livePos;
+        private double _memEmptySince;
+        private string _source = "N";
+        private long _blindFrames;
         private StreamWriter _log;
         private volatile bool _stop;
         private bool _ownsState;
@@ -308,7 +312,9 @@ namespace Drelay.DodgeHost
 
                 RefreshProjMem();
                 PrintProjMem();
-                BuildSnapshot(st, now, 1.0 / _options.Hz, stale: false);
+                float rpx, rpy;
+                ResolvePosition(st, out rpx, out rpy);
+                BuildSnapshot(st, now, 1.0 / _options.Hz, stale: false, rpx, rpy);
                 DodgeDecision d = _solver.Decide(_snapshot);
                 PrintThreats();
                 PrintDecisionHeader();
@@ -336,7 +342,9 @@ namespace Drelay.DodgeHost
             // replays at most the two seconds the ring still holds, not the run before it.
             long head = _ring == null ? 0 : _ring.Head;
             _book.Prime(Math.Max(0, head - ProjectileRing.Capacity));
-            _liveness.Prime(start, first.MoveSeq, first.SendFrames, first.RecvFrames);
+            RefreshProjMem();
+            _liveness.Prime(start, first.MoveSeq, first.SendFrames, first.RecvFrames,
+                _projSnap != null ? _projSnap.Frames : 0);
             _lastSummarySeconds = start;
             Console.CancelKeyPress += OnCancel;
 
@@ -351,7 +359,13 @@ namespace Drelay.DodgeHost
                     return 4;
                 }
 
-                LivenessState live = _liveness.Update(now, st.MoveSeq, st.SendFrames, st.RecvFrames);
+                // ONE READ PER FRAME, BEFORE EVERYTHING THAT USES IT. Its `frames` counter is a
+                // liveness witness the wire cannot fake (the walk runs on the client's logic
+                // tick, so a quiet second -- standing still, nothing received -- advances it),
+                // and its player position is the live one (see `ResolvePosition`).
+                RefreshProjMem();
+                LivenessState live = _liveness.Update(now, st.MoveSeq, st.SendFrames, st.RecvFrames,
+                    _projSnap != null ? _projSnap.Frames : 0);
                 bool stale = live == LivenessState.Stale;
                 if (live == LivenessState.Abort)
                 {
@@ -360,22 +374,29 @@ namespace Drelay.DodgeHost
                     return 5;
                 }
 
-                double dt = now - last;
+                double rawDt = now - last;
                 last = now;
+                double dt = rawDt;
                 if (dt < 1.0 / 240.0) dt = 1.0 / 240.0;
                 if (dt > 1.0 / 30.0) dt = 1.0 / 30.0;
                 // The measurement comes FIRST, because it describes the frame that has just
                 // ended: the displacement between this tick and the last was produced by the
                 // input written one tick ago, at the magnitude published one tick ago
                 // (`DodgeAdapter.OnFrame`'s order, and for the same reason).
-                _motion.Update(st.PlayerX, st.PlayerY, (float)dt, _lastScale);
+                //
+                // IT DIVIDES BY THE UNCLAMPED dt. The solver's `FrameSeconds` is clamped to
+                // 1/30 so one stalled frame cannot buy a huge candidate budget; the same clamp
+                // on the measurement turns a 100 ms stall into a 3x speed estimate, and a
+                // clamped speed of 40 u/s is a dodge that believes it can outrun everything.
+                float px, py;
+                ResolvePosition(st, out px, out py);
+                if (_livePos) _motion.Update(px, py, (float)rawDt, _lastScale);
                 if (_ring != null)
                 {
                     _book.Ingest(_ring, Stopwatch.Frequency, _options);
                     _book.Expire(now, _options);
                 }
-                RefreshProjMem();
-                BuildSnapshot(st, now, dt, stale);
+                BuildSnapshot(st, now, dt, stale, px, py);
                 if (_snapshot.Threats.Count > 0) _threatFrames++;
                 DodgeDecision decision = _solver.Decide(_snapshot);
                 lastDecision = decision;
@@ -480,7 +501,8 @@ namespace Drelay.DodgeHost
             return radians;
         }
 
-        private void BuildSnapshot(SharedState st, double nowSeconds, double dt, bool stale)
+        private void BuildSnapshot(SharedState st, double nowSeconds, double dt, bool stale,
+                                   float px, float py)
         {
             _snapshot.Clear();
             _snapshot.Frame = _frames;
@@ -490,8 +512,8 @@ namespace Drelay.DodgeHost
             _snapshot.Grid = default(CollisionWindow);   // no map on this seam: rules 1/2/3 degrade away
 
             PlayerView p = default(PlayerView);
-            p.X = st.PlayerX;
-            p.Y = st.PlayerY;
+            p.X = px;
+            p.Y = py;
             p.Radius = (float)_options.PlayerRadius;
             p.Health = st.Health;
             // THE MEASURED SPEED, NOT THE CONFIGURED ONE. `--speed` is only the estimate the
@@ -514,18 +536,63 @@ namespace Drelay.DodgeHost
 
             // Which sensor decides.  The memory walk is authoritative the moment it is armed,
             // including `count == 0`: "the probe sees no bullets" must not be overridden by a
-            // ring still holding the last two seconds of spawns.  Before it is armed (the
-            // MethodTable is still being learned, or the walk failed) the wire model is used.
-            if (UseMem())
+            // ring still holding the last two seconds of spawns.  The ONE exception is the
+            // blind walk below, where the wire proves the walk's class is wrong.
+            bool ringFresh = _ring != null && _book.HasSpawnYoungerThan(nowSeconds, BlindSeconds);
+            if (UseMem() && _projSnap.Count > 0)
+            {
+                _memEmptySince = 0.0;
+            }
+            else if (UseMem() && _memEmptySince == 0.0)
+            {
+                _memEmptySince = nowSeconds;
+            }
+            // `--source mem` MEANS MEMORY, blindness included: an operator who forced the walk
+            // wants to see its defects, not a silent wire model underneath them. The guard is
+            // for `auto`, where the host is choosing for the operator.
+            bool blind = _options.ProjectileSource == "auto"
+                && WalkIsBlind(UseMem(), _projSnap != null ? _projSnap.Count : 0,
+                               _memEmptySince == 0.0 ? 0.0 : nowSeconds - _memEmptySince,
+                               ringFresh, BlindSeconds);
+            if (blind) _blindFrames++;
+
+            if (UseMem() && !blind)
             {
                 _live.Fill(_snapshot, _projSnap, _options);
                 _memFrames++;
+                _source = "M";
             }
             else if (_ring != null)
             {
                 _book.Fill(_snapshot, nowSeconds, _options);
                 _ringFrames++;
+                _source = "R";
             }
+            else
+            {
+                _source = "N";
+            }
+        }
+
+        /// <summary>Seconds a walk must publish nothing, while the wire is announcing spawns,
+        /// before the host takes it for blind and uses the wire model.</summary>
+        public const double BlindSeconds = 1.5;
+
+        /// <summary>
+        /// Whether the armed walk has gone blind: it is publishing no bullets while the wire
+        /// still sees spawns.
+        ///
+        /// THIS IS A GUARD, NOT A SECOND MODEL. The walk's learning pass can pick a class that
+        /// is not the projectiles — `projmem11-20261209-164357` learned a static class from the
+        /// vote fallback (`moved=0`, 7/7 votes) and then published `count=0` for the rest of the
+        /// session, which a `--source auto` host would have obeyed as "no bullets". The wire's
+        /// spawn ring is the JIT build's own model, so falling back to it is never worse than the
+        /// old implementation; and requiring a fresh spawn is what keeps a quiet zone quiet.
+        /// </summary>
+        public static bool WalkIsBlind(bool armed, int memCount, double emptySeconds,
+                                       bool ringFresh, double blindAfterSeconds)
+        {
+            return armed && memCount == 0 && ringFresh && emptySeconds >= blindAfterSeconds;
         }
 
         /// <summary>True when this frame's threats come from `drelayProjMem`.</summary>
@@ -535,6 +602,36 @@ namespace Drelay.DodgeHost
             if (_options.ProjectileSource == "ring") return false;
             if (_options.ProjectileSource == "mem") return _projSnap.State == 2;
             return _projSnap.State == 2;   // auto: the armed walk wins outright
+        }
+
+        /// <summary>
+        /// Which player position the decision uses.
+        ///
+        /// THE LIVE ONE, WHENEVER THE WALK CAN GIVE IT. `drelayState.playerX/Y` is the wire
+        /// `Move` packet's position (~5 Hz); the memory walk reads `World+0x3E8 -> Player+0x148`
+        /// on every logic tick (~52 Hz). Steering on the wire position is steering on a stale
+        /// character: run projmem11 (2026-12-09) measured **zero displacement on 7 430 of
+        /// 7 570** host frames with 2-8 unit jumps on the rest, which inflated the measured
+        /// speed to its 40 u/s clamp and made every threat's distance wrong for most of a
+        /// frame. The managed adapter read the object every frame, so this is the port's
+        /// missing input, not an enhancement.
+        /// </summary>
+        private void ResolvePosition(SharedState st, out float px, out float py)
+        {
+            _livePos = PreferLivePosition(_projSnap, st, out px, out py);
+        }
+
+        /// <summary>
+        /// The rule itself, static so the offline checks can assert it: the walk's live player
+        /// position when its read succeeded, the wire position otherwise.
+        /// </summary>
+        public static bool PreferLivePosition(ProjMemSnapshot snap, SharedState st,
+                                              out float px, out float py)
+        {
+            bool live = snap != null && snap.PlayerOk != 0;
+            px = live ? snap.PlayerX : st.PlayerX;
+            py = live ? snap.PlayerY : st.PlayerY;
+            return live;
         }
 
         /// <summary>
@@ -565,8 +662,7 @@ namespace Drelay.DodgeHost
             {
                 Console.WriteLine("projmem       NOT FOUND ({0})", _projError ?? "not openable");
                 return;
-            }
-            if (_projSnap == null)
+            }            if (_projSnap == null)
             {
                 Console.WriteLine("projmem       NOT READABLE ({0})", _projError);
                 return;
@@ -579,7 +675,13 @@ namespace Drelay.DodgeHost
                 _projSnap.LayerOff, _projSnap.ListOff, _projSnap.ListMode);
             Console.WriteLine("  cost        {0} us (max {1} us)  spawns {2} votes {3}",
                 _projSnap.CostUs, _projSnap.MaxCostUs, _projSnap.SpawnsSeen, _projSnap.Votes);
+            Console.WriteLine("  player      ({0}, {1}) {2}  (the LIVE object read, every walk)",
+                _projSnap.PlayerX.ToString("0.000", CultureInfo.InvariantCulture),
+                _projSnap.PlayerY.ToString("0.000", CultureInfo.InvariantCulture),
+                _projSnap.PlayerOk != 0 ? "ok" : "FAILED -> the wire position is used");
             Console.WriteLine("  source      {0}  (--source {1})", UseMem() ? "memory" : "wire", _options.ProjectileSource);
+            Console.WriteLine("  blind       {0}  (the walk published nothing while the wire spawned)",
+                _blindFrames > 0 ? "YES, for " + _blindFrames + " frames" : "no");
         }
 
         private void Count(DodgeDecision d)
@@ -606,7 +708,7 @@ namespace Drelay.DodgeHost
             _log.Write(" threats=");
             _log.Write(_snapshot.Threats.Count.ToString(CultureInfo.InvariantCulture));
             _log.Write(" src=");
-            _log.Write(UseMem() ? "M" : (_ring != null ? "R" : "N"));
+            _log.Write(_source);
             _log.Write(" zone=");
             _log.Write(_projSnap != null ? _projSnap.Zone.ToString(CultureInfo.InvariantCulture) : "0");
             _log.Write(" action=");
@@ -630,9 +732,11 @@ namespace Drelay.DodgeHost
             _log.Write(" stale=");
             _log.Write(stale ? "1" : "0");
             _log.Write(" px=");
-            _log.Write(st.PlayerX.ToString("0.000", CultureInfo.InvariantCulture));
+            _log.Write(_snapshot.Player.X.ToString("0.000", CultureInfo.InvariantCulture));
             _log.Write(" py=");
-            _log.Write(st.PlayerY.ToString("0.000", CultureInfo.InvariantCulture));
+            _log.Write(_snapshot.Player.Y.ToString("0.000", CultureInfo.InvariantCulture));
+            _log.Write(" pos=");
+            _log.Write(_livePos ? "L" : "W");
             _log.Write(" hp=");
             _log.Write(st.Health.ToString(CultureInfo.InvariantCulture));
             _log.Write(" spd=");
@@ -652,17 +756,18 @@ namespace Drelay.DodgeHost
         {
             string line = string.Format(
                 CultureInfo.InvariantCulture,
-                "dodge {0,7:0.0}s threats={1,2} {2,-8} {3,-18} heading={4,7:0.0}deg hp={5,4} frames={6} moves={7} stand={8} escape={9} degraded={10} src={11} zone={12} frozen={13} spd={16:0.0} intent={17} course={18} pos=({14:0.00},{15:0.00})",
+                "dodge {0,7:0.0}s threats={1,2} {2,-8} {3,-18} heading={4,7:0.0}deg hp={5,4} frames={6} moves={7} stand={8} escape={9} degraded={10} src={11} zone={12} frozen={13} spd={16:0.0} intent={17} course={18} pos={19} ({14:0.00},{15:0.00})",
                 RelSeconds, _snapshot.Threats.Count, d.Action, d.Reason,
                 d.HeadingRadians * (180.0 / Math.PI), st.Health, _frames, _moves, _stands,
                 _escapes, _degraded,
-                UseMem() ? "mem" : (_ring != null ? "ring" : "none"),
+                _source == "M" ? "mem" : (_source == "R" ? "ring" : "none"),
                 _projSnap != null ? _projSnap.Zone : 0,
                 _live.FrozenLast,
-                st.PlayerX, st.PlayerY,
+                _snapshot.Player.X, _snapshot.Player.Y,
                 _motion.Speed,
                 _snapshot.Player.IntentValid ? (_snapshot.Player.IntentRadians * (180.0 / Math.PI)).ToString("0.0", CultureInfo.InvariantCulture) : "-",
-                _snapshot.Player.CourseValid ? (_snapshot.Player.CourseRadians * (180.0 / Math.PI)).ToString("0.0", CultureInfo.InvariantCulture) : "-");
+                _snapshot.Player.CourseValid ? (_snapshot.Player.CourseRadians * (180.0 / Math.PI)).ToString("0.0", CultureInfo.InvariantCulture) : "-",
+                _livePos ? "live" : "wire");
             Console.WriteLine(line);
         }
 

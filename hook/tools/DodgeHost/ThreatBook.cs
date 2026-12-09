@@ -59,6 +59,25 @@ namespace Drelay.DodgeHost
 
         public int SpawnCount => _spawns.Count;
 
+        /// <summary>
+        /// Whether a spawn younger than `seconds` is in the book.  The memory walk is the
+        /// authority on live bullets, but if it is armed and has published nothing for a while
+        /// while the wire is still announcing spawns, the walk has learned a class that is not
+        /// the projectiles (runs 3/B/5/7/8 and the `projmem11-164357` capture all did).  That
+        /// is the one case this host may fall back to the wire model, and the freshness test is
+        /// what keeps a genuinely quiet zone from counting as blindness.
+        /// </summary>
+        public bool HasSpawnYoungerThan(double nowSeconds, double seconds)
+        {
+            for (int i = _spawns.Count - 1; i >= 0; i--)
+            {
+                double age = nowSeconds - _spawns[i].SpawnSeconds;
+                if (age < -2.0) continue;
+                if (age <= seconds) return true;
+            }
+            return false;
+        }
+
         /// <summary>Test seam: add a spawn without a memory map.  Offline checks only.</summary>
         public void Add(SpawnRec rec)
         {

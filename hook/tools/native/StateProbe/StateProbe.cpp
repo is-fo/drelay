@@ -1160,6 +1160,14 @@ static unsigned long long g_pmZoneList = 0;
 static int  g_pmZoneValid = 0;                   // the two above have been adopted
 static unsigned long long g_pmResolvedContainer = 0;  // set by PmResolve each call
 static unsigned long long g_pmResolvedList = 0;
+// The live player position the walk read this tick (from the player OBJECT, not the wire).
+// The dodge host needs it: `drelayState.playerX` is the `Move` packet's position and updates
+// at ~5 Hz, so a solver steering on it is up to 200 ms and several units behind the character
+// -- measured on run projmem11 (2026-12-09), where the host's per-frame displacement was zero
+// on 7 430 of 7 570 frames and 2-8 units on the rest.
+static float g_pmPlayerX = 0.0f;
+static float g_pmPlayerY = 0.0f;
+static int   g_pmPlayerOk = 0;
 
 static void Snapshot(double elapsed, double interval)
 {
@@ -1200,11 +1208,13 @@ static void Snapshot(double elapsed, double interval)
            (double)g_inputAngle, (long)g_inputMoving, (double)g_inputSpeed,
            (long)g_inputValid, (double)(g_shared ? g_shared->cmdScale : 0.0f));
     LogFmt("projmem state=%ld mt=0x%llx count=%d vel=%d nodes=%d layeroff=0x%x listoff=%d "
-           "frames=%lld spawns=%lld votes=%lld costus=%lld maxus=%lld faults=%d zone=%d\n",
+           "frames=%lld spawns=%lld votes=%lld costus=%lld maxus=%lld faults=%d zone=%d "
+           "pok=%d ppos=(%.2f,%.2f)\n",
            (long)g_pmState, g_pmMt, g_pmCount, g_pmVelCount, g_pmNodeCount,
            (unsigned)g_pmLayerFound, g_pmListFound,
            g_pmFrames, g_pmSpawnsSeen, g_pmVotes,
-           g_pmCostUs, g_pmCostMax, g_pmFaults, g_pmZone);
+           g_pmCostUs, g_pmCostMax, g_pmFaults, g_pmZone,
+           g_pmPlayerOk, (double)g_pmPlayerX, (double)g_pmPlayerY);
 
     // top packet ids, so the log says what the client is actually seeing
     {
@@ -1449,13 +1459,21 @@ typedef struct
     // layer object / child list the walk is reading is replaced (runs 6 and 10
     // returned to the Nexus with the same World and a different layer).
     volatile int zone;                 // 104: zone generation, 0 = no zone yet
-    unsigned int pad2[5];              // 108..128
+    // Whether the LIVE player position in `playerX`/`playerY` (96/100) is valid. Those two
+    // fields are read from the player OBJECT on every walk, not from the wire: the dodge
+    // must not steer on `drelayState.playerX`, which is the `Move` packet's position and
+    // updates at ~5 Hz (run projmem11: the host's per-frame displacement was zero on 7 430
+    // of 7 570 frames). A failed object read publishes (0,0), so the flag is what keeps a
+    // host from believing the player teleported to the origin.
+    volatile int   playerOK;           // 108: 1 = the object read above succeeded this walk
+    unsigned int pad2[4];              // 112..128
     PmRec rec[PM_MAX_REC];
 } PmShared;
 
 static_assert(sizeof(PmRec) == 24, "PmRec is read by the host");
 static_assert(offsetof(PmShared, rec) == 128, "PmShared header is 128 bytes");
 static_assert(offsetof(PmShared, zone) == 104, "zone is read by the dodge host at 104");
+static_assert(offsetof(PmShared, playerOK) == 108, "playerOK is read by the dodge host at 108");
 
 static PmShared* g_pm = NULL;
 static HANDLE     g_pmMap = NULL;
@@ -2384,9 +2402,12 @@ static void PmConsiderMt(unsigned long long nowQpc)
            g_pmLearningFrames, watched, g_pmVoteUsed, tables);
 }
 
-static void PmPublish(float playerX, float playerY)
+static void PmPublish(float playerX, float playerY, int playerOk)
 {
     int i;
+    g_pmPlayerX = playerX;
+    g_pmPlayerY = playerY;
+    g_pmPlayerOk = playerOk;
     if (!g_pm) return;
     InterlockedIncrement64(&g_pm->seq);
     g_pm->count = g_pmCount;
@@ -2404,6 +2425,7 @@ static void PmPublish(float playerX, float playerY)
     g_pm->zone = g_pmZone;
     g_pm->playerX = playerX;
     g_pm->playerY = playerY;
+    g_pm->playerOK = playerOk;
     for (i = 0; i < g_pmCount; i++) g_pm->rec[i] = g_pmRecs[i];
     InterlockedIncrement64(&g_pm->seq);
 }
@@ -2708,6 +2730,7 @@ static void PmWalk(unsigned long long nowQpc)
     int spawnCount = 0;
     float px = 0.0f;
     float py = 0.0f;
+    int playerOk = 0;              // the live player-object read succeeded this walk
     // Candidates for `projnear`: new nodes within 15 u of a young announcement.
     typedef struct
     {
@@ -2794,7 +2817,9 @@ static void PmWalk(unsigned long long nowQpc)
     g_pmSpawnsSeen += spawnCount;
     g_pmGateSpawns += spawnCount;
 
-    if (PmReadPlayerPos(&px, &py)) { /* best effort: published with the frame */ }
+    // Best effort: the walk still publishes with playerOk=0 when this fails, and a host
+    // must then fall back to the wire position rather than steer on (0,0).
+    playerOk = PmReadPlayerPos(&px, &py) ? 1 : 0;
 
     // The time between this walk and the previous one is the velocity's dt.
     {
@@ -3110,7 +3135,7 @@ static void PmWalk(unsigned long long nowQpc)
     PmMoveSurvey(nowQpc, arr, count);
 
     if (learning) PmConsiderMt(nowQpc);
-    PmPublish(px, py);
+    PmPublish(px, py, playerOk);
 
     // Identity probe: the first published bullet is dumped once, and again after
     // twenty walks.  Diffing the two dumps names the field that is unique per node

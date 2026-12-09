@@ -36,26 +36,50 @@ namespace Drelay.DodgeHost
         private long _moveSeq;
         private long _sendFrames;
         private long _recvFrames;
+        private long _projFrames;
         private double _lastChange;
         private bool _primed;
 
         public void Prime(double now, long moveSeq, long sendFrames, long recvFrames)
         {
+            Prime(now, moveSeq, sendFrames, recvFrames, 0);
+        }
+
+        /// <summary>
+        /// `projFrames` is the memory walk's own counter (`drelayProjMem.frames`, ~52 Hz on the
+        /// client's logic tick), passed as 0 when the block is absent. IT IS THE WITNESS A QUIET
+        /// SECOND NEEDS: `moveSeq`, `sendFrames` and `recvFrames` all freeze when the character
+        /// stands still and nothing is on the wire, which is exactly when a dodge must still
+        /// decide -- run projmem11 spent 199 of its frames `Degraded` for that reason. The walk
+        /// publishes on every logic tick whether or not anything moves.
+        /// </summary>
+        public void Prime(double now, long moveSeq, long sendFrames, long recvFrames, long projFrames)
+        {
             _moveSeq = moveSeq;
             _sendFrames = sendFrames;
             _recvFrames = recvFrames;
+            _projFrames = projFrames;
             _lastChange = now;
             _primed = true;
         }
 
         public LivenessState Update(double now, long moveSeq, long sendFrames, long recvFrames)
         {
-            if (!_primed) Prime(now, moveSeq, sendFrames, recvFrames);
-            if (moveSeq != _moveSeq || sendFrames != _sendFrames || recvFrames != _recvFrames)
+            return Update(now, moveSeq, sendFrames, recvFrames, 0);
+        }
+
+        public LivenessState Update(double now, long moveSeq, long sendFrames, long recvFrames, long projFrames)
+        {
+            if (!_primed) Prime(now, moveSeq, sendFrames, recvFrames, projFrames);
+            // A `projFrames` of 0 means "no block", not "a frozen counter": a host without the
+            // memory walk must not be kept alive by a constant it always passes.
+            bool projMoved = projFrames != 0 && projFrames != _projFrames;
+            if (moveSeq != _moveSeq || sendFrames != _sendFrames || recvFrames != _recvFrames || projMoved)
             {
                 _moveSeq = moveSeq;
                 _sendFrames = sendFrames;
                 _recvFrames = recvFrames;
+                if (projFrames != 0) _projFrames = projFrames;
                 _lastChange = now;
                 return LivenessState.Alive;
             }

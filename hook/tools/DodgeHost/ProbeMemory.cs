@@ -430,6 +430,16 @@ namespace Drelay.DodgeHost
         /// </summary>
         public int Zone;
 
+        /// <summary>
+        /// Whether `PlayerX`/`PlayerY` are the LIVE player position.  They are read from the
+        /// player object on every walk (~52 Hz), unlike `drelayState.playerX`, which is the
+        /// wire `Move` position and updates at ~5 Hz.  The host must prefer these: run
+        /// projmem11 (2026-12-09) measured zero displacement on 7 430 of 7 570 host frames
+        /// when the dodge steered on the wire position, with 2-8 unit jumps on the rest.
+        /// A failed read publishes `(0,0)` with this flag 0.
+        /// </summary>
+        public int PlayerOk;
+
         public LiveProj[] Records = Array.Empty<LiveProj>();
 
         public bool Valid => Magic == ProjMemBlock.MagicValue;
@@ -472,6 +482,7 @@ namespace Drelay.DodgeHost
         private const int OffPlayerX = 96;
         private const int OffPlayerY = 100;
         private const int OffZone = 104;
+        private const int OffPlayerOk = 108;
 
         private MemoryMappedFile _map;
         private MemoryMappedViewAccessor _view;
@@ -569,6 +580,7 @@ namespace Drelay.DodgeHost
                 s.PlayerX = StateBlock.ReadF32(_view, OffPlayerX);
                 s.PlayerY = StateBlock.ReadF32(_view, OffPlayerY);
                 s.Zone = _view.ReadInt32(OffZone);
+                s.PlayerOk = _view.ReadInt32(OffPlayerOk);
 
                 LiveProj[] recs = new LiveProj[count];
                 for (int i = 0; i < count; i++)

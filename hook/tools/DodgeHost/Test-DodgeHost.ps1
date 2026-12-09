@@ -251,8 +251,12 @@ try {
     $state2.Write(4, [uint32]1)
     $state2.Write(8, [uint32]$PID)
     $state2.Write(16, [long]500)
-    Write-F32 $state2 56 12.5
-    Write-F32 $state2 60 -3.25
+    # Deliberately NOT where the walk says the player is: the wire position is the 5 Hz
+    # `Move` value, and the host must prefer the live one from `drelayProjMem` (run
+    # projmem11 measured it frozen on 7 430 of 7 570 frames). A host that used this
+    # position would put the threat 700 units away and decide NoThreat.
+    Write-F32 $state2 56 500.0
+    Write-F32 $state2 60 500.0
     $state2.Write(64, [uint32]900)
     $state2.Write(80, [uint32]420)
     $state2.Write(84, [uint32]500)
@@ -278,9 +282,10 @@ try {
     $pm2.Write(48, [int]0x728)
     $pm2.Write(52, [int]8)
     $pm2.Write(56, [int]0)
-    Write-F32 $pm2 96 12.5
+    Write-F32 $pm2 96 12.5              # the LIVE player position, read every walk
     Write-F32 $pm2 100 -3.25
     $pm2.Write(104, [int]3)             # zone 3
+    $pm2.Write(108, [int]1)             # playerOK: the object read succeeded
     $o = 128
     Write-F32 $pm2 ($o + 0) 17.5        # five units east of the player
     Write-F32 $pm2 ($o + 4) -3.25
@@ -304,6 +309,9 @@ try {
         ($mr.Text -match 'decision' -and $mr.Text -match '(Move|Escape|NoAdmissible)') ''
     Check 'read reports the player s own input (the old adapter s intent source)' `
         ($mr.Text -match 'input\s+angle 1\.5708 moving 1 speed 1\.000 valid 1') ''
+    Check 'read uses the walk s live player position, not the 5 Hz wire one' `
+        ($mr.Text -match 'player\s+\(12\.500, -3\.250\) ok' -and `
+         $mr.Text -match 'live-to-player=5\.00') ''
 
     # The production loop, on the same blocks.  One second is shorter than the liveness
     # window, so a static fabricated state block is not "stale".  It runs WITHOUT

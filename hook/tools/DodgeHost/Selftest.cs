@@ -211,6 +211,67 @@ namespace Drelay.DodgeHost
                 return l.Update(3.0, 8, 7, 7) == LivenessState.Alive;
             });
 
+            Check("the walk's own counter keeps a quiet client alive", () =>
+            {
+                // moveSeq/send/recv all frozen (standing still, nothing on the wire), the
+                // memory walk still publishing every tick: the dodge must keep deciding.
+                Liveness l = new Liveness();
+                l.Prime(0.0, 7, 7, 7, 100);
+                bool alive = l.Update(1.0, 7, 7, 7, 152) == LivenessState.Alive
+                          && l.Update(2.5, 7, 7, 7, 230) == LivenessState.Alive
+                          && l.Update(6.5, 7, 7, 7, 440) == LivenessState.Alive;
+                // And a host without the block (0) must not be kept alive by a constant.
+                Liveness noWalk = new Liveness();
+                noWalk.Prime(0.0, 7, 7, 7, 0);
+                bool stale = noWalk.Update(2.5, 7, 7, 7, 0) == LivenessState.Stale;
+                return alive && stale;
+            });
+
+            Check("a blind walk falls back to the wire only when the wire is live", () =>
+            {
+                const double need = DodgeLoop.BlindSeconds;
+                return DodgeLoop.WalkIsBlind(true, 0, need + 0.5, true, need)
+                    // not long enough, a quiet zone (no fresh spawns), the walk has bullets, or
+                    // the walk is not armed: none of these is blindness.
+                    && !DodgeLoop.WalkIsBlind(true, 0, need - 0.5, true, need)
+                    && !DodgeLoop.WalkIsBlind(true, 0, need + 5.0, false, need)
+                    && !DodgeLoop.WalkIsBlind(true, 3, need + 5.0, true, need)
+                    && !DodgeLoop.WalkIsBlind(false, 0, need + 5.0, true, need);
+            });
+
+            Check("the ring can say whether a spawn is fresh", () =>
+            {
+                HostOptions o = new HostOptions();
+                ThreatBook book = new ThreatBook();
+                book.Add(SyntheticSpawn(5.0f, 0.0f, 0.0f, now - 0.5, o));
+                return book.HasSpawnYoungerThan(now, 1.5)
+                    && !book.HasSpawnYoungerThan(now, 0.2);
+            });
+
+
+            Check("the position is the live one when the walk read it", () =>
+            {
+                ProjMemSnapshot snap = LiveSnapshot(3, 0, 0);
+                snap.PlayerX = 100.0f;
+                snap.PlayerY = 200.0f;
+                snap.PlayerOk = 1;
+                SharedState st = default(SharedState);
+                st.PlayerX = 1.0f;
+                st.PlayerY = 2.0f;
+                float px, py;
+                bool live = DodgeLoop.PreferLivePosition(snap, st, out px, out py);
+                // And a failed read falls back to the wire position rather than to (0,0).
+                ProjMemSnapshot bad = LiveSnapshot(3, 0, 0);
+                bad.PlayerX = 0.0f;
+                bad.PlayerY = 0.0f;
+                bad.PlayerOk = 0;
+                float wx, wy;
+                bool wire = DodgeLoop.PreferLivePosition(bad, st, out wx, out wy);
+                return live && !wire
+                    && Math.Abs(px - 100.0f) < 1e-4f && Math.Abs(py - 200.0f) < 1e-4f
+                    && Math.Abs(wx - 1.0f) < 1e-4f && Math.Abs(wy - 2.0f) < 1e-4f;
+            });
+
             Check("a live bullet keeps its observed position and measured velocity", () =>
             {
                 HostOptions o = new HostOptions();
