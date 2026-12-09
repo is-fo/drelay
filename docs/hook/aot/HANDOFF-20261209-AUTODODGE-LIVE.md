@@ -35,6 +35,16 @@ cannot see is everything that happens **after** the spawn: removal on hit or exp
 wavy / anchored families, and the non-projectile damage families (AoE, lasers, sweeps). Those
 are the ranked hypotheses in §4.
 
+> **Update, later on 2026-12-09:** the "read the live projectile list from memory" option is no
+> longer a project — it **works live**. `StateProbe`'s projectile-memory walk publishes
+> `drelayProjMem` (positions + measured velocities), and run `projmem6` (04:34) published 49
+> live bullets, every one with a velocity, learned on the client's own object graph. See
+> [`PROJECTILE-MEMORY.md`](PROJECTILE-MEMORY.md) and
+> [`HANDOFF-20261209-PROJECTILE-MEMORY.md`](HANDOFF-20261209-PROJECTILE-MEMORY.md). The remaining
+> gap is on this side of the seam: **`DodgeHost` does not read `drelayProjMem` yet** — it still
+> predicts from the wire ring, which is the operator's complaint above. Items 1-3 below remain
+> useful, but the accurate fix is now an integration, not a research task.
+
 The immediate work order:
 
 1. **Publish `ProjHit` (0x66) from the DLL** into a small event ring (it is C→S; `OnFrame`
@@ -44,8 +54,10 @@ The immediate work order:
    live run can be compared frame by frame with what the operator saw.
 3. **Use a per-owner-type speed table** from the hit corpus instead of the 10 u/s default
    (measured p50 10.3; type 1136 4.4; singles up to 12.4).
-4. Only then consider **reading the client's live projectile list from memory** — the accurate
-   fix, but the AOT object walk is not ported and is a project, not a session.
+4. ~~Only then consider reading the client's live projectile list from memory~~ — **done** on
+   2026-12-09: the walk exists, works live, and publishes `drelayProjMem` (49 bullets with
+   velocity in run 6). The host integration is the open half, see
+   [`HANDOFF-20261209-PROJECTILE-MEMORY.md`](HANDOFF-20261209-PROJECTILE-MEMORY.md) §5.
 
 ---
 
@@ -254,6 +266,12 @@ and called the client's own `GetPosition`; the AOT image has no symbols, so this
 signature/vtable scan and an object-layout map before it can be trusted. It is the only way to
 know live positions, removals and families for all nine trajectory types. Do not start it until
 A–C have shown how much of the verdict is ghosts and speed.
+
+> **Done later the same day:** the native walk found the layer by witness, learned the
+> projectile MethodTable from wire spawns, and publishes `drelayProjMem` from the client's own
+> objects — 49 live bullets with measured velocities in run `projmem6`. Positions are read at
+> `Node+0x148`, not through `ProjDesc`; live removal is "not in the live set". The open half is
+> the host consuming that block. See [`PROJECTILE-MEMORY.md`](PROJECTILE-MEMORY.md).
 
 **E. AoE/laser/sweep decode** (WIRE-STATE-SPEC §2.5–§2.6) if the dungeon run shows the character
 being hit by things the host never saw.
