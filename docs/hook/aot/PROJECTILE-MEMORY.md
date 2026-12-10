@@ -201,21 +201,34 @@ the first walked tick (every node is "new" then).
 `serial` (the old `flags` word) is the node's `+0xD0` value: unique within a zone at one tick,
 stable for a node's life, and repeated across zone transitions — a zone-scoped identity key.
 
-**Player-owned shots are NOT filtered: every record of the learned class is published.**
-The local branch tried to exclude them. `Projectile.HitsPlayer` and `Projectile.PlayerOwned`
-are in the live object as four consecutive bytes (`HitsPlayer`, `lockRotation`, `PlayerOwned`,
-`IsAbility`), with the client's own invariant that the first and third are never both true:
-`(1,0)` is a monster's shot, `(0,1)` a player's. The first attempt guessed the offset
-(`BaseSize - 96`); a zero-filled field satisfies "never both true", so on 2026-12-09 the live
-walk read `(0,0)` on every bullet, withheld them all (71 s, `count=0 vel=0`), and the dodge
-had no threats. A discovery-based redesign (scan `BaseSize - 0x300 … BaseSize - 4` for both
-shot kinds, publish unfiltered while undecided) was written but never proved live, and was
-**reverted at the 2026-12-10 merge**: the merged walk has no owner filter, publishes every
-record, and the consumer treats each one as hostile (`HitsPlayer = true`). The redesign is
-preserved on `backup/wip-projfilter-20261210`; `section 2.6` of
-[`HANDOFF-20261209-PROJECTILE-MEMORY.md`](HANDOFF-20261209-PROJECTILE-MEMORY.md) has the
-diagnosis. If an owner filter is ever reintroduced: never assume a fixed offset, and never
-withhold a frame while the offset is undecided.
+**Player-owned shots are filtered in block version 2, and the offsets are measured, not
+assumed.** The first attempt guessed `BaseSize - 96`, read zeros and withheld every threat
+(2026-12-09 17:47); it was reverted. The second attempt assumed the C# declaration order was
+reproduced verbatim (four consecutive booleans, `Desc` 8 bytes before them, `Damage` 40
+before them) — and on 2026-12-10 two live runs published thousands of bullets with
+`rad=0 dmg=0 ownknown=0`, i.e. it never adopted anything. The full-object dumps those runs
+left behind showed why: NativeAOT packs the class's booleans into a hole near the END of the
+object and reorders them, so in the live 5.9.0 client the fields are
+
+| field | node offset | how it is validated |
+|---|---|---|
+| `Projectile.Radius` | `+0x328` | `radius == 0.2 * size`, where `size` is a float the object repeats; **two different sizes** must agree |
+| `Projectile.Damage` | `+0x510` | an `int` equal to a young 0x56 spawn's `dmg`, for two different damages |
+| `Projectile.LocalSeedDerived` | `+0x55C` | 1 on the client's own predicted shot |
+| `Projectile.HitsPlayer` | `+0x55E` | 1 on every wire-announced (enemy) shot |
+| `Projectile.lockRotation` | `+0x55F` | — |
+| `Projectile.CriticalHit` | `+0x560` | varies per shot (not an owner signal) |
+| `Projectile.PlayerOwned` | `+0x561` | 1 on the client's own shot; `HitsPlayer XOR PlayerOwned` |
+| `Projectile.IsAbility` | `+0x562` | — |
+
+The walk discovers each of the three it uses on its own evidence — see
+[`HANDOFF-20261210-PROJDESC.md`](HANDOFF-20261210-PROJDESC.md) — and re-checks
+`HitsPlayer XOR PlayerOwned` on every read, so a stale pin publishes no owner bit and the
+host keeps its conservative `HitsPlayer = true`. The record's `owner` word carries
+`HitsPlayer`/`PlayerOwned` (plus `IsAbility`/`LocalSeedDerived`, unused), a
+radius/damage-valid bit and a separate ownership-pair-valid bit, so a bad disc read cannot
+disable the filter. A version-1 record, or a run where the pair was never adopted, publishes
+every node — the negative control the offline suite pins (`SH_NOOWNER`).
 The header's `version` stays 1: the field was reserved and read as 0 by earlier consumers. The
 block is double-written under an odd/even `seq`. Velocity is `Δposition / Δtick`, and a delta
 larger than 4 u in one tick (a teleport, an anchored re-parent, a recycled previous entry) is
@@ -654,10 +667,12 @@ own `FOUND`. `projmt` is only useful within one process; the layer offsets are b
 4. **Families**: with live positions, a curved or homing bullet is *observed* to curve; the
    velocity estimate lags by one tick but the position never lags. `ProjDesc` (for a
    curvature prediction) becomes an accuracy improvement, not a correctness requirement.
-5. **Ownership**: the live read can carry the node's `HitsPlayer`/`LocalSeedDerived` booleans
-   once their offsets are derived the same way (a hex dump of a bullet, plus the wire's own
-   owner/anchor behaviour, is the input to that derivation). Until then the consumer publishes
-   every learned-class bullet as `HitsPlayer = true` — an over-approximation of danger.
+5. **Ownership — done in the 2026-12-10 field-read build.** The live record carries the
+   node's `HitsPlayer`/`PlayerOwned` booleans at the MEASURED offsets (`+0x55E`/`+0x561`,
+   three bytes apart, not adjacent), discovered by contrast against the wire (an announced
+   shot reads `(1,0)`, a client-predicted own shot `(0,1)`); the host drops `!HitsPlayer`
+   and keeps the conservative reading when the pair is unknown. The whole-class
+   `bullet-wire`/`bullet-nowire` dumps remain the fallback input for a client update.
 6. **The cold-start walk.** A new layer costs one 44-200 ms walk (run 6: `maxus=200024`; run 7:
    44.5 ms; run 9: 69 ms; run 10: 48-63 ms). Spreading the first walk over a few ticks would
    remove the only frame the reader can visibly drop.

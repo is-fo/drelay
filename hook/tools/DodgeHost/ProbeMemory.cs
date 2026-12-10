@@ -529,30 +529,34 @@ namespace Drelay.DodgeHost
 
         /// <summary>The bullet's collision disc: `Projectile.Radius`, which the client
         /// computes as `Desc.Size * 0.2 * Affix.ProjectileSize * QualitySize`
-        /// (Projectile.cs:1864-1873). 0 means the descriptor read did not fire, and the
+        /// (Projectile.cs:1864-1873). 0 means the field read did not fire, and the
         /// consumer must fall back to `--bullet-radius`.</summary>
         public float Radius;
 
-        /// <summary>`Desc.Size`, the sprite extent the radius derives from (diagnostic).</summary>
+        /// <summary>`Radius / 0.2`, the sprite extent the disc derives from (diagnostic).</summary>
         public float Size;
 
-        /// <summary>`Desc.Speed`, world units/second, when the descriptor cluster passed
-        /// the measured-speed cross-check; 0 = unknown.</summary>
+        /// <summary>Reserved: the `ProjDesc` is not locatable on the live AOT layout, so
+        /// no speed is published.  Always 0.</summary>
         public float Speed;
 
-        /// <summary>`Desc.Lifetime`, seconds, under the same validity rule as
-        /// <see cref="Speed"/>; 0 = unknown.</summary>
+        /// <summary>Reserved, always 0; the host's `--lifetime` covers the horizon.</summary>
         public float Lifetime;
 
         /// <summary>`Projectile.Damage`: the rolled shot damage the client received with
         /// the spawn (Projectile.cs:113). 0 = unknown.</summary>
         public int Damage;
 
-        /// <summary>Descriptor/ownership bits: bit0 HitsPlayer, bit1 PlayerOwned,
-        /// bit2 IsAbility, bit3 LocalSeedDerived, bit4 the descriptor read is valid.</summary>
+        /// <summary>Field/ownership bits: bit0 HitsPlayer, bit1 PlayerOwned,
+        /// bit2 IsAbility, bit3 LocalSeedDerived (not read), bit4 the radius/damage read is
+        /// valid, bit5 the ownership PAIR itself was read and passed its
+        /// `HitsPlayer XOR PlayerOwned` check.  Bit5 is deliberately independent of bit4:
+        /// a bullet whose disc could not be read must still be able to exclude own
+        /// shots.</summary>
         public uint Owner;
 
-        public bool OwnerKnown => (Owner & 16u) != 0;
+        public bool OwnerKnown => (Owner & 32u) != 0;
+        public bool FieldValid => (Owner & 16u) != 0;
         public bool HitsPlayer => (Owner & 1u) != 0;
         public bool PlayerOwned => (Owner & 2u) != 0;
         public bool IsAbility => (Owner & 4u) != 0;
@@ -598,15 +602,17 @@ namespace Drelay.DodgeHost
         /// </summary>
         public int PlayerOk;
 
-        /// <summary>The node offsets the probe discovered (version 2). `HitsOff` is the
-        /// node offset of `Projectile.HitsPlayer`; `DescOff`/`DamageOff` follow from the
-        /// declaration order, and `SizeOff` is the `ProjDesc` offset of `double Size`.
-        /// All zero on a version-1 producer, which is what "the descriptor read did not
-        /// fire" looks like.</summary>
+        /// <summary>The node offsets the probe discovered (version 2).  Each one is
+        /// discovered (and re-validated) on its own evidence -- the live AOT layout does
+        /// not reproduce the C# declaration order, so they do not follow from each other:
+        /// `HitsOff` is `Projectile.HitsPlayer`, `OwnOff` is `PlayerOwned`,
+        /// `DamageOff` is the rolled `int Damage`, `RadiusOff` is the `float Radius` the
+        /// client's own hit test uses.  All zero on a version-1 producer, which is what
+        /// "the field read did not fire" looks like.</summary>
         public int HitsOff;
-        public int DescOff;
+        public int OwnOff;
         public int DamageOff;
-        public int SizeOff;
+        public int RadiusOff;
 
         public LiveProj[] Records = Array.Empty<LiveProj>();
 
@@ -627,7 +633,7 @@ namespace Drelay.DodgeHost
         public const string Name = "drelayProjMem";
         public const uint MagicValue = 0x4D525044u;   // "DRPM"
         public const uint VersionValue = 2u;
-        public const uint VersionDescriptor = 2u;     // first version with the descriptor half
+        public const uint VersionDescriptor = 2u;     // first version with the field half (records 48 bytes)
         public const int HeaderBytes = 128;
         public const int RecordBytesV1 = 24;          // x,y,vx,vy,mt,serial
         public const int RecordBytes = 48;            // + radius,size,speed,lifetime,damage,owner
@@ -654,9 +660,9 @@ namespace Drelay.DodgeHost
         private const int OffZone = 104;
         private const int OffPlayerOk = 108;
         private const int OffHitsOff = 112;
-        private const int OffDescOff = 116;
+        private const int OffOwnOff = 116;    // was DescOff: the node offset of PlayerOwned
         private const int OffDamageOff = 120;
-        private const int OffSizeOff = 124;
+        private const int OffRadiusOff = 124; // was SizeOff: the node offset of Radius
 
         private MemoryMappedFile _map;
         private MemoryMappedViewAccessor _view;
@@ -730,9 +736,18 @@ namespace Drelay.DodgeHost
                 }
                 // The record stride is the block's version: a version-1 producer writes
                 // 24-byte records (position/velocity/MT/serial), a version-2 producer adds
-                // the descriptor half and writes 48.  Reading a v1 block with a v2 stride
+                // the field half and writes 48.  Reading a v1 block with a v2 stride
                 // would walk off the end on the first record.
                 uint version = _view.ReadUInt32(OffVersion);
+                if (version > VersionValue)
+                {
+                    // A future producer's record stride is unknown; decoding it as v2
+                    // would silently misread every field.  Refuse, and let the caller
+                    // fall back to the wire model.
+                    error = "unsupported block version " + version
+                            + " (this host reads 1.." + VersionValue + ")";
+                    return false;
+                }
                 int recordBytes = version >= VersionDescriptor ? RecordBytes : RecordBytesV1;
                 long need = HeaderBytes + (long)count * recordBytes;
                 if (need > _view.Capacity)
@@ -764,9 +779,9 @@ namespace Drelay.DodgeHost
                 if (version >= VersionDescriptor)
                 {
                     s.HitsOff = _view.ReadInt32(OffHitsOff);
-                    s.DescOff = _view.ReadInt32(OffDescOff);
+                    s.OwnOff = _view.ReadInt32(OffOwnOff);
                     s.DamageOff = _view.ReadInt32(OffDamageOff);
-                    s.SizeOff = _view.ReadInt32(OffSizeOff);
+                    s.RadiusOff = _view.ReadInt32(OffRadiusOff);
                 }
 
                 LiveProj[] recs = new LiveProj[count];

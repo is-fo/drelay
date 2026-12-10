@@ -1,12 +1,14 @@
 # DodgeHost — the autododge decision host
 
-**Status: the live loop works end to end and reads the client's own projectiles.** The host
-reads the NativeAOT probe's shared blocks, runs the legacy `DodgeSolver` (compiled from the
-same source the hook and the offline harness use), and steers through the probe's direct
-actuator. The wire model (`spawn + average speed`) is the fallback; when the probe's memory
-walk is armed, `drelayProjMem` supplies the **observed position and measured velocity every
-tick** and the solver's sample grid re-anchors on it. Removal becomes "absent from the live
-set", which retires the ghost class of the wire-only build.
+**Status: the live loop works end to end and no longer treats the player's own shots as
+threats.** The host reads the NativeAOT probe's shared blocks, runs the legacy `DodgeSolver`
+(compiled from the same source the hook and the offline harness use), and steers through the
+probe's direct actuator. The wire model (`spawn + average speed`) is the fallback; when the
+probe's memory walk is armed, `drelayProjMem` supplies the **observed position and measured
+velocity every tick** and the solver's sample grid re-anchors on it. Block version 2 also
+carries the client's own `HitsPlayer`/`PlayerOwned` booleans; a record the client says cannot
+hit the player is dropped before it can become a candidate. Removal becomes "absent from the
+live set", which retires the ghost class of the wire-only build.
 
 | mode | what it does |
 |---|---|
@@ -14,7 +16,7 @@ set", which retires the ghost class of the wire-only build.
 | `live` | decides at `--hz` and writes `cmdAngle`/`cmdSteer`; releases on every exit path |
 | `projread` | prints the live projectile snapshot alone (`drelayProjMem`) |
 | `sim` | the same production loop against an in-process synthetic probe |
-| `selftest` | 40 offline checks of the adapter, the fan/hit model, the live set and the liveness guard |
+| `selftest` | 45 offline checks of the adapter, the fan/hit model, the live set (including own-shot exclusion) and the liveness guard |
 
 ```powershell
 dotnet build -c Release .\hook\tools\DodgeHost
@@ -40,7 +42,7 @@ them by offset in [`ProbeMemory.cs`](ProbeMemory.cs).
 | `drelayState` | player position, health, monotonic liveness counters, `cmdAngle`/`cmdSteer`, actuator diagnostics | the snapshot and the command cells |
 | `drelayProjectiles` | 256 × 80-byte spawn records (`ProjRec`), header 48 | `ThreatBook` rebuilds each spawn as a fan of straight lines (fallback) |
 | `drelayHits` | 256 × 24-byte hit records (`HitRec`), header 48 | prunes the wire model's bullet a `ProjHit` names, and measures it |
-| `drelayProjMem` | 128-byte header + 512 records: version 1 is 24 bytes (`x, y, vx, vy, mt, serial`); version 2 is 48 and adds `radius, speed, lifetime, damage, owner, size` | `ProjMemThreats` re-anchors each threat on the observed position and velocity, uses the descriptor's collision disc and damage, and drops the client's own shots |
+| `drelayProjMem` | 128-byte header + 512 records: version 1 is 24 bytes (`x, y, vx, vy, mt, serial`); version 2 is 48 and adds `radius, speed, lifetime, damage, owner, size` | `ProjMemThreats` re-anchors each threat on the observed position and velocity, uses the node's own collision disc and damage, and drops the client's own shots |
 
 `drelayHits` is optional: a probe built before `ProjHit` existed simply has no hit ring, the
 fallback removes bullets by age only, and the host says so once. `drelayProjMem` is optional
@@ -75,11 +77,14 @@ that is not the projectiles) and the fallback runs until it publishes again. `--
 never falls back (and refuses to start without `drelayProjMem`); `--source ring` forces the old
 behaviour.
 
-The live read supplies position and velocity, **not** ownership: every live record is treated
-as hostile (`HitsPlayer = true`). That over-approximates danger — the safe direction — and is
-named here rather than discovered in a run. Own-shot filtering is open work (remote item #4 in
-`HANDOFF-20261209-PROJMEM-CONSUMER.md`); an earlier probe-side attempt was reverted because a
-guessed offset read zeros and withheld every threat (2026-12-09 17:47 run).
+The live read now supplies ownership as well: block version 2 carries the four booleans the
+client itself dispatches on, and `ProjMemThreats` drops a record when
+`!HitsPlayer || LocalSeedDerived` — the same test the old JIT sampler used. Unknown ownership
+(block version 1, or the probe has not adopted the run) keeps the conservative
+`HitsPlayer = true`, so a failed layout read publishes every record rather than withholding
+threats. The `own-shots=` coverage counter and the `own=`/`ownknown=` probe line make the
+filter's action visible; an earlier probe-side attempt that guessed the offset and withheld
+everything (2026-12-09 17:47) is the negative control the offline suite keeps.
 
 ## Player model
 
@@ -168,11 +173,13 @@ not the probe's / `3` the movement integrator is not hooked / `4` `drelayState` 
 
 ## Tests
 
-`Test-DodgeHost.ps1` is the host's offline coverage: the 40 in-process `selftest` checks (the
-adapter, the fan/hit model, the speed table, the live set's keying/removal/re-anchor rules, the
+`Test-DodgeHost.ps1` is the host's offline coverage: the 45 in-process `selftest` checks (the
+adapter, the fan/hit model, the speed table, the live set's keying/removal/re-anchor rules,
+collision radius/damage, own-shot exclusion with and without the ownership pair, the
 health clamp and the liveness guard), the `sim` live loop, and `read` against memory-mapped
 blocks this script builds with the probe's layout — including the hit-ring offsets, a hit that
 must prune its threat, the `--dump-threats` line, a `--speed-table` that must change the
-predicted position, and a `drelayProjMem` fixture whose threat must be re-anchored on the live
-record. The `read` layer is the one that catches a field that moved: selftest and sim would
-both still pass while every live decision was wrong.
+predicted position, a version-2 `drelayProjMem` fixture whose two records name one enemy and
+one own shot (only the enemy may become a threat), and a version-1 fixture that must stay
+hostile because ownership is unknown. The `read` layer is the one that catches a field that
+moved: selftest and sim would both still pass while every live decision was wrong.

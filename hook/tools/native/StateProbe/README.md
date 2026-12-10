@@ -247,29 +247,43 @@ delta is treated as unknown rather than claimed as speed). The same summary is m
 `drelayState` at `projState` 284, `projCount` 288, `projMt` 292, `projNodes` 296,
 `projLayerOff` 300, `projListOff` 304, `projZone` 308, `projCostUs` 312.
 
-**Version 2 adds the descriptor half.** The header's last four ints (112/116/120/124) are the
-offsets the walk found — `hitsOff` (`Projectile.HitsPlayer`), `descOff` (`Projectile.Desc`),
-`damageOff` (`Projectile.Damage`), `sizeOff` (`ProjDesc.Size`) — and records grow to
-**48 bytes**: `x, y, vx, vy` (16), `radius` 16, `speed` 20, `lifetime` 24, `damage` 28,
-`mt` 32, `serial` 36, `owner` 40, `size` 44.  `radius` is `Desc.Size * 0.2` (the client's own
-`Projectile.UpdateRadius`), `damage` is the node's rolled damage, `owner` carries
-HitsPlayer/PlayerOwned/IsAbility/LocalSeedDerived plus a "descriptor valid" bit, and
-`speed`/`lifetime` are published only after the derived Speed matched the measured velocity.
+**Version 2 adds the field half.** The header's last four ints (112/116/120/124) are the
+node offsets the walk found — `hitsOff` (`Projectile.HitsPlayer`), `ownOff`
+(`Projectile.PlayerOwned`), `damageOff` (`Projectile.Damage`), `radiusOff`
+(`Projectile.Radius`) — and records grow to **48 bytes**: `x, y, vx, vy` (16), `radius` 16,
+`speed` 20 (reserved 0), `lifetime` 24 (reserved 0), `damage` 28, `mt` 32, `serial` 36,
+`owner` 40, `size` 44.  `radius` is the client's own `Projectile.Radius` (which
+`UpdateRadius` computes as `Desc.Size * 0.2 * affix * quality`), `damage` is the node's rolled
+damage, and `owner` carries HitsPlayer(bit0)/PlayerOwned(bit1)/IsAbility(bit2)/
+LocalSeedDerived(bit3, not read), a "radius/damage valid" bit4, and an independent
+"ownership pair valid" bit5.  Bit5 is what the host's own-shot filter reads, so a disc that
+could not be read cannot disable the filter.
 A version-1 reader still works against a version-2 producer only if it uses the version to
-pick the stride — `ProbeMemory.cs` does.
+pick the stride — `ProbeMemory.cs` does (and refuses a version it does not know).
 
-**How the descriptor offsets are found, not guessed.** The four ownership booleans are four
-consecutive bytes with the invariant `HitsPlayer XOR PlayerOwned` (never both). A byte run with
-all four in {0,1} and that XOR, preceded by a sane object pointer 8 bytes earlier and a
-plausible `int` 40 bytes earlier, is the anchor — and it is accepted only when that int equals
-the damage of the young spawn announcement the node materialised at (`projdesc adopted ...`).
-`ProjDesc.Size` is then the descriptor's double whose (float) value appears at least twice in
-the node (`SetSize` writes Size.X/Size.Y/ObjSize), and the cluster is trusted once
-`Size + 104` (Speed) matches the bullet's measured velocity (`projdesc cluster ok ...`).
-Both offsets can be pinned with `projhits` / `projdescsize`, and `projradiusk` overrides the
-0.2 Size→radius factor. A run with no descriptor leaves `rad=0 dmg=0 desc=0x0`, which is the
-honest "the read did not fire"; the `objdump bullet-first` block (now the full `0x5a8` node)
-is then the input for the next offset.
+**How the offsets are found, not guessed.** The live NativeAOT layout is NOT the C# declaration
+order, so nothing follows from anything else (2026-12-10 measured, see
+`docs/hook/aot/HANDOFF-20261210-PROJDESC.md` §2):
+* **radius** `+0x328`: a float equal to `0.2 * size` where `size` is a float the SAME object
+  repeats (`SetSize` writes Size.X/Size.Y/ObjSize), adopted only when **two bullets with
+  different sizes** agree on the offset — the node also carries a repeated `0.5` next to a
+  `0.1`, which a one-size rule would wrongly accept;
+* **damage** `+0x510`: an `int` equal to a young 0x56 spawn's `dmg`, for two bullets with
+  **different damages**;
+* **owner** `+0x55E`/`+0x561`: a byte pair with `HitsPlayer XOR PlayerOwned`, where the first
+  is 1 for every wire-announced shot and the pair reads `(0,1)` on a NEW bullet no
+  announcement explains — the client's own predicted shot (never on the wire). The negative
+  vote is only cast while the spawn ring is not saturated.
+
+Every read is re-validated (radius in range, damage `1..65535`, XOR invariant), so a stale
+pin publishes no owner bit.  All four offsets can be pinned with
+`projradius`/`projdmg`/`projhits`/`projown`, and `projradiusk` overrides the 0.2 Size→radius
+factor.  A run that adopts nothing leaves `rad=0 dmg=0 ownknown=0`, which is the honest "the
+read did not fire"; the `objdump` blocks (now the whole class, `bytes=1472`) are the fallback
+evidence. `projdump` emits `bullet-wire` for the first new node a young 0x56 announcement
+explains and `bullet-nowire` for the first new node none explained — the own-vs-enemy diff,
+labelled. `owner=`/`ownknown=` in the periodic line are the live coverage counts: own records
+(`PlayerOwned`) published, and records whose ownership pair was read validly.
 
 **The zone generation (`+104`).** Starts at 0, becomes 1 on the first layer the walk adopts,
 and rises when the `World` is replaced **or** when the layer object / child `List` the walk is
@@ -314,7 +328,12 @@ facts and stays in the probe for a new build.
 | `projidoff` | `0x15C` | the first-bullet line's tripwire offset — refuted (per-zone float, not an id) |
 | `projserialoff` | `0xD0` | the node's zone-scoped serial, published in the record (`ser=` in the evidence line) |
 | `projmax` / `projstride` | 512 / 1 | record cap, walk every Nth tick |
-| `projdump` | 0 | hex-dump the player object, the first bullets, and the zone's first bullet at three points (peer, and +20 walks) for the identity diff |
+| `projhits` | 0 | pin the node offset of `Projectile.HitsPlayer` (0 = discover it from the announced/unannounced contrast) |
+| `projown` | 0 | pin the node offset of `Projectile.PlayerOwned` (0 = `projhits + 3` when `projhits` is pinned, else discover it) |
+| `projdmg` | 0 | pin the node offset of `Projectile.Damage` (0 = discover it; adopted only when the int equals the wire spawn's damage) |
+| `projradius` | 0 | pin the node offset of `Projectile.Radius` (0 = discover it from the `0.2 * size` relation) |
+| `projradiusk` | 0.2 | `size` → collision radius factor (`Projectile.UpdateRadius`) |
+| `projdump` | 0 | dump the whole learned class (`0x5c0` bytes) for `bullet-first/peer/later` and the labelled `bullet-wire`/`bullet-nowire` pair per zone |
 | `worldaddr` | 0 | absolute `World*` (the offline host's seam) |
 
 Offline, `Test-StateProbe.ps1` builds the same shape in `StateHost --world` (World at
@@ -340,6 +359,17 @@ may not decide in the walk the votes arrive in; its `projgate` line must also re
 both ways: a good pin arms with `pinned layer verified … (no scan)` and no `projfind FOUND`,
 a wrong pin falls back to the scan.
 
+The FIELD-READ scenarios are separate and each is a negative control as well as a positive
+one: the plain world run must adopt the disc and the damage (`projfield radius=+0x328`,
+`projfield damage=+0x510`) and never the ownership pair (no own shot there); `SH_OWNPROJ=1`
+makes every third shot the player's own and never announces it, so the pair must adopt
+(`projfield owner hits=+0x55e owned=+0x561`) and the records must carry `PlayerOwned`;
+`SH_NOOWNER=1` (zero-filled owner bytes) must publish everything with `ownknown=0`;
+`SH_NOFIELDS=1` (no disc, no damage) must publish everything with `rad=0 dmg=0`; and a
+`DRELAY_STATE_PROJHITS=0x160` pin against the zero-filled object must read `(0,0)` and stay
+`ownknown=0`. The fake also carries the live node's trap — a repeated `0.5` next to a `0.1`,
+which is also `0.2 * 0.5` — so a one-size radius rule would be caught here.
+
 **Velocity evidence in the log.** `projmem state=... count=N vel=M` says how many published
 bullets carry a measured velocity *on that frame*; `projmem vel ok n=... at=(..) vel=(..)
 max=..` is the first real measurement (not record 0 — the first bullet of the first frame has
@@ -349,9 +379,11 @@ gate that rejected them (`prevmiss`, `jumps`, `dtzero`, `same`).
 
 ## What this does not do yet
 
-- **Call the client's own `ProjDesc.GetPosition`.** The live positions are read now (above);
-  what is still unwired is the descriptor, which is what would make curved/homing families
-  predictable rather than merely observed.
+- **Call the client's own `ProjDesc.GetPosition`.** The live positions are read now (above),
+  and the collision disc/damage/ownership are read from the node; what is still unwired is the
+  descriptor itself, which is what would make curved/homing families predictable rather than
+  merely observed. The live layout does not keep the `ProjDesc` next to the booleans, so it
+  needs its own discovery (`HANDOFF-20261210-PROJDESC.md` §2 lists what is measured).
 - **Steer while another window is foreground.** Done by the direct actuator: live
   `cmdSteer` writes `GameInput` at the integrator's entry, so no key is held and the focus
   gate is never consulted. The keyboard path survives only in discovery/watch.
@@ -361,9 +393,11 @@ gate that rejected them (`prevmiss`, `jumps`, `dtzero`, `same`).
 ## Offline test
 
 ```powershell
-.\Test-StateProbe.ps1     # 62 checks: framing, parsers (Move/HealthUpdate/Projectiles),
+.\Test-StateProbe.ps1     # 82 checks: framing, parsers (Move/HealthUpdate/Projectiles),
                           # frame band, four-phase scan, Moving-byte offset, slot restore,
-                          # and the projectile memory walk against a fabricated world.
+                          # and the projectile memory walk against a fabricated world
+                          # (ownership run + wire damage, full-class dumps, own-shot record,
+                          #  the zero-filled negative control, no-descriptor control).
 ```
 
 ## Direct call (2026-12-09)

@@ -1,167 +1,195 @@
-# HANDOFF 2026-12-10 — the live bullets' descriptor: collision disc and damage
+# HANDOFF 2026-12-10 — the live bullets' disc, damage and ownership: read where they live
 
-**Branch:** `feat/autododge`. **Supersedes** the `Damage = 0` / `HitsPlayer = true` /
-`--bullet-radius` paragraphs of
-[`HANDOFF-20261209-PROJMEM-CONSUMER.md`](HANDOFF-20261209-PROJMEM-CONSUMER.md) §2.2 and the
-`ProjDesc` row of [`HANDOFF-20261209-DODGE-ALGORITHM-PORT.md`](HANDOFF-20261209-DODGE-ALGORITHM-PORT.md)
-§3. The reader/identity rules there are unchanged.
+**Branch:** `feat/autododge`. **Supersedes** the `Descriptor read` block of
+`HANDOFF-20261209-PROJMEM-CONSUMER.md` §2.2, the `ProjDesc` row of
+[`HANDOFF-20261209-DODGE-ALGORITHM-PORT.md`](HANDOFF-20261209-DODGE-ALGORITHM-PORT.md) §3,
+and the previous revision of this file (the "four consecutive booleans + `Desc` 8 before +
+`Damage` 40 before" anchor). That anchor **never worked live**, and the two runs of
+2026-12-10 02:55/02:59 are the acceptance failure that this revision answers.
 
-**Where this stands.** `drelayProjMem` is version 2: each record now carries the client's own
-`Projectile.Radius`, the node's rolled `Damage`, the four ownership booleans, and — when the
-cluster validates — `Desc.Speed`/`Desc.Lifetime`. The host consumes them: the collision disc
-replaces `--bullet-radius` in `CouldReach` and the solver, `Damage` is the escape gate's input,
-and `HitsPlayer == false` / `LocalSeedDerived` now drop the player's own shots the way
-`TrajectorySampler.CannotHitPlayer` did. **Offline: 70 probe checks, 44 host selftest, 50 host
-checks — 0 failed.** Not yet proven live: no run has adopted the real 5.9.0 offsets yet. That
-is the next run, and §4 is the command.
+**Where this stands.** `drelayProjMem` is still block version 2 (48-byte records), but the
+walk no longer reads a `ProjDesc`: it reads `Projectile.Radius`, `Projectile.Damage` and the
+`HitsPlayer`/`PlayerOwned` pair **directly from the projectile node**, each at an offset it
+discovers and re-validates on its own evidence. Offline: **83 probe checks, 45 host selftest
+checks, 39 host script checks — 0 failed.** Not yet proven live: the next run is §5.
 
 ---
 
-## 1. What the decomp says, and which part is measured
+## 1. What the two 2026-12-10 runs actually showed
 
-| quantity | 5.8.2 evidence | how the walk gets it |
-|---|---|---|
-| `Projectile.Damage` | `int`, `Projectile.cs:113`, set from the spawn packet's `ushort` damage in `ProcessProjectileData` (`:908`); it is the rolled shot damage, not the desc's `MinDamage/MaxDamage` | node field, validated against the wire spawn's damage |
-| collision disc | `Projectile.UpdateRadius` (`:1854-1873`): `Radius = (float)Desc.Size * 0.2 * Affix.ProjectileSize * QualitySize`; the client's hit test uses `entity.Radius + projectile.Radius` (`:1597`) | `radius = Desc.Size * 0.2` (config `projradiusk`) |
-| `Projectile.Desc` | `ProjDesc` pointer, `Projectile.cs:129` | node field, 8 bytes before the ownership run |
-| `HitsPlayer`/`PlayerOwned`/`IsAbility`/`LocalSeedDerived` | four consecutive booleans, `Projectile.cs:131-137` | node fields, anchored by `HitsPlayer XOR PlayerOwned` |
-| `Desc.Size`, `Desc.Speed`, `Desc.Lifetime` | `double`s at the 5.8.2 offsets `0xD8`, `0x140`, `0x78` (declaration order, fields from `+8`; `Speed - Size = 104`, `Lifetime - Size = -96`) | Size is discovered; Speed/Lifetime derive from it |
+| run | tag / dir | what it played | verdict |
+|---|---|---|---|
+| radius | `projdesc1-20261210-025534` | dungeon, ~170 s | works a little, but **the disc was never read** |
+| filter | `projfilter-20261210-025933` (+ probe log `dodgerun-projfilter-20261210-025834`) | dungeon, ~168 s | **still dodges its own shots** |
 
-**The constant that CLIENT-MAP.md §10.7 left open.** `hehe(1)` in `UpdateRadius` is the
-*float* constant-pool entry = **0.2** (the *double* entry at the same index is 1.0, which is why
-the resolved decomp looks like `* 1`). So the collision radius is a fifth of `Desc.Size`, not
-equal to it. `--bullet-radius`'s 0.16 was therefore wrong for every bullet whose Size is not
-0.8 — the collision disc the client actually uses is now read, not assumed.
-
-**Why the offsets cannot simply be computed.** The 5.8.2 declaration order is reliable, but the
-live base classes have moved: `Node.Position` is measured at `+0x148`, and `Projectile`'s own
-start follows `GameObject`'s size, which the 5.8.2 arithmetic does not reproduce exactly. The
-walk therefore discovers the anchor from the object itself (§2).
-
-## 2. How the walk finds the anchor, without a name or a guessed offset
-
-The NativeAOT image has no type names and no field metadata (`PROJECTILE-MEMORY.md` §1), so the
-anchor has to be self-validating. Three properties do it:
-
-1. **A byte run with the client's invariant.** `HitsPlayer`, `lockRotation`, `PlayerOwned`,
-   `IsAbility` are four consecutive bytes; the client never sets `HitsPlayer` and `PlayerOwned`
-   together, and always sets exactly one (`Hit()` dispatches on `HitsPlayer`, `HitCharacter`
-   is the player branch). So the run is `b0,b1,b2,b3 ∈ {0,1}` with `b0 + b2 == 1`. A run of
-   zeros — the 2026-12-09 zero-filled-offset bug — fails on purpose.
-2. **Its neighbours.** `Desc` is an 8-byte-aligned pointer 8 bytes before the run; `Damage` is
-   an `int` 40 bytes before it (`Projectile.cs:111-137`, declaration order). Candidate runs
-   therefore step in 8-byte strides and must have `PmObjectMt(desc)` and a `0 < damage ≤ 65535`
-   on either side.
-3. **The wire validates it.** The node's damage must equal the damage of the young (≤0.35 s)
-   spawn announcement it materialised at, within the same 1.5 u + 8 u/s tolerance the vote gate
-   uses. Two agreeing bullets adopt the anchor:
-
-   ```
-   projdesc adopted hits=+0x160 desc=+0x158 damage=+0x138 (wire damage=45 dist=0.00 ...)
-   ```
-
-`Desc.Size` is then discovered from the object: `GameObject.SetSize` copies the size into
-`Size.X`, `Size.Y` and `ObjSize` (`GameObject.cs:1610/1627`), so the descriptor's `Size` is the
-double whose `(float)` value appears **at least twice** in the node. That match is voted across
-bullets, and the derived `Speed` (`Size + 104`) is then compared with the bullet's **measured
-velocity** — a wrong Size offset cannot survive that test:
+Both probe logs contain **zero `projdesc adopted` lines**, and every published bullet reads
 
 ```
-projdesc size=+0xd8 (6 node copies, 2 bullets, 4 walks)
-projdesc cluster ok size=5.000 speed=8.50 lifetime=2.50 measured=8.80 desc=0x...
+projmem state=2 … rad=0 dmg=0 owner=0 ownknown=0 desc=0x0 size=0x0
 ```
 
-`speed`/`lifetime` are published only after that check (`sizeOff` alone publishes `radius`).
-Both offsets can be pinned once a run has reported them (`projhits`, `projdescsize`), so later
-runs read them in the first armed frame.
+on thousands of bullets (`spawns=` in the tens of thousands). So the anchor was never
+adopted, and the host therefore:
 
-## 3. The consumer (`ProjMemThreats`)
+* fell back to `--bullet-radius 0.16` for every disc (the real discs in those runs are
+  `0.18`/`0.22`/`0.25` — see §2), which is why the radius run is only "a bit better";
+* published `Damage = 0`, so the solver's escape gate could never fire;
+* published `HitsPlayer = true` for every record (no owner bits), so **the player's own
+  shots were dodged**. That is exactly the filter run's complaint.
 
-- `into.Radius = record.radius > 0 ? record.radius : --bullet-radius` — the client's disc when
-  the read fired, the option otherwise.
-- `into.Damage = record.damage` — **this arms the escape gate.** `DodgeSolver` sums
-  `threat.Damage` over the unavoidable set and fires `Escape` only when the total exceeds
-  `health * LethalFraction` (`DodgeSolver.cs:1493, 4078`). With `Damage = 0` a memory-sourced
-  threat set could never trigger it.
-- `if (ownerKnown && (!HitsPlayer || LocalSeedDerived)) continue;` — the client's own
-  exclusion, in the same place `TrajectorySampler.CannotHitPlayer` applied it. Unknown owner
-  (version 1, or no adopted layout) keeps the conservative `HitsPlayer = true`.
-- sampling horizon: `min(--lifetime, Desc.Lifetime)` when the lifetime is known; the option is
-  still the floor, so a longer descriptor value cannot manufacture danger.
-- `DodgeHost read` prints `descriptor version 2 hits … desc … damage … size …` and
-  `coverage N bullets radius N damage N own-shots N`; the per-threat decision line carries
-  `radius=` and `dmg=`; `projread` prints the record's radius/size/damage/speed/life/owner.
+The two runs also prove the player's own shots are **not on the wire** as spawns: the node
+labelled `bullet-nowire` (never explained by a young 0x56 announcement) carries the player's
+high rolled damage (358) and no `spawn` line at all. That fact is what the ownership
+discovery now uses.
 
-## 4. The next run — the exact command
+## 2. The measured layout (the dumps are the evidence)
 
-One `pwsh.exe` (PowerShell 7+) command: it rebuilds the probe, runs both offline suites, starts
-the live capture and then the dodge host on the memory sensor. Play a dungeon while it runs;
-the host exits when the client does.
+Six distinct enemy bullets plus two independent dumps of a recycled node holding the local
+player's own shot (the pooling client reused the address, so the same pointer changes class
+mid-run — the dumps are labelled by content):
+
+| node offset | type | field | evidence |
+|---|---|---|---|
+| `+0x314` | float | `ObjSize` | equals `Size.X`, a third `SetSize` copy |
+| `+0x328` | float | **`Projectile.Radius`** | `0.180` / `0.220` / `0.250` for the size `0.9` / `1.1` / `1.25` types; always `0.2 * Size.X` |
+| `+0x510` | int | **`Projectile.Damage`** | equals the young spawn's `dmg` (28/45/55/60/72/358 across dumps) |
+| `+0x55C` | bool | `LocalSeedDerived` | `1` only on the client's own predicted shot |
+| `+0x55E` | bool | **`HitsPlayer`** | `1` on all 10 wire-announced enemy bullets, `0` on both own-shot dumps |
+| `+0x55F` | bool | `lockRotation` | always 0 in the dumps |
+| `+0x560` | bool | `CriticalHit` | varies per shot — not an owner signal |
+| `+0x561` | bool | **`PlayerOwned`** | `1` only on the two own-shot dumps; `HitsPlayer XOR PlayerOwned == 1` |
+| `+0x562` | bool | `IsAbility` | always 0 |
+
+**Why the old anchor could not work.** `Projectile.cs:111-139` declares
+`… CriticalHit; ProjDesc Desc; bool HitsPlayer; bool lockRotation; bool PlayerOwned;
+bool IsAbility;` — but the live NativeAOT image does **not** reproduce that order. It packs
+the class's booleans into a hole near the end of the object (0x5c0 bytes) and reorders them,
+and the 8-byte pointers live elsewhere. So `Desc` is not 8 bytes before `HitsPlayer`, and
+`Damage` is not 40 bytes before it: there is no 8-aligned offset in the whole object where a
+valid `Desc` pointer is immediately followed by a four-byte boolean run. Both runs dying on
+that test is the proof.
+
+`Radius` is also why the "disc" question is settled without the descriptor at all: the client
+already stores the final disc on the object (`UpdateRadius`), including the affix and quality
+factors, so `Desc.Size` is not needed.
+
+## 3. How each field is discovered, and why a wrong pin cannot hide a threat
+
+* **Radius** — a 4-aligned float `r` with `r == 0.2 * size`, where `size` is a float the SAME
+  object repeats (`SetSize` writes `Size.X`, `Size.Y`, `ObjSize`). A candidate is adopted only
+  after **two bullets with different sizes** agree on the offset. The live node also carries
+  a repeated `0.5` next to a `0.1` (also a fifth!), so a rule that accepted one size would
+  adopt the wrong offset; the offline fake reproduces that trap and the suite pins its
+  rejection.
+* **Damage** — an `int` equal to a young 0x56 spawn's `dmg`, at the same offset for **two
+  bullets with different damages**. A constant field that happens to equal one shot's damage
+  can never confirm.
+* **Owner** — a byte pair `(h, h+d)`, `d ∈ 1..4`, where `b[h] ^ b[h+d] == 1` for every
+  bullet, `b[h] == 1` for every bullet a young wire announcement explains (an enemy shot),
+  and `(b[h], b[h+d]) == (0, 1)` for a NEW bullet **no** announcement explains — the local
+  player's own client-predicted shot. The negative vote is only cast while the spawn ring is
+  **not saturated** (fewer than 8 young records), so a dropped announcement cannot be mistaken
+  for an own shot. The measured answer is `h = +0x55E`, `d = 3`.
+
+Every read is then re-validated: radius in`(0.01, 5.0)`, damage in `(0, 65535)`, and the owner
+pair must satisfy `HitsPlayer XOR PlayerOwned`. A stale pin — the 2026-12-09 outage — reads
+`(0,0)` or `(1,1)`, publishes **no** owner bit, and the host keeps its conservative
+`HitsPlayer = true`. The suite pins that exact case (`DRELAY_STATE_PROJHITS=0x160` against the
+zero-filled fake).
+
+All four offsets can be pinned so a later run reads them in its first armed frame:
+
+```
+projhits=0x55e   projown=0x561   projdmg=0x510   projradius=0x328
+```
+
+A pin is still validated per read, so pinning cannot resurrect the 2026-12-09 failure mode.
+`projradiusk` (default `0.2`) remains the one numeric factor, and it is only used for the
+discovery relation and the published `size = radius / k`.
+
+## 4. The consumer (`ProjMemThreats`) — unchanged in behaviour, now fed
+
+* `into.Radius = record.radius > 0 ? record.radius : --bullet-radius` — the client's own disc.
+* `into.Damage = record.damage` — **arms the escape gate** (`DodgeSolver` sums
+  `threat.Damage`; with `Damage = 0` a memory-sourced set could never fire `Escape`).
+* `if (ownerKnown && !HitsPlayer) continue;` — the client's own exclusion (`Hit()` sends
+  `HitsPlayer == false` to `HitEnemy()`, never to `HitCharacter()`), with the conservative
+  reading when the pair is unknown.
+* `speed`/`lifetime` in the record are now **reserved zeros**: the `ProjDesc` is not
+  locatable, and `--lifetime` already covers the freeze horizon.
+
+## 5. The next run
+
+One `pwsh.exe` (PowerShell 7+) command: build the probe, run both offline suites, then start
+the live capture and the dodge host on the memory sensor. Play a dungeon and **fire at the
+enemies** — the player's own shots are the evidence the ownership discovery needs.
 
 ```powershell
-pwsh.exe -NoProfile -Command "Set-Location 'G:\coding\javamapp\drelay'; .\hook\tools\native\StateProbe\build.ps1; if ($LASTEXITCODE) { exit 1 }; .\hook\tools\native\StateProbe\Test-StateProbe.ps1 -NoBuild; if ($LASTEXITCODE) { exit 1 }; .\hook\tools\DodgeHost\Test-DodgeHost.ps1; if ($LASTEXITCODE) { exit 1 }; .\hook\tools\agent\Start-LiveRun.ps1 -Tag projdesc1 -Seconds 1200 -NoWait; .\hook\tools\DodgeHost\bin\Release\DodgeHost.exe live --dry-run --source mem --log hook\obj\native\dodge-projdesc1.log"
+pwsh.exe -NoProfile -Command "Set-Location 'G:\coding\javamapp\drelay'; .\hook\tools\native\StateProbe\build.ps1; if ($LASTEXITCODE) { exit 1 }; .\hook\tools\native\StateProbe\Test-StateProbe.ps1 -NoBuild; if ($LASTEXITCODE) { exit 1 }; .\hook\tools\DodgeHost\Test-DodgeHost.ps1; if ($LASTEXITCODE) { exit 1 }; .\hook\tools\agent\Start-LiveRun.ps1 -Tag projfields1 -Seconds 1200 -NoWait; .\hook\tools\DodgeHost\bin\Release\DodgeHost.exe live --dry-run --source mem --log hook\obj\native\dodge-projfields1.log"
 ```
 
-`Start-LiveRun` writes `hook\tools\native\StateProbe\bin\drelay-state.ini` with `projmem=1`,
-`projfind=1`, `projdump=1`, launches/injects, and prints the probe log path
-(`hook\obj\native\projdesc1-<stamp>\state.log`). The dodge host needs no game input.
-
-**What to read afterwards, in order:**
+**What to read afterwards, in order** (probe log `hook\obj\native\projfields1-<stamp>\state.log`):
 
 ```
-projdesc adopted hits=+0xHHH desc=+0xHHH damage=+0xHHH (wire damage=N dist=…)
-projdesc size=+0xHHH (K node copies, …)
-projdesc cluster ok size=… speed=… lifetime=… measured=…          # the cluster is trusted
-projmem state=2 … rad=N dmg=N desc=0xHHH size=0xHHH ok           # per-walk coverage
-projmem bullets … ser=…                                            # identity, unchanged
-dodge … src=mem … escape=… radius=… dmg=…                          # host consumed it
-DodgeHost read → descriptor version 2 hits … / coverage N bullets radius N damage N
+projfield radius=+0x328 (0.180 = 0.2 * size 0.900, N sizes)      # disc adopted
+projfield damage=+0x510 (wire damage 72, N distinct)             # damage adopted
+projfield owner hits=+0x55e owned=+0x561 (N announced, M own)    # pair adopted
+projmem state=2 … rad=K dmg=K owner=O ownknown=K hits=0x55e own=0x561 dmgoff=0x510 radiusoff=0x328
+dodge … src=mem … radius=0.180 dmg=72                            # the host consumed it
+DodgeHost read → fields version 2 hits … owned … damage … radius … / coverage … own-shots N
 ```
 
-**Success:** `rad` and `dmg` track `count` (both equal to it, less any bullet whose desc is
-null), `projdesc adopted` appears once per process, `projdesc cluster ok` prints a Speed within
-~25 % of the measured velocity, and the decision log lines carry a real `radius=`/`dmg=` (a
-memory-sourced threat set can now produce `Escape`).
+**Success:** the three `projfield` lines appear once each per process; `rad` and `dmg` track
+`count`; `ownknown` equals `count`; `owner` is non-zero once the player fires; and the
+decision log's `radius=`/`dmg=` carry real values (the disc replaces 0.16, and `Escape` is
+now reachable).
 
 **Failure branches, in the order they appear:**
 
-1. `count>0` but **no `projdesc adopted` line** in a whole fight → the ownership run was not
-   found. The `objdump bullet-first` block (the full `0x5a8` node) is the evidence; the two
-   movable facts are the run's offset and the `Damage` delta. Re-run with `projhits=<off>` and
-   `projdescsize=<off>` once read off the dump.
-2. `adopted` printed but **no `projdesc size=`** → the Size double does not match the node's
-   copies (an affix/quality factor, or a different `SetSize`), and radius stays 0 while damage
-   still works. Pin `projdescsize` from the `bullet-desc` dump (`projdump=1` prints it).
-3. `projdesc speed mismatch …` repeatedly → the Size offset is wrong (Speed is not the bullet's
-   speed); radius would be wrong too, so it is not published as trusted.
-4. `rad=0 dmg=0 desc=0x0` on every walk with bullets → `projmem` read is off, or the class
-   learned is not the projectile class (the old failure, `projmem state=2 count=0`); check the
-   `projfind`/`projgate` lines first.
-5. A player's own shots are still dodged after adoption → the owner bits are read but the
-   `owner` field is 0; `projread` prints `owner 0x..` per record, and `own-shots` in `read`
-   must be non-zero in a fight where the player fires.
-6. The collision disc looks too small/large → `projradiusk` (default 0.2) is the one constant;
-   `read` prints `radius=` and `size=`, so the ratio is measurable from one run.
+1. `count>0` but no `projfield radius` → the repeated-size relation did not confirm on two
+   different sizes (a zone with one projectile type only). Pin `projradius` from the
+   `objdump bullet-*` dumps (`projdump=1` prints the whole 0x5c0 object).
+2. `projfield radius` appears but the value looks wrong → check `projradiusk`; the log prints
+   the size the disc came from, so `radius / size` is one division.
+3. No `projfield damage` → the node's damage no longer equals the wire spawn's (a different
+   roll placed elsewhere). Pin `projdmg` from a dump, or read the candidate offsets the
+   `projfield` family does not print; the dump's `dmg` column is the ground truth.
+4. No `projfield owner` → the negative class never appeared. The player's own shots are the
+   only local predictions; if the run never fired, this stays undiscovered and the host keeps
+   dodging its own shots. Pin `projhits=0x55e projown=0x561` once a dump has confirmed them.
+5. Own shots still dodged with `ownknown=count` → the owner bits are read but the client's
+   rule differs; `projread` prints `owner 0x..` per record, and `coverage … own-shots N` in
+   the host's `read` output must be non-zero in a fight where the player fires.
+6. The disc looks too big/small → `radius` is what the client's own hit test adds to the
+   player's, so the correct comparison is `playerRadius + radius`; `--player-radius` is the
+   other half.
 
-## 5. The code, in one paragraph
+## 6. The code, in one paragraph
 
-`hook/tools/native/StateProbe/StateProbe.cpp`: `PmRec`/`PmShared` v2 (48-byte records, the
-discovered offsets at header 112/116/120/124), the "Projectile descriptor read" block
-(`PmDescFill`, `PmSizeFind`, `PmDescFor`, `PmDumpBuffer`), the `0x5a8` node dump, the
-`rad=`/`dmg=`/`desc=`/`size=` state line and `spawns` read while the descriptor search is open.
-`StateHost.c`: `FakeNode` grew to `0x5a8` with the ownership run at `+0x160`, a fabricated
-`ProjDesc` (`Size 0xD8`, `Speed 0x140`, `Lifetime 0x78`), `SH_NODESC` as the version-1 control.
-`hook/tools/DodgeHost/ProbeMemory.cs`: version-aware record stride and the new fields;
-`ProjMemThreats.cs`: radius/damage/owner/lifetime wiring; `ProjRead.cs` and `DodgeLoop.cs`: the
-`descriptor`/`coverage` report and `radius=`/`dmg=` on the threat line. Tests:
-`Test-StateProbe.ps1` (5 new checks + the `SH_NODESC` control), `Selftest.cs` (4 new),
-`Test-DodgeHost.ps1` (the version-2 `projread` block).
+`hook/tools/native/StateProbe/StateProbe.cpp`: the "Projectile field read" block (replaces the
+descriptor block) — `PmFieldFill`, `PmVoteRadius`, `PmVoteDamage`, `PmVoteOwner`,
+`PmSpawnForNode`, `PmFloatCopies`, and the four header offsets `hitsOff`(112)/`ownOff`(116)/
+`damageOff`(120)/`radiusOff`(124); the state line publishes `rad dmg owner ownknown hits own
+dmgoff radiusoff`; pins `projhits`/`projown`/`projdmg`/`projradius`. `StateHost.c`: `FakeNode`
+rebuilt to the MEASURED layout (0x5c0, disc 0x328, damage 0x510, owner bytes 0x55C-0x562, plus
+the repeated-0.5 trap), the spawn packet's position/damage patched per frame so the wire
+announces what the node carries, `SH_OWNPROJ` now makes **every third** shot the player's own
+and never announces it, and `SH_NOFIELDS` replaces `SH_NODESC` as the fail-open control.
+`hook/tools/DodgeHost/ProbeMemory.cs`: `OwnOff`/`RadiusOff` read from 116/124,
+`OwnerKnown = bit5`, `FieldValid = bit4`. `ProjMemThreats.cs`, `ProjRead.cs`, `DodgeLoop.cs`:
+wording and the `fields` report line. Tests: `Test-StateProbe.ps1` (the three discoveries, the
+own-shot contrast, the zero-filled owner control, the wrong pin, the no-fields fail-open),
+`Selftest.cs` (unchanged behaviour, retitled checks), `Test-DodgeHost.ps1` (the version-2
+`projread` fixture now uses the measured offsets).
 
-## 6. Evidence
+## 7. Evidence
 
 | path | what |
 |---|---|
-| `hook/obj/native/state-selftest/world.log` | offline: `projdesc adopted hits=+0x160 … (wire damage=45 dist=0.00)`, `size=+0xd8 (6 node copies)`, `cluster ok size=5.000 speed=8.50 lifetime=2.50 measured=8.80`, `rad=8 dmg=8` |
-| `hook/obj/native/state-selftest/world-nodesc.log` | offline: no adoption, bullets still published, `rad=0 dmg=0 desc=0x0` |
-| `hook/obj/DodgeHost/test-*/projread-v2.txt` | offline: version 2 decoded (`descriptor hits 0x160 …`, `radius 1.250 … dmg 40 … owner 0x11`) |
-| `hook/obj/DodgeHost/test-*/read-live.txt` | offline: version 1 still reads (back-compat), memory source, key `0x300001457` |
+| `hook/obj/native/dodgerun-projfilter-20261210-025834/state.log` | the failing filter run: 18 full-class dumps, zero `projdesc adopted`, `rad=0 dmg=0 ownknown=0` |
+| `hook/obj/native/projdesc1-20261210-025534/state.log` | the failing radius run: same, and the first `bullet-nowire` (own-shot) dump |
+| `hook/obj/native/state-selftest/world.log` | offline: `projfield radius=+0x328 … 2 sizes`, `projfield damage=+0x510 … 2 distinct`, `rad=22 dmg=22` |
+| `hook/obj/native/state-selftest/world-ownprojectile.log` | offline: `projfield owner hits=+0x55e owned=+0x561`, `owner=8 ownknown=22` |
+| `hook/obj/native/state-selftest/world-pinhits-zero.log` | offline: a wrong `projhits` pin reads `(0,0)` and `ownknown=0` |
+| `hook/obj/native/state-selftest/world-nofields.log` | offline: `rad=0 dmg=0 … radiusoff=0x0`, bullets still published |
+| `hook/obj/DodgeHost/test-*/projread-v2.txt` | offline: `fields hits 0x55E owned 0x561 damage 0x510 radius 0x328` |

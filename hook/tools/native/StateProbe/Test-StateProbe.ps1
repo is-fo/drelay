@@ -113,7 +113,7 @@ Check 'no discovery failure is reported' (($text | Select-String -SimpleMatch 'd
 Write-Host "`nprojectile memory walk, fabricated world:`n"
 $worldLog = Join-Path $outDir 'world.log'
 if (Test-Path -LiteralPath $worldLog) { Remove-Item -LiteralPath $worldLog -Force }
-$worldExit = Invoke-Host @('--world', $dll, $worldLog, '10')
+$worldExit = Invoke-Host @('--world', $dll, $worldLog, '14')
 $wt = if (Test-Path -LiteralPath $worldLog) { Get-Content -LiteralPath $worldLog } else { @() }
 
 Check 'the world host exits 0 (no fault, clean unload)' ($worldExit -eq 0) "exit $worldExit"
@@ -187,36 +187,68 @@ Check 'the walk publishes a zone generation' `
     ($zoneLine -and [int]$zoneLine.Matches[0].Groups[1].Value -ge 1) `
     $(if ($zoneLine) { "zone=$($zoneLine.Matches[0].Groups[1].Value)" } else { '' })
 
-# THE DESCRIPTOR HALF (block version 2).  The walk finds the ownership run by its
-# invariant (all four bytes 0/1, HitsPlayer XOR PlayerOwned), takes `Desc` 8 bytes
-# before it and `Damage` 40 bytes before it, and accepts the anchor only when the damage
-# equals the wire spawn's.  The fabricated node puts the run at +0x160, a ProjDesc at
-# +0x158 with Size at 0xD8 and Speed at 0x140, `Damage` at +0x138 = the copied 0x56
-# frame's 45, and three copies of Size in the node (SetSize writes Size.X/Size.Y/ObjSize).
-$adopt = $wt | Select-String -Pattern 'projdesc adopted hits=\+0x160 desc=\+0x158 damage=\+0x138 \(wire damage=45 dist=[0-9.]+' | Select-Object -First 1
-Check 'the ownership run is found and the wire damage validates it' ($null -ne $adopt) $(if ($adopt) { $adopt.Line.Trim() } else { '' })
-$size = $wt | Select-String -Pattern 'projdesc size=\+0xd8 \(([0-9]+) node copies' | Select-Object -First 1
-Check 'the descriptor s Size offset is found from the node s own copies' `
-    ($size -and [int]$size.Matches[0].Groups[1].Value -ge 2) $(if ($size) { $size.Line.Trim() } else { '' })
-$cluster = $wt | Select-String -Pattern 'projdesc cluster ok size=5\.000 speed=8\.50 lifetime=2\.50 measured=[0-9.]+' | Select-Object -First 1
-Check 'Size/Speed/Lifetime agree, and Speed matches the measured velocity' `
-    ($null -ne $cluster) $(if ($cluster) { $cluster.Line.Trim() } else { '' })
+# THE FIELD HALF (block version 2).  Three facts, three independent discoveries, each
+# validated on its own evidence -- the 5.8.2 declaration order is NOT reproduced by the
+# live NativeAOT layout (the 2026-12-10 runs measured Radius at +0x328, Damage at +0x510
+# and the ownership pair at +0x55e/+0x561 with three bytes between them):
+#   radius  `radius == 0.2 * size`, `size` repeated by the same object, and TWO DIFFERENT
+#           sizes must agree on the offset.  The fabricated node also carries the live
+#           trap (a repeated 0.5 next to a 0.1), which only that rule rejects.
+#   damage  an int equal to the young 0x56 announcement's `dmg`, for two different damages.
+#   owner   `hits ^ owned == 1` on every bullet, `hits == 1` for announced enemy shots and
+#           `(0,1)` for a NEW bullet no announcement explains (the client's own shot).
+$rad = $wt | Select-String -Pattern 'projfield radius=\+0x328 \(1\.\d00 = 0\.2 \* size [0-9.]+, 2 sizes\)' | Select-Object -First 1
+Check 'the collision disc is found from radius = 0.2 * a repeated size (two sizes)' `
+    ($null -ne $rad) $(if ($rad) { $rad.Line.Trim() } else { '' })
+$dmg = $wt | Select-String -Pattern 'projfield damage=\+0x510 \(wire damage \d+, 2 distinct\)' | Select-Object -First 1
+Check 'the rolled damage is found where the wire damage validates it' `
+    ($null -ne $dmg) $(if ($dmg) { $dmg.Line.Trim() } else { '' })
 # The periodic line is the run summary an operator reads: `rad`/`dmg` count the bullets
-# whose record carries a collision disc / a damage, and `desc`/`size` name the offsets.
-$descState = $wt | Select-String -Pattern 'projmem state=2 .*rad=([1-9]\d*) dmg=([1-9]\d*) desc=0x160 size=0xd8 ok' | Select-Object -Last 1
+# whose record carries a disc / a damage, `ownknown` the bullets whose ownership pair was
+# read, and the four `*off` fields name the layout the walk actually found.
+$fieldState = $wt | Select-String -Pattern 'projmem state=2 .*rad=([1-9]\d*) dmg=([1-9]\d*) owner=([0-9]+) ownknown=([0-9]+) hits=0x0 own=0x0 dmgoff=0x510 radiusoff=0x328' | Select-Object -Last 1
 Check 'every published bullet carries its radius and damage in the snapshot' `
-    ($descState -and [int]$descState.Matches[0].Groups[1].Value -eq [int]$descState.Matches[0].Groups[2].Value) `
-    $(if ($descState) { "rad=$($descState.Matches[0].Groups[1].Value) dmg=$($descState.Matches[0].Groups[2].Value)" } else { '' })
+    ($fieldState -and [int]$fieldState.Matches[0].Groups[1].Value -eq [int]$fieldState.Matches[0].Groups[2].Value) `
+    $(if ($fieldState) { "rad=$($fieldState.Matches[0].Groups[1].Value) dmg=$($fieldState.Matches[0].Groups[2].Value)" } else { '' })
+Check 'the snapshot names the discovered layout (damage/radius offsets)' `
+    ($null -ne $fieldState) $(if ($fieldState) { $fieldState.Line.Trim() } else { '' })
+
+# The whole point: one shot in three is the player's own predicted projectile and is NEVER
+# announced on the wire; the rest are enemy shots.  The walk must resolve the ownership
+# pair from BOTH classes (announced says `hits == 1`, unannounced pins the complement) and
+# mark the own ones `PlayerOwned` in the record the host filters on -- while still
+# publishing every bullet in the probe's own snapshot.
+Write-Host "`nprojectile memory walk, own shots that were never on the wire:`n"
+$ownLog = Join-Path $outDir 'world-ownprojectile.log'
+if (Test-Path -LiteralPath $ownLog) { Remove-Item -LiteralPath $ownLog -Force }
+$env:SH_OWNPROJ = '1'
+$ownExit = Invoke-Host @('--world', $dll, $ownLog, '14')
+Remove-Item Env:\SH_OWNPROJ -ErrorAction SilentlyContinue
+$ot = if (Test-Path -LiteralPath $ownLog) { Get-Content -LiteralPath $ownLog } else { @() }
+$ownAdopt = $ot | Select-String -Pattern 'projfield owner hits=\+0x55e owned=\+0x561 \(\d+ announced, \d+ own\)' | Select-Object -First 1
+Check 'the ownership pair is resolved from announced and never-announced shots' `
+    ($null -ne $ownAdopt) $(if ($ownAdopt) { $ownAdopt.Line.Trim() } else { '' })
+$ownLine = $ot | Select-String -Pattern 'projmem state=2 .*owner=([1-9]\d*) ownknown=([1-9]\d*)' | Select-Object -Last 1
+Check 'the never-announced own shots are marked PlayerOwned in the records' `
+    ($null -ne $ownLine) $(if ($ownLine) { $ownLine.Line.Trim() } else { '' })
+Check 'the ownership read covers every published bullet, own and enemy' `
+    ($ownLine -and [int]$ownLine.Matches[0].Groups[1].Value -le [int]$ownLine.Matches[0].Groups[2].Value) ''
+# The dump is the fallback evidence: the full class (0x5c0 bytes, past the old 0x180
+# cap), labelled by whether a young wire announcement explained the node.
+$wireDump = $ot | Select-String -Pattern 'objdump bullet-wire node=0x[0-9a-f]+ bytes=1472'
+Check 'a wire-explained node is dumped across the whole class (past 0x180)' ($null -ne $wireDump) ''
+$noWireDump = $ot | Select-String -Pattern 'objdump bullet-nowire node=0x[0-9a-f]+ bytes=1472'
+Check 'a never-announced (own) node is dumped too, as the contrast' ($null -ne $noWireDump) ''
 
 # THE LIVE REGRESSION OF 2026-12-09, KEPT AS A GUARD.  The own-shot filter that the
 # 17:47 run shipped assumed the `HitsPlayer`/`PlayerOwned` booleans were at
 # `BaseSize - 96`; against the real client that offset read a zero field, so the
 # "never both true" check passed on (0,0) and the filter withheld EVERY projectile
 # (dodge.log: threats=0 for 71 s).  The filter was reverted (see
-# `HANDOFF-20261209-AUTODODGE-LIVE.md`); this fake object has no boolean run either,
-# and the walk must publish its bullets anyway -- an unknown owner is not evidence
-# of danger, so the safe failure is to publish.
-Write-Host "`nprojectile memory walk, an object with no owner run:`n"
+# `HANDOFF-20261209-AUTODODGE-LIVE.md`); this fake object has no ownership bytes either,
+# and the walk must publish its bullets anyway -- an unknown owner is not evidence of
+# danger, so the safe failure is to publish.
+Write-Host "`nprojectile memory walk, an object with no ownership bytes:`n"
 $noLog = Join-Path $outDir 'world-noowner.log'
 if (Test-Path -LiteralPath $noLog) { Remove-Item -LiteralPath $noLog -Force }
 $env:SH_NOOWNER = '1'
@@ -224,27 +256,44 @@ $noExit = Invoke-Host @('--world', $dll, $noLog, '10')
 Remove-Item Env:\SH_NOOWNER -ErrorAction SilentlyContinue
 $not = if (Test-Path -LiteralPath $noLog) { Get-Content -LiteralPath $noLog } else { @() }
 Check 'no filter is invented from a zero-filled object' `
-    ($null -eq ($not | Select-String -Pattern 'projmem owner filter: hits=' ))
+    (($not | Select-String -Pattern 'projfield owner').Count -eq 0) ''
 $noCount = $not | Select-String -Pattern 'projmem state=2 .* count=([1-9]\d*) ' | Select-Object -Last 1
 Check 'bullets are still published when the owner is unknown' `
     ($null -ne $noCount) `
     $(if ($noCount) { $noCount.Line.Trim() } else { '' })
 
-# THE VERSION-1 SHAPE, AS A GUARD.  A node with no `Desc` pointer must not invent a
-# radius or a damage: the walk publishes the bullets and leaves `rad=0 dmg=0 desc=0x0`,
-# which is what tells a live run "the descriptor read did not fire" instead of it
-# silently steering on a guessed disc.
-Write-Host "`nprojectile memory walk, a bullet with no descriptor:`n"
-$ndLog = Join-Path $outDir 'world-nodesc.log'
+# THE PINNED-WRONG-OFFSET CONTROL.  The 2026-12-09 outage happened because a fixed offset
+# read zeros and the filter trusted it.  Pinning `projhits` at an offset that reads (0,0)
+# must NOT set the ownership-valid bit: the walk keeps publishing, and the XOR invariant
+# is checked on every read, not only at discovery.
+Write-Host "`nprojectile memory walk, a pinned offset that reads zeros:`n"
+$pinZeroLog = Join-Path $outDir 'world-pinhits-zero.log'
+if (Test-Path -LiteralPath $pinZeroLog) { Remove-Item -LiteralPath $pinZeroLog -Force }
+$env:SH_NOOWNER = '1'
+$env:DRELAY_STATE_PROJHITS = '0x160'
+$pzExit = Invoke-Host @('--world', $dll, $pinZeroLog, '8')
+Remove-Item Env:\SH_NOOWNER -ErrorAction SilentlyContinue
+Remove-Item Env:\DRELAY_STATE_PROJHITS -ErrorAction SilentlyContinue
+$pzt = if (Test-Path -LiteralPath $pinZeroLog) { Get-Content -LiteralPath $pinZeroLog } else { @() }
+$pzCount = $pzt | Select-String -Pattern 'projmem state=2 .* count=([1-9]\d*) .* owner=0 ownknown=0 hits=0x160 own=0x163 ' | Select-Object -Last 1
+Check 'a pinned zero-filled ownership offset is ignored, not trusted' `
+    ($null -ne $pzCount -and -not ($pzt | Select-String -Pattern 'ownknown=([1-9]\d*)')) `
+    $(if ($pzCount) { $pzCount.Line.Trim() } else { '' })
+
+# THE FAIL-OPEN SHAPE.  A node with no radius/damage bytes must not invent either: the walk
+# publishes the bullets and leaves `rad=0 dmg=0`, which is what tells a live run "the field
+# read did not fire" instead of it silently steering on a guessed disc.
+Write-Host "`nprojectile memory walk, a bullet with no field half:`n"
+$ndLog = Join-Path $outDir 'world-nofields.log'
 if (Test-Path -LiteralPath $ndLog) { Remove-Item -LiteralPath $ndLog -Force }
-$env:SH_NODESC = '1'
+$env:SH_NOFIELDS = '1'
 $ndExit = Invoke-Host @('--world', $dll, $ndLog, '10')
-Remove-Item Env:\SH_NODESC -ErrorAction SilentlyContinue
+Remove-Item Env:\SH_NOFIELDS -ErrorAction SilentlyContinue
 $ndt = if (Test-Path -LiteralPath $ndLog) { Get-Content -LiteralPath $ndLog } else { @() }
-Check 'no descriptor layout is adopted without a descriptor' `
-    (($ndt | Select-String -SimpleMatch 'projdesc adopted').Count -eq 0) ''
-$ndCount = $ndt | Select-String -Pattern 'projmem state=2 .* count=([1-9]\d*) .* rad=0 dmg=0 desc=0x0 size=0x0' | Select-Object -Last 1
-Check 'the bullets are published with rad=0 dmg=0 when the descriptor is absent' `
+Check 'no radius layout is adopted from a zero-filled object' `
+    (($ndt | Select-String -SimpleMatch 'projfield radius').Count -eq 0) ''
+$ndCount = $ndt | Select-String -Pattern 'projmem state=2 .* count=([1-9]\d*) .* rad=0 dmg=0 owner=0 ownknown=0 hits=0x0 own=0x0 dmgoff=0x0 radiusoff=0x0' | Select-Object -Last 1
+Check 'the bullets are published with rad=0 dmg=0 when the field half is absent' `
     ($null -ne $ndCount) $(if ($ndCount) { $ndCount.Line.Trim() } else { '' })
 
 # The fallback: World.Player points at an object that is not in the layer, which
@@ -381,7 +430,7 @@ $frt = if (Test-Path -LiteralPath $frLog) { Get-Content -LiteralPath $frLog } el
 
 Check 'the frozen-bullet host exits 0' ($frExit -eq 0) "exit $frExit"
 Check 'bullets are still published when they do not move' `
-    (($frt | Select-String -Pattern 'projmem state=2 .*count=[1-9] .*vel=0 ').Count -gt 0)
+    (($frt | Select-String -Pattern 'projmem state=2 .*count=[1-9]\d* .*vel=0 ').Count -gt 0)
 $none = $frt | Select-String -Pattern 'projmem vel NONE: .*prevmiss=(\d+) jumps=(\d+)' | Select-Object -Last 1
 Check 'a run with no measurable velocity says so, and why' ($null -ne $none) $(if ($none) { $none.Line.Trim() } else { '' })
 # A vote-only decision must not be taken in the walk the votes arrive in: at that

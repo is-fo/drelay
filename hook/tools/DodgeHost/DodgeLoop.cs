@@ -705,11 +705,11 @@ namespace Drelay.DodgeHost
             Console.WriteLine("  mt          0x{0:X8}  nodes {1}  frames {2}", _projSnap.Mt, _projSnap.Nodes, _projSnap.Frames);
             Console.WriteLine("  layout      layeroff 0x{0:X} listoff {1} listmode {2}",
                 _projSnap.LayerOff, _projSnap.ListOff, _projSnap.ListMode);
-            // The descriptor half (block version 2).  A zero here is the honest "the walk
-            // has not adopted the layout yet", and the probe's `projdesc` lines say why.
-            Console.WriteLine("  descriptor  version {0}  hits 0x{1:X} desc 0x{2:X} damage 0x{3:X} size 0x{4:X}",
-                _projSnap.Version, _projSnap.HitsOff, _projSnap.DescOff, _projSnap.DamageOff,
-                _projSnap.SizeOff);
+            // The field half (block version 2).  A zero here is the honest "the walk has
+            // not adopted the layout yet", and the probe's `projfield` lines say why.
+            Console.WriteLine("  fields      version {0}  hits 0x{1:X} owned 0x{2:X} damage 0x{3:X} radius 0x{4:X}",
+                _projSnap.Version, _projSnap.HitsOff, _projSnap.OwnOff, _projSnap.DamageOff,
+                _projSnap.RadiusOff);
             Console.WriteLine("  coverage    {0} bullets  radius {1}  damage {2}  own-shots {3}",
                 _projSnap.Count, _live.WithRadius, _live.WithDamage, _live.OwnShot);
             Console.WriteLine("  cost        {0} us (max {1} us)  spawns {2} votes {3}",

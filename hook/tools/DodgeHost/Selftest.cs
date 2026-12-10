@@ -399,7 +399,7 @@ namespace Drelay.DodgeHost
                     && live.Frozen == 0;
             });
 
-            Check("the descriptor's radius and damage reach the trajectory", () =>
+            Check("the field read's radius and damage reach the trajectory", () =>
             {
                 HostOptions o = new HostOptions();
                 ProjMemThreats live = new ProjMemThreats();
@@ -409,7 +409,7 @@ namespace Drelay.DodgeHost
                 r.Radius = 1.5f;      // Desc.Size 7.5 * 0.2: bigger than --bullet-radius
                 r.Size = 7.5f;
                 r.Damage = 30;
-                r.Owner = 16u | 1u;   // descriptor valid, HitsPlayer
+                r.Owner = 16u | 32u | 1u;   // field read valid, ownership pair valid, HitsPlayer
                 snap.Records[0] = r;
                 int n = live.Fill(s, snap, o);
                 if (n != 1) return false;
@@ -428,7 +428,7 @@ namespace Drelay.DodgeHost
                 ProjMemSnapshot snap = LiveSnapshot(3, 0, 1);
                 LiveProj r = Live(5.0f, 0.0f, -10.0f, 0.0f, 0x145A);
                 r.Radius = 0.5f;
-                r.Owner = 16u | 2u;   // descriptor valid, PlayerOwned (HitsPlayer == 0)
+                r.Owner = 16u | 32u | 2u;   // field read valid, ownership pair valid, PlayerOwned
                 snap.Records[0] = r;
                 int n = live.Fill(s, snap, o);
                 // A version-1 record has no owner bits: it must stay a threat (the
@@ -440,6 +440,22 @@ namespace Drelay.DodgeHost
                 return n == 0 && live.OwnShot == 1 && n1 == 1;
             });
 
+            Check("the own-shot exclusion does not depend on the radius/damage read", () =>
+            {
+                HostOptions o = new HostOptions();
+                ProjMemThreats live = new ProjMemThreats();
+                DodgeSnapshot s = NewSnapshot(o, now);
+                ProjMemSnapshot snap = LiveSnapshot(3, 0, 1);
+                LiveProj r = Live(5.0f, 0.0f, -10.0f, 0.0f, 0x145D);
+                // Ownership pair valid (bit5) but the radius/damage read is NOT (bit4
+                // clear): a build whose `ProjDesc` layout does not validate must still
+                // stop treating the player's own shots as threats.
+                r.Owner = 32u | 2u;
+                snap.Records[0] = r;
+                int n = live.Fill(s, snap, o);
+                return n == 0 && live.OwnShot == 1 && s.Threats.Count == 0;
+            });
+
             Check("a locally-rolled seed is excluded like the old sampler did", () =>
             {
                 HostOptions o = new HostOptions();
@@ -447,13 +463,13 @@ namespace Drelay.DodgeHost
                 DodgeSnapshot s = NewSnapshot(o, now);
                 ProjMemSnapshot snap = LiveSnapshot(3, 0, 1);
                 LiveProj r = Live(5.0f, 0.0f, -10.0f, 0.0f, 0x145C);
-                r.Owner = 16u | 1u | 8u;   // HitsPlayer AND LocalSeedDerived
+                r.Owner = 16u | 32u | 1u | 8u;   // ownership valid, HitsPlayer AND LocalSeedDerived
                 snap.Records[0] = r;
                 int n = live.Fill(s, snap, o);
                 return n == 0 && live.OwnShot == 1;
             });
 
-            Check("the descriptor's lifetime trims the tail, and never extends it", () =>
+            Check("a lifetime value trims the tail, and never extends it", () =>
             {
                 HostOptions o = new HostOptions();
                 ProjMemThreats live = new ProjMemThreats();

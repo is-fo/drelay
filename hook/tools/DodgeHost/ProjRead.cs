@@ -60,10 +60,10 @@ namespace Drelay.DodgeHost
                 if (s.Version >= ProjMemBlock.VersionDescriptor)
                 {
                     // The offsets the probe discovered and is reading (version 2).  A zero
-                    // here is "not adopted yet", and the probe's `projdesc` lines say why.
+                    // here is "not adopted yet", and the probe's `projfield` lines say why.
                     Console.WriteLine(
-                        "descriptor hits 0x{0:X} desc 0x{1:X} damage 0x{2:X} size 0x{3:X}",
-                        s.HitsOff, s.DescOff, s.DamageOff, s.SizeOff);
+                        "fields hits 0x{0:X} owned 0x{1:X} damage 0x{2:X} radius 0x{3:X}",
+                        s.HitsOff, s.OwnOff, s.DamageOff, s.RadiusOff);
                 }
 
                 if (s.Count == 0)

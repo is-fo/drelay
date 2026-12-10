@@ -132,22 +132,26 @@ static FakeInput g_fake;
 #define FAKE_LISTOFF   0x18
 #define FAKE_NODEOFF   0x148
 #define FAKE_MAXBULLETS 32
-// The descriptor half of the projectile object (see StateProbe.cpp "Projectile
-// descriptor read"): `Projectile.Damage` 40 bytes before the ownership run, the
-// four ownership booleans, and `Desc` 8 bytes before them.  The descriptor's Size,
-// Speed and Lifetime sit at the 5.8.2 offsets 0xD8/0x140/0x78, and `SetSize`'s
-// copies of the size are the three floats at +0x168.
-#define FAKE_DAMAGEOFF 0x138
-#define FAKE_DESCOFF   0x158
-#define FAKE_HITSOFF   0x160
-#define FAKE_SIZEOFF   0x168
-#define FAKE_NODEBYTES 0x5A8
-#define FAKE_DESC_SIZE_OFF     0xD8
-#define FAKE_DESC_SPEED_OFF    0x140
-#define FAKE_DESC_LIFE_OFF     0x78
-#define FAKE_BULLET_DAMAGE     45      /* the copied 0x56 frame's damage */
-#define FAKE_BULLET_SIZE       5.0     /* Desc.Size; radius = 0.2 * size = 1.0 */
-#define FAKE_BULLET_SPEED      8.5     /* Desc.Speed; the host moves at (8,3) */
+// The field half of the projectile object, at the offsets the 2026-12-10 live runs
+// MEASURED (see StateProbe.cpp "Projectile field read").  The AOT layout is NOT the
+// 5.8.2 declaration order: the class's booleans are packed into a hole near the end of
+// the object and `Damage`/`Radius` live elsewhere.  Modelling that shape is the point --
+// the previous fake modelled the declaration order, so its discovery test passed while
+// the real client never adopted anything.
+#define FAKE_SIZE0OFF  0x164     /* SetSize's Size.X copy */
+#define FAKE_SIZE1OFF  0x168     /* SetSize's Size.Y copy */
+#define FAKE_OBJSIZEOFF 0x314    /* SetSize's ObjSize copy */
+#define FAKE_RADIUSOFF 0x328     /* Projectile.Radius = 0.2 * size */
+#define FAKE_DAMAGEOFF 0x510     /* Projectile.Damage (the 0x56 spawn's dmg) */
+#define FAKE_SEEDOFF   0x55C     /* Projectile.LocalSeedDerived */
+#define FAKE_HITSOFF   0x55E     /* Projectile.HitsPlayer */
+#define FAKE_LOCKOFF   0x55F     /* Projectile.lockRotation */
+#define FAKE_CRITOFF   0x560     /* Projectile.CriticalHit */
+#define FAKE_OWNEDOFF  0x561     /* Projectile.PlayerOwned */
+#define FAKE_ABILITYOFF 0x562    /* Projectile.IsAbility */
+#define FAKE_NODEBYTES 0x5C0
+#define FAKE_BULLET_SIZE 5.0f    /* Desc.Size; radius = 0.2 * size */
+#define FAKE_BULLET_SPEED 8.5    /* kept for the velocity fixture's documentation */
 
 // A MethodTable stand-in: the probe checks `u32 flags, u32 baseSize` at the MT,
 // so the fabricated ones must look like a real MethodTable, not zeroed memory.
@@ -164,7 +168,10 @@ static FakeMt g_mtLayer      = { 0x50000000u, 0x60u, 0 };
 static FakeMt g_mtList       = { 0x50000000u, 0x20u, 0 };
 static FakeMt g_mtArray      = { 0x50000000u, 0x18u, 0 };
 static FakeMt g_mtPlayer     = { 0x50000000u, 0x200u, 0 };
-static FakeMt g_mtProjectile = { 0x50000000u, 0x180u, 0 };
+static FakeMt g_mtProjectile = { 0x50000000u, 0x5C0u, 0 };
+// ^ the MEASURED Projectile base size (0x5c0): the walk dumps the whole class past the
+//   old 0x180 cap, so the fabricated class must be that big or the test proves nothing
+//   about the extension.
 // A second, STATIC class placed exactly where each spawn is announced: it collects
 // learning votes just like a bullet (that is what runs 3 and B learned and why they
 // published positions that never changed).  The probe must prefer the table whose
@@ -177,62 +184,55 @@ typedef struct
     unsigned char pad0[0xD0 - 8];                 // +8 .. +0xCF
     unsigned int serial;                          // +0xD0: read as the record id
     unsigned int serialPad;                       // +0xD4
-    unsigned char pad1[FAKE_DAMAGEOFF - 0xD8];    // +0xD8 .. +0x137
-    int damage;                                   // +0x138: Projectile.Damage
-    unsigned char pad2[FAKE_NODEOFF - 0x13C];     // +0x13C (LocalSeedDerived) .. +0x147
+    unsigned char pad1[FAKE_NODEOFF - 0xD8];      // +0xD8 .. +0x147
     float x, y;                                   // +0x148: Node.Position
-    unsigned char pad3[FAKE_DESCOFF - 0x150];     // +0x150 .. +0x157
-    void* desc;                                   // +0x158: Projectile.Desc
-    unsigned char hitsPlayer;                     // +0x160
-    unsigned char lockRotation;                   // +0x161
-    unsigned char playerOwned;                    // +0x162
-    unsigned char isAbility;                      // +0x163
-    unsigned char pad4[FAKE_SIZEOFF - 0x164];     // +0x164 .. +0x167
-    float sizeX, sizeY, objSize;                  // +0x168: SetSize's copies of Desc.Size
-    unsigned char tail[FAKE_NODEBYTES - 0x174 - 8];
+    unsigned char pad2[FAKE_SIZE0OFF - 0x150];    // +0x150 .. +0x163
+    float sizeX;                                  // +0x164: SetSize's Size.X
+    float sizeY;                                  // +0x168: SetSize's Size.Y
+    // The trap the live node carries: a repeated 0.5 next to a 0.1, which is also
+    // 0.2 * a repeated float.  Only a second, DIFFERENT size can reject it.
+    float trap[4];                                // +0x16C: 0.5 x4
+    float trapRadius;                             // +0x17C: 0.1
+    unsigned char pad3[FAKE_OBJSIZEOFF - 0x180];
+    float objSize;                                // +0x314: SetSize's ObjSize copy
+    unsigned char pad4[FAKE_RADIUSOFF - 0x318];
+    float radius;                                 // +0x328: Projectile.Radius
+    unsigned char pad5[FAKE_DAMAGEOFF - 0x32C];
+    int damage;                                   // +0x510: Projectile.Damage
+    unsigned char pad6[FAKE_SEEDOFF - 0x514];
+    unsigned char localSeed;                      // +0x55C
+    unsigned char pad7[FAKE_HITSOFF - FAKE_SEEDOFF - 1];
+    unsigned char hitsPlayer;                     // +0x55E
+    unsigned char lockRotation;                   // +0x55F
+    unsigned char criticalHit;                    // +0x560
+    unsigned char playerOwned;                    // +0x561
+    unsigned char isAbility;                      // +0x562
+    unsigned char tail[FAKE_NODEBYTES - FAKE_ABILITYOFF - 1 - 8];
     float vx, vy;                                 // the host moves it, the probe only reads
 } FakeNode;
 
-// A fabricated `DarzaCore.Data.ProjDesc`: a real MethodTable-shaped header, then the
-// fields the walk reads at their 5.8.2 offsets.  `Size` is at 0xD8, `Speed` at 0x140,
-// `Lifetime` at 0x78.  The walk discovers the Size offset (it is the double whose float
-// value appears three times in the node) and derives the other two from it.
-typedef struct
-{
-    unsigned long long mt;
-    unsigned char bytes[0x300 - 8];
-} FakeDesc;
-static FakeDesc g_desc;
-static FakeMt  g_mtDesc       = { 0x50000000u, 0x300u, 0 };
-
-// The four-bool `HitsPlayer`/`lockRotation`/`PlayerOwned`/`IsAbility` run, at 0x160.
-// THE MERGED WALK DOES NOT READ THESE.  The own-shot filter was reverted on 2026-12-10 (the
-// guessed offset read zeros and withheld every threat); the fake still writes the run because
-// it models the real object, and `SH_NOOWNER=1` leaves the object zero -- the shape that
-// broke the old filter.  The surviving check is the negative control: an object with no
-// boolean run must still publish its bullets.
+// The ownership bytes, at the offsets the live dumps measured.  `SH_NOOWNER=1` leaves
+// them zero -- the shape that must NOT become a filter (the 2026-12-09 outage).
 static void FakeSetOwner(FakeNode* node, int hitsPlayer, int playerOwned)
 {
     unsigned char* bytes = (unsigned char*)node;
+    bytes[FAKE_SEEDOFF] = (unsigned char)(playerOwned ? 1 : 0);   // LocalSeedDerived
     bytes[FAKE_HITSOFF] = (unsigned char)(hitsPlayer ? 1 : 0);
-    bytes[FAKE_HITSOFF + 1] = 0;                       // lockRotation
-    bytes[FAKE_HITSOFF + 2] = (unsigned char)(playerOwned ? 1 : 0);
-    bytes[FAKE_HITSOFF + 3] = 0;                       // IsAbility
+    bytes[FAKE_LOCKOFF] = 0;                                      // lockRotation
+    bytes[FAKE_CRITOFF] = 0;                                      // CriticalHit
+    bytes[FAKE_OWNEDOFF] = (unsigned char)(playerOwned ? 1 : 0);
+    bytes[FAKE_ABILITYOFF] = 0;                                   // IsAbility
 }
 
-// The fabricated descriptor.  `SH_NODESC=1` leaves the node's `Desc` null, which is the
-// version-1 shape: bullets must still publish, with `rad=0 dmg=0`.
-static void FakeBuildDesc(void)
+// `SetSize`'s three copies of the size and the radius `UpdateRadius` derives from it.
+// All three copies and the radius are written, because the discovery validates
+// `radius == 0.2 * size` against the copies the SAME object carries.
+static void FakeSetSize(FakeNode* node, float size)
 {
-    unsigned char* p = (unsigned char*)&g_desc;
-    double size = FAKE_BULLET_SIZE;
-    double speed = FAKE_BULLET_SPEED;
-    double life = 2.5;
-    memset(p, 0, sizeof g_desc);
-    g_desc.mt = (unsigned long long)(ULONG_PTR)&g_mtDesc;
-    memcpy(p + FAKE_DESC_SIZE_OFF, &size, 8);
-    memcpy(p + FAKE_DESC_SPEED_OFF, &speed, 8);
-    memcpy(p + FAKE_DESC_LIFE_OFF, &life, 8);
+    node->sizeX = size;
+    node->sizeY = size;
+    node->objSize = size;
+    node->radius = size * 0.2f;
 }
 
 typedef struct
@@ -248,7 +248,7 @@ typedef struct
     unsigned long long mt;
     int len;                               // +8
     int pad;                               // +12
-    void* elem[FAKE_MAXBULLETS + 1];       // +16
+    void* elem[(FAKE_MAXBULLETS * 2) + 2]; // +16: the player + a decoy and a bullet per shot
 } FakeArray;
 
 typedef struct
@@ -290,8 +290,15 @@ static FakeNode  g_dummyNode;    /* stands in for World.Player when SH_NOPLAYER=
 static FakeNode  g_bullets[FAKE_MAXBULLETS];
 static FakeNode  g_decoys[FAKE_MAXBULLETS];   /* static; same position as each bullet */
 static volatile LONG g_bulletCount;
-static volatile float g_spawnX = 117.8510f;   /* the captured spawn's position */
+static volatile float g_spawnX = 117.8510f;   /* the next spawn's position */
 static volatile float g_spawnY = 116.1129f;
+// The last announcement the peer thread put on the wire.  The frame thread creates
+// each node AT that announcement, which is the real order (spawn packet, then the
+// client's node) and what makes a node "explained" by a young spawn.
+static volatile float g_lastSpawnX = 117.8510f;
+static volatile float g_lastSpawnY = 116.1129f;
+static volatile int   g_lastSpawnOk = 0;
+static volatile int   g_lastSpawnDamage = 45;
 
 // A SECOND world, for the zone-change scenario.  The real client hands the
 // movement integrator a new `World*` on a zone transition and frees the old
@@ -311,13 +318,28 @@ static int g_frozen = 0;         // SH_FROZEN=1: bullets never move (velocity mu
 static int g_noDecoy = 0;        // SH_NODECOY=1: no static competing class
 static int g_ownProj = 0;        // SH_OWNPROJ=1: the first bullet is player-owned
 static int g_noOwner = 0;        // SH_NOOWNER=1: no boolean run at all (the 12-09 bug)
-static int g_noDesc = 0;         // SH_NODESC=1: no descriptor pointer (the version-1 shape)
+static int g_noFields = 0;       // SH_NOFIELDS=1: no radius/damage bytes (the fail-open shape)
 static int g_lateSpawn = 0;      // SH_LATESPAWN=1: announce ~150 ms AFTER creating the node
 static int g_announceTick = -1;  // frame tick at which to announce the pending spawn
 static SOCKET g_peerSock = INVALID_SOCKET;
 
 // Announce one spawn on the socket the probe is hooked to (server -> client).
 static int BuildProjectiles(unsigned char* out);   /* defined with the frame builders */
+// Pick the next spawn's position and rolled damage, remember them as "the last thing
+// the wire said", and build the frame.  The frame thread creates each node from that
+// remembered announcement.
+static int g_spawnSeq = 0;
+static int FakeSpawnDamage(void);
+static void FakePickSpawn(void)
+{
+    g_spawnX = 117.8510f + (float)(g_spawnSeq % 5) * 3.0f;
+    g_spawnY = 116.1129f + (float)(g_spawnSeq % 3) * 3.0f;
+    g_spawnSeq++;
+    g_lastSpawnX = g_spawnX;
+    g_lastSpawnY = g_spawnY;
+    g_lastSpawnDamage = FakeSpawnDamage();
+    g_lastSpawnOk = 1;
+}
 static void FakeAnnounceSpawn(void)
 {
     unsigned char out[256];
@@ -377,8 +399,6 @@ static void InitFakeWorld(void)
         }
     }
 
-    if (!g_noDesc) FakeBuildDesc();
-
     for (i = 0; i < FAKE_MAXBULLETS; i++)
     {
         g_bullets[i].mt = (unsigned long long)(ULONG_PTR)&g_mtProjectile;
@@ -387,14 +407,28 @@ static void InitFakeWorld(void)
         g_bullets[i].y = -1000.0f;
         g_bullets[i].vx = 0.0f;
         g_bullets[i].vy = 0.0f;
-        g_bullets[i].damage = g_noDesc ? 0 : FAKE_BULLET_DAMAGE;
-        g_bullets[i].desc = g_noDesc ? NULL : (void*)&g_desc;
-        g_bullets[i].sizeX = g_noDesc ? 0.0f : (float)FAKE_BULLET_SIZE;
-        g_bullets[i].sizeY = g_bullets[i].sizeX;
-        g_bullets[i].objSize = g_bullets[i].sizeX;
+        // The trap pair the live node carries: 0.5 repeated four times and 0.1 next to
+        // it.  0.1 is also 0.2 * 0.5, so a radius discovery that does not require two
+        // DIFFERENT sizes would adopt the trap.
+        g_bullets[i].trap[0] = 0.5f;
+        g_bullets[i].trap[1] = 0.5f;
+        g_bullets[i].trap[2] = 0.5f;
+        g_bullets[i].trap[3] = 0.5f;
+        g_bullets[i].trapRadius = 0.1f;
+        if (g_noFields)
+        {
+            g_bullets[i].damage = 0;
+            FakeSetSize(&g_bullets[i], 0.0f);
+        }
+        else
+        {
+            g_bullets[i].damage = 0;
+            FakeSetSize(&g_bullets[i], FAKE_BULLET_SIZE + (float)(i % 3));
+        }
         FakeSetOwner(&g_bullets[i],
                      g_noOwner ? 0 : (i == 0 && g_ownProj ? 0 : 1),
                      g_noOwner ? 0 : (i == 0 && g_ownProj ? 1 : 0));
+        if (g_noOwner) g_bullets[i].localSeed = 0;
         g_decoys[i].mt = (unsigned long long)(ULONG_PTR)&g_mtDecoy;
         g_decoys[i].serial = 0x2000u + (unsigned int)i;
         g_decoys[i].x = -1000.0f;
@@ -402,20 +436,68 @@ static void InitFakeWorld(void)
     }
 }
 
+// The rolled damage a shot carries, on a slow rotation.  The peer thread patches each
+// 0x56 frame with this value and the node copies the last one it saw, so a node and the
+// young announcement that explains it carry the SAME damage -- which is what the damage
+// discovery validates against, and why two DIFFERENT damages eventually vote.  2.5 s is
+// slow enough that a node is never created across a change from its announcement, and
+// short enough that a 14 s offline run sees all four values.
+static int FakeSpawnDamage(void)
+{
+    return 40 + 5 * (int)((GetTickCount64() / 2500) % 4);
+}
+
 // One new bullet at the position the right side of the socket just announced:
 // that is exactly the correlation the probe's learning pass looks for.
 static void FakeAddBullet(void)
 {
     LONG n = g_bulletCount;
+    int own;
+    float x;
+    float y;
     if (n >= FAKE_MAXBULLETS) return;
-    g_bullets[n].x = g_spawnX;
-    g_bullets[n].y = g_spawnY;
+    /* SH_OWNPROJ: every third shot is the player's own predicted projectile, which the
+       server NEVER announces.  It sits away from every spawn so no young announcement
+       can explain it -- the contrast the ownership discovery votes on. */
+    own = (g_ownProj && (n % 3) == 0);
+    if (own)
+    {
+        x = 400.0f + (float)n * 3.0f;
+        y = 400.0f;
+    }
+    else if (g_lateSpawn)
+    {
+        /* The node exists FIRST and the announcement follows ~150 ms later, at the
+           position this node was created at. */
+        x = g_spawnX;
+        y = g_spawnY;
+    }
+    else if (g_lastSpawnOk)
+    {
+        x = g_lastSpawnX;
+        y = g_lastSpawnY;
+    }
+    else
+    {
+        x = 300.0f + (float)n * 3.0f;
+        y = 300.0f;
+    }
+    g_bullets[n].x = x;
+    g_bullets[n].y = y;
     g_bullets[n].vx = 8.0f;
     g_bullets[n].vy = 3.0f;
+    if (!g_noFields)
+    {
+        g_bullets[n].damage = (own || !g_lastSpawnOk) ? FakeSpawnDamage() : g_lastSpawnDamage;
+    }
+    if (!g_noOwner)
+    {
+        FakeSetOwner(&g_bullets[n], own ? 0 : 1, own ? 1 : 0);
+    }
     /* The decoy sits exactly at the spawn point and never moves: it is the shape
        that fooled runs 3 and B into learning a static MethodTable. */
-    g_decoys[n].x = g_spawnX;
-    g_decoys[n].y = g_spawnY;
+    g_decoys[n].x = x;
+    g_decoys[n].y = y;
     g_decoys[n].vx = 0.0f;
     g_decoys[n].vy = 0.0f;
     if (g_noDecoy)
@@ -492,6 +574,11 @@ static void FakeInitWorld2(void)
         g_bullets2[i].y = 100.0f + (float)i * 2.0f;
         g_bullets2[i].vx = 8.0f;
         g_bullets2[i].vy = 3.0f;
+        if (!g_noFields)
+        {
+            g_bullets2[i].damage = FakeSpawnDamage();
+            FakeSetSize(&g_bullets2[i], FAKE_BULLET_SIZE + (float)i);
+        }
         FakeSetOwner(&g_bullets2[i], 1, 0);
         g_array2.elem[i + 1] = &g_bullets2[i];
     }
@@ -593,11 +680,16 @@ static int BuildHealth(unsigned char* out, int maxHp, int hp)
 // One real `Projectiles` (0x56) frame, copied byte for byte from the 5.9.0
 // relay capture at relay-20261208-022116-600.log line 671 (55-byte payload).
 // The offline Python decoder gives: x=117.8510 y=116.1129 angle=0.98419
-// owner=9683 start=40024 amount=1.  The probe's C++ walk must agree, which is
-// what "the Projectiles parser recovers the spawn" checks.
+// owner=9683 start=40024 amount=1, damage=45.  The probe's C++ walk must agree,
+// which is what "the Projectiles parser recovers the spawn" checks.
+//
+// The position and the rolled damage are PATCHED for every later frame: the fake
+// client creates each bullet at the position of its own announcement, and the
+// damage rotates slowly so a node and the announcement that explains it agree
+// (that agreement is what the damage discovery validates against).
 static int BuildProjectiles(unsigned char* out)
 {
-    static const unsigned char payload[] =
+    static const unsigned char base[] =
     {
         0x56, 0x00, 0x00, 0x01, 0xb7, 0xb3, 0xeb, 0x42,
         0xcf, 0x39, 0xe8, 0x42, 0x93, 0x97, 0x01, 0x98,
@@ -607,7 +699,14 @@ static int BuildProjectiles(unsigned char* out)
         0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
     };
-    unsigned int len = (unsigned int)sizeof payload;
+    unsigned char payload[sizeof base];
+    unsigned int len = (unsigned int)sizeof base;
+    float x = g_spawnX;
+    float y = g_spawnY;
+    memcpy(payload, base, len);
+    memcpy(payload + 4, &x, 4);
+    memcpy(payload + 8, &y, 4);
+    payload[24] = (unsigned char)FakeSpawnDamage();   // the damage varint
     out[0] = (unsigned char)(len >> 24);
     out[1] = (unsigned char)(len >> 16);
     out[2] = (unsigned char)(len >> 8);
@@ -702,8 +801,12 @@ static DWORD WINAPI PeerThread(LPVOID param)
         len = BuildHealth(out, 120, (int)((g_ticks % 100) + 20));
         send(peer, (const char*)out, len, 0);
         if (g_lateSpawn) continue;   /* the frame thread announces, after the node exists */
+        /* SH_OWNPROJ: the player's own shots are never announced; the frame thread
+           places them away from every spawn, so the peer needs no special case. */
         /* one spawn per reply: the probe must walk 0x56 under the lock and
-           publish it without the state snapshot's cooperation */
+           publish it without the state snapshot's cooperation.  The position and the
+           damage are picked here; the frame thread creates the node from them. */
+        FakePickSpawn();
         len = BuildProjectiles(out);
         send(peer, (const char*)out, len, 0);
         if ((g_ticks % 10) == 0)
@@ -815,7 +918,7 @@ static DWORD WINAPI FrameThread(LPVOID param)
             if (g_worldHook) HostIntegrator((void*)g_activeWorld, dt, dt);
             FakeStep(dt);
             ticks++;
-            if ((ticks % 80) == 0)
+            if ((ticks % 40) == 0)
             {
                 /* The spawn is announced by the peer thread's reply (drained every
                    ~50 ms by the wire thread), and the node is created here: the
@@ -949,7 +1052,7 @@ int main(int argc, char** argv)
         // the probe is pointed at the world it must read.
         if (EnvFlag("SH_OWNPROJ")) g_ownProj = 1;
         if (EnvFlag("SH_NOOWNER")) g_noOwner = 1;
-        if (EnvFlag("SH_NODESC")) g_noDesc = 1;
+        if (EnvFlag("SH_NOFIELDS")) g_noFields = 1;
         InitFakeWorld();
         g_worldMode = 1;
         SetEnvironmentVariableA("DRELAY_STATE_DISCOVER", "0");

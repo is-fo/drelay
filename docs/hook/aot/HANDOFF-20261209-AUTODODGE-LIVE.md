@@ -39,6 +39,18 @@
 > test suite kept only the negative-control fake: an object with no boolean run must still
 > publish its bullets (`SH_NOOWNER=1`).
 >
+> **Update (2026-12-10, later): the filter is back, anchored by the wire.** A first cut
+> assumed the 5.8.2 declaration order (four CONSECUTIVE booleans, `Desc` 8 bytes before them,
+> `Damage` 40 before them) and validated its damage against the young 0x56 spawn. Two live
+> runs on 2026-12-10 (`projdesc1`, `projfilter`) never adopted it — the AOT layout packs the
+> booleans elsewhere — and the host kept dodging the player's own shots. The build now reads
+> the MEASURED node fields directly: `Radius` at `+0x328`, `Damage` at `+0x510`, and the
+> `HitsPlayer`/`PlayerOwned` pair at `+0x55E`/`+0x561`, each discovered and re-validated on
+> its own evidence; the host drops `!HitsPlayer`, and unknown ownership still publishes.
+> Offline: probe 83 checks, host 45/45 + 39 script checks, 0 failed. See
+> [`HANDOFF-20261210-PROJDESC.md`](HANDOFF-20261210-PROJDESC.md) for the measurements, the
+> failure analysis and the next-run command.
+>
 > **Update (merge, 2026-12-10).** `feat/autododge` was merged onto the remote tip
 > (`062a0f0`): the remote decision path won everywhere, and the local **diagnostics** were kept
 > on top of it — the `ProjHit` (0x66) ring (`drelayHits`), the `hit` log line and

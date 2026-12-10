@@ -320,6 +320,62 @@ Consequence for the next live run: every live bullet is published and every one 
 `HitsPlayer = true`, so an own shot can be dodged. That over-approximation is the safe
 direction and is stated in `ProjMemThreats.cs`; it is remote's open work item #4.
 
+### 2.7 The 2026-12-10 field read — measured offsets, each discovered on its own evidence
+
+> **Superseded within the day.** This section first described an "anchored discovery" that
+> assumed the 5.8.2 declaration order (four CONSECUTIVE booleans, `Damage` 40 bytes before
+> them, `Desc` 8 before). Two live runs at 02:55 and 02:59 published thousands of bullets
+> with `rad=0 dmg=0 ownknown=0` and zero adoption lines: the live NativeAOT layout does not
+> reproduce that order. The current design reads the fields where they live — see
+> [`HANDOFF-20261210-PROJDESC.md`](HANDOFF-20261210-PROJDESC.md) §2 for the measured table.
+
+| field | node offset | discovered by |
+|---|---|---|
+| `Projectile.Radius` | `+0x328` | `radius == 0.2 * size`, `size` repeated by the object, two different sizes |
+| `Projectile.Damage` | `+0x510` | equal to a young 0x56 spawn's `dmg`, two different damages |
+| `Projectile.HitsPlayer` | `+0x55E` | `1` for every wire-announced bullet |
+| `Projectile.PlayerOwned` | `+0x561` | `(0,1)` for a NEW bullet no announcement explains |
+
+No sample is ever dropped while a field is undecided: the record's `owner` word is 0 and the
+host keeps its conservative `HitsPlayer = true`.
+
+The record is block **version 2** (48 bytes, `ProbeMemory.cs` refuses an unknown version):
+`x,y,vx,vy,radius,speed,lifetime,damage,mt,serial,owner,size`. `owner` bit0 HitsPlayer, bit1
+PlayerOwned, bit2 IsAbility, bit3 LocalSeedDerived (not read), bit4 radius/damage valid,
+**bit5 ownership pair valid**. `ProjMemThreats` drops a record when `OwnerKnown &&
+!HitsPlayer` — the client's own `Hit()` dispatch, the same exclusion the old JIT sampler's
+`CannotHitPlayer` applied. Bit5 is independent of bit4 on purpose: a disc that could not be
+read must not disable the own-shot filter.
+
+The full node dump also grew from `0x180` to the learned class size rounded to 32 bytes
+(`bytes=1472`, `0x5c0` live). `projdump=1` emits `bullet-wire` (first new node a young
+announcement explains) and `bullet-nowire` (first new node none explains) per zone, so a
+run where a field is *not* adopted still yields the labelled bytes for the next diff.
+
+Offline evidence (2026-12-10, field read): `Test-StateProbe.ps1` 83 checks, 0 failed —
+including the fabricated class at the MEASURED offsets (`BaseSize 0x5c0`), the repeated-0.5
+trap that only the two-size rule rejects, the never-announced own shot, and the fail-open
+controls (`SH_NOOWNER`, `SH_NOFIELDS`, a wrong `projhits` pin). `Test-DodgeHost.ps1` 45
+in-process + 39 script checks, all pass — including a version-2 memory block naming one enemy
+and one own record, where only the enemy becomes a threat, and a version-1 block that must
+stay hostile because ownership is unknown.
+
+**Live acceptance, in order:**
+
+```
+projfield radius=+0x328 (0.180 = 0.2 * size 0.900, N sizes)      # the disc
+projfield damage=+0x510 (wire damage 72, N distinct)             # the rolled damage
+projfield owner hits=+0x55e owned=+0x561 (N announced, M own)    # the ownership pair
+projmem state=2 … count=N vel=M … rad=R dmg=D owner=K ownknown=K
+dodge source mem=… ring=0 …
+```
+
+If a `projfield` line never appears, that field's own evidence did not confirm: the
+`bullet-wire` vs `bullet-nowire` full-node dumps are the input for the next offset, the
+offsets can be pinned (`projradius`/`projdmg`/`projhits`/`projown`), and the host is still
+publishing every record (safe). If `owner=0` with `ownknown=N>0`, no player-owned shot was
+in flight, or the player did not fire during the run.
+
 ## 3. The next run (the memory sensor steering the dodge)
 
 The host now consumes `drelayProjMem` (`--source auto`), so this is a dodge run, not a capture:
@@ -327,10 +383,14 @@ The host now consumes `drelayProjMem` (`--source auto`), so this is a dodge run,
 ```powershell
 cd C:\Users\isvac\drelaysuite\src
 .\hook\tools\native\StateProbe\build.ps1
-.\hook\tools\native\StateProbe\Test-StateProbe.ps1 -NoBuild   # expect 0 failed (71)
-.\hook\tools\DodgeHost\Test-DodgeHost.ps1                    # expect 0 failed (40)
-.\hook\tools\agent\Start-DodgeRun.ps1 -Seconds 900           # writes projmem=1, hitlog=1
+.\hook\tools\native\StateProbe\Test-StateProbe.ps1 -NoBuild   # expect PASS 0 failed (83)
+.\hook\tools\DodgeHost\Test-DodgeHost.ps1                    # expect 45/45 + all script checks
+.\hook\tools\agent\Start-DodgeRun.ps1 -Seconds 900 -Tag projfilter -ProjDump
 ```
+
+`-ProjDump` adds `projdump=1` to the probe's ini, which is what writes the full-class
+`bullet-wire`/`bullet-nowire` pair. Without it the run still discovers (and steers on) the
+ownership pair; it just has no bytes to diff if a `projfield` line does not appear.
 
 Walk into a dungeon with shooters before pressing Enter. `Start-DodgeRun.ps1` writes
 `projmem=1`, `projfind=1`, `hitlog=1` and waits for the pinned layer to verify. The host's
@@ -421,9 +481,13 @@ integrator) and `Test-StateProbe.ps1` pins all of it.
    44-200 ms walk per new layer (cold reads), which should be sliced like the discovery scan.
    The cheap steady-state improvement is `listoff=392` (the `_dynamicList`, ~340 nodes, and it
    holds the moving ones).
-4. **Ownership.** The live read can carry the node's `HitsPlayer`/`LocalSeedDerived` booleans
-   once their offsets are derived the same way; the same `0x180`-byte dump is the input.
-5. **`ProjDesc`** (speed/lifetime/family) — a curvature improvement, not a correctness need.
+4. **Ownership — done in the 2026-12-10 build.** The live record carries the four client
+   booleans (`owner` bits 0-3) plus an independent ownership-valid bit; see §2.7. The anchor
+   is the declaration-order `Damage` validated against the wire spawn, and the host drops
+   `!HitsPlayer || LocalSeedDerived`. Fail-open: unwired/undecided ⇒ publish.
+5. **`ProjDesc`** — the same build now carries radius/damage and (after the speed check)
+   speed/lifetime. That is an accuracy improvement, not a correctness need; a failed
+   descriptor read leaves `rad=0 dmg=0` and never blocks ownership.
 6. **Read the real collision grid for the pathfinder.** Without a grid the host leaves
    `DodgeSnapshot.Grid = default`, so `PathPlanner` and the solver's wall rules are inert (the
    client's own collision is the only wall handling). A local grid feed existed on the local

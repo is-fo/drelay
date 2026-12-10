@@ -293,18 +293,18 @@ try {
 }
 
 # ------------------------------------------------------------------------- projread, v2
-# The descriptor half (block version 2): 48-byte records carrying radius, size, damage,
+# The field half (block version 2): 48-byte records carrying radius, size, damage,
 # speed, lifetime and the ownership bits, plus the four discovered offsets in the header.
 # The same block name and mapping size as version 1 would be 12416 bytes with 256 records;
 # the capacity stays 512 here so a v1 reader's count sanity check is unchanged.
 Write-Host ""
-Write-Host "projread -- the descriptor half (version 2)"
+Write-Host "projread -- the field half (version 2)"
 $pmMapV2 = $null
 try {
     $pmMapV2 = [System.IO.MemoryMappedFiles.MemoryMappedFile]::CreateNew('drelayProjMem', 24704)
     $pv = $pmMapV2.CreateViewAccessor()
     $pv.Write(0, [uint32]0x4D525044)    # DRPM
-    $pv.Write(4, [uint32]2)             # version 2: the descriptor half
+    $pv.Write(4, [uint32]2)             # version 2: the field half
     $pv.Write(8, [uint32]$PID)
     $pv.Write(16, [long]2)              # seq even: a complete frame
     $pv.Write(24, [long]500)
@@ -319,10 +319,10 @@ try {
     Write-F32 $pv 100 -3.25
     $pv.Write(104, [int]3)              # zone
     $pv.Write(108, [int]1)              # playerOK
-    $pv.Write(112, [int]0x160)          # hitsOff: Projectile.HitsPlayer
-    $pv.Write(116, [int]0x158)          # descOff: Projectile.Desc
-    $pv.Write(120, [int]0x138)          # damageOff: Projectile.Damage
-    $pv.Write(124, [int]0xD8)           # sizeOff: ProjDesc.Size
+    $pv.Write(112, [int]0x55E)          # hitsOff: Projectile.HitsPlayer
+    $pv.Write(116, [int]0x561)          # ownOff: Projectile.PlayerOwned
+    $pv.Write(120, [int]0x510)          # damageOff: Projectile.Damage
+    $pv.Write(124, [int]0x328)          # radiusOff: Projectile.Radius
     $o = 128
     Write-F32 $pv ($o + 0) 17.5
     Write-F32 $pv ($o + 4) -3.25
@@ -334,8 +334,8 @@ try {
     $pv.Write($o + 28, [int]40)          # Projectile.Damage
     $pv.Write($o + 32, [int]12345)       # mt
     $pv.Write($o + 36, [int]0x1457)      # serial
-    $pv.Write($o + 40, [uint32]0x11)     # owner: HitsPlayer + descriptor valid
-    Write-F32 $pv ($o + 44) 6.25         # Desc.Size
+    $pv.Write($o + 40, [uint32]0x31)     # owner: HitsPlayer + field valid + ownership valid
+    Write-F32 $pv ($o + 44) 6.25         # the size the disc came from (radius / 0.2)
 
     $pr2 = Invoke-Host @('projread')
     $pr2File = Join-Path $ev 'projread-v2.txt'
@@ -343,10 +343,10 @@ try {
     Write-Host $pr2.Text
     Check 'projread decodes a version-2 block' `
         ($pr2.Code -eq 0 -and $pr2.Text -match 'version 2') "exit=$($pr2.Code)"
-    Check 'projread reports the discovered descriptor offsets' `
-        ($pr2.Text -match 'descriptor hits 0x160 desc 0x158 damage 0x138 size 0xD8') ''
+    Check 'projread reports the discovered field offsets' `
+        ($pr2.Text -match 'fields hits 0x55E owned 0x561 damage 0x510 radius 0x328') ''
     Check 'projread decodes the record s collision disc and damage' `
-        ($pr2.Text -match 'radius 1\.250 size 6\.250 dmg 40 speed 12\.000 life 1\.500 owner 0x11') ''
+        ($pr2.Text -match 'radius 1\.250 size 6\.250 dmg 40 speed 12\.000 life 1\.500 owner 0x31') ''
 } finally {
     if ($pv) { $pv.Dispose() }
     if ($pmMapV2) { $pmMapV2.Dispose() }
@@ -388,14 +388,14 @@ try {
     Write-F32 $state2 328 1.0               # MoveSpeed
     $state2.Write(336, [int]1)              # the read resolved
 
-    $pmMap2 = [System.IO.MemoryMappedFiles.MemoryMappedFile]::CreateNew('drelayProjMem', 12416)
+    $pmMap2 = [System.IO.MemoryMappedFiles.MemoryMappedFile]::CreateNew('drelayProjMem', 24704)
     $pm2 = $pmMap2.CreateViewAccessor()
     $pm2.Write(0, [uint32]0x4D525044)
-    $pm2.Write(4, [uint32]1)
+    $pm2.Write(4, [uint32]2)
     $pm2.Write(8, [uint32]$PID)
     $pm2.Write(16, [long]1000)          # seq even: a complete frame
     $pm2.Write(24, [long]900)
-    $pm2.Write(32, [int]1)              # count: one live bullet
+    $pm2.Write(32, [int]2)              # count: one enemy bullet + one own shot
     $pm2.Write(36, [int]2)              # state: armed
     $pm2.Write(40, [int]12345)
     $pm2.Write(44, [int]700)
@@ -411,8 +411,20 @@ try {
     Write-F32 $pm2 ($o + 4) -3.25
     Write-F32 $pm2 ($o + 8) -10.0       # measured velocity: straight at the player
     Write-F32 $pm2 ($o + 12) 0.0
-    $pm2.Write($o + 16, [int]12345)
-    $pm2.Write($o + 20, [int]0x1457)
+    $pm2.Write($o + 32, [int]12345)     # mt (v2: +32, after radius/size/speed/life/dmg)
+    $pm2.Write($o + 36, [int]0x1457)    # serial (v2: +36)
+    $pm2.Write($o + 40, [uint32]0x31)   # enemy: HitsPlayer + both validity bits
+    # The player's OWN shot, same path but marked PlayerOwned (bit1, bit5).  It must
+    # never reach the solver; this is the end-to-end own-shot exclusion, from the
+    # memory block through ProjMemThreats to the decision.
+    $o2 = $o + 48
+    Write-F32 $pm2 ($o2 + 0) 18.0
+    Write-F32 $pm2 ($o2 + 4) -3.25
+    Write-F32 $pm2 ($o2 + 8) -10.0
+    Write-F32 $pm2 ($o2 + 12) 0.0
+    $pm2.Write($o2 + 32, [int]12345)
+    $pm2.Write($o2 + 36, [int]0x1458)
+    $pm2.Write($o2 + 40, [uint32]0x32)  # own: PlayerOwned + ownership valid
 
     $mr = Invoke-Host @('read')
     $mrFile = Join-Path $ev 'read-live.txt'
@@ -420,7 +432,9 @@ try {
     Write-Host $mr.Text
     Check 'read from memory exits 0' ($mr.Code -eq 0) "exit=$($mr.Code)"
     Check 'read sees the armed walk and its zone' `
-        ($mr.Text -match 'state\s+2\s' -and $mr.Text -match 'bullets\s+1\s+\(the live snapshot; zone 3\)') ''
+        ($mr.Text -match 'state\s+2\s' -and $mr.Text -match 'bullets\s+2\s+\(the live snapshot; zone 3\)') ''
+    Check 'the memory walk reports the own shot it excluded' `
+        ($mr.Text -match 'bullets\s+2\s+' -and $mr.Text -match 'threats \(1\)') ''
     Check 'the memory walk is the source of the threats' ($mr.Text -match 'source\s+memory') ''
     Check 'the threat is the live bullet, not a ring prediction' `
         ($mr.Text -match 'threats \(1\)' -and $mr.Text -match 'live=\(17\.50,-3\.25\)') ''

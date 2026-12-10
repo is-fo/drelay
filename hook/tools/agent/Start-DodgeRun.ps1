@@ -21,6 +21,7 @@
 # releases; `Dodge-Live.ps1 -Stop` from another shell is the recovery for a killed host.
 #
 #   .\Start-DodgeRun.ps1 -Seconds 900                  # launch, inject, pause, dodge
+#   .\Start-DodgeRun.ps1 -Seconds 900 -ProjDump        # + full-class ownership dumps
 #   .\Start-DodgeRun.ps1 -NoLaunch -Seconds 900        # attach to an injected client
 #   .\Start-DodgeRun.ps1 -NoPause -Seconds 120         # start the dodge immediately
 #   .\Start-DodgeRun.ps1 -GamePath "D:\Games\Darza's Dominion"   # skip auto-discovery
@@ -41,6 +42,11 @@ param(
     [double] $Speed = 10.0,
     [double] $PlayerRadius = 0.25,
     [double] $BulletRadius = 0.16,
+    # Capture the ownership evidence: the probe dumps the whole Projectile node
+    # (0x5c0 bytes, past the old 0x180 cap) for the first wire-explained and the first
+    # never-announced bullet in each zone, and logs the discovered ownership offset.
+    # It is off by default because the dumps are ~45 log lines each.
+    [switch] $ProjDump,
     [switch] $Quiet
 )
 
@@ -98,6 +104,9 @@ projmem=1
 projfind=1
 "@
     Set-Content -LiteralPath (Join-Path $probe 'bin\drelay-state.ini') -Value $ini -Encoding ascii
+    if ($ProjDump) {
+        Add-Content -LiteralPath (Join-Path $probe 'bin\drelay-state.ini') -Value 'projdump=1' -Encoding ascii
+    }
 
     Write-Host "launching, reaching a world, injecting the probe..."
     $enter = @{ DllPath = $dll }
