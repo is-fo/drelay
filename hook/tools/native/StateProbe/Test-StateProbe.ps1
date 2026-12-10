@@ -197,9 +197,9 @@ Check 'the walk publishes a zone generation' `
 #   damage  an int equal to the young 0x56 announcement's `dmg`, for two different damages.
 #   owner   `hits ^ owned == 1` on every bullet, `hits == 1` for announced enemy shots and
 #           `(0,1)` for a NEW bullet no announcement explains (the client's own shot).
-$rad = $wt | Select-String -Pattern 'projfield radius=\+0x328 \(1\.\d00 = 0\.2 \* size [0-9.]+, 2 sizes\)' | Select-Object -First 1
+$rad = $wt | Select-String -Pattern 'projfield radius=\+0x328 \(1\.\d00 = 0\.2 \* size [0-9.]+, (\d+) sizes\)' | Select-Object -First 1
 Check 'the collision disc is found from radius = 0.2 * a repeated size (two sizes)' `
-    ($null -ne $rad) $(if ($rad) { $rad.Line.Trim() } else { '' })
+    ($rad -and [int]$rad.Matches[0].Groups[1].Value -ge 2) $(if ($rad) { $rad.Line.Trim() } else { '' })
 $dmg = $wt | Select-String -Pattern 'projfield damage=\+0x510 \(wire damage \d+, 2 distinct\)' | Select-Object -First 1
 Check 'the rolled damage is found where the wire damage validates it' `
     ($null -ne $dmg) $(if ($dmg) { $dmg.Line.Trim() } else { '' })
@@ -212,6 +212,31 @@ Check 'every published bullet carries its radius and damage in the snapshot' `
     $(if ($fieldState) { "rad=$($fieldState.Matches[0].Groups[1].Value) dmg=$($fieldState.Matches[0].Groups[2].Value)" } else { '' })
 Check 'the snapshot names the discovered layout (damage/radius offsets)' `
     ($null -ne $fieldState) $(if ($fieldState) { $fieldState.Line.Trim() } else { '' })
+
+# THE STARVATION SHAPE (live, 2026-12-10 20:06).  The walk's first four bullets are the same
+# four nodes on every walk until they die, and ONE BULLET IS EVIDENCE FOR ONE SIZE ONLY.  A
+# search that billed a READ rather than a distinct bullet therefore spent its whole budget
+# (600 reads at 4 per walk = ~150 walks, 2.6 s live) on a handful of same-size bullets and
+# never reached the second size -- the run logged `radiusoff=0x0` on all 242 walks and the
+# host used `--bullet-radius` for the whole session.  Here the first ten bullets share one
+# size and only the later ones differ, which is the evidence the old accounting could not
+# reach at all.
+Write-Host "`nprojectile memory walk, ten same-size bullets first (the starvation shape):`n"
+$ssLog = Join-Path $outDir 'world-samesizehead.log'
+if (Test-Path -LiteralPath $ssLog) { Remove-Item -LiteralPath $ssLog -Force }
+$env:SH_SAMESIZEHEAD = '1'
+$ssExit = Invoke-Host @('--world', $dll, $ssLog, '16')
+Remove-Item Env:\SH_SAMESIZEHEAD -ErrorAction SilentlyContinue
+$sst = if (Test-Path -LiteralPath $ssLog) { Get-Content -LiteralPath $ssLog } else { @() }
+$ssRad = $sst | Select-String -Pattern 'projfield radius=\+0x328 \(([0-9.]+) = 0\.2 \* size [0-9.]+, (\d+) sizes\)' | Select-Object -First 1
+Check 'a same-size head does not starve the disc search (it waits for the second size)' `
+    ($ssRad -and [int]$ssRad.Matches[0].Groups[2].Value -ge 2) $(if ($ssRad) { $ssRad.Line.Trim() } else { '' })
+Check 'the starvation fixture never closes the search on a spent budget' `
+    (($sst | Select-String -SimpleMatch 'projdisc budget spent').Count -eq 0) ''
+$ssLine = $sst | Select-String -Pattern 'projmem state=2 .* radiusoff=0x328 disc=(\d+)/' | Select-Object -Last 1
+Check 'the same-size head run publishes a disc on every bullet once it is adopted' `
+    ($null -ne $ssLine -and [int]$ssLine.Matches[0].Groups[1].Value -ge 2) `
+    $(if ($ssLine) { $ssLine.Line.Trim() } else { '' })
 
 # The whole point: one shot in three is the player's own predicted projectile and is NEVER
 # announced on the wire; the rest are enemy shots.  The walk must resolve the ownership
@@ -295,6 +320,11 @@ Check 'no radius layout is adopted from a zero-filled object' `
 $ndCount = $ndt | Select-String -Pattern 'projmem state=2 .* count=([1-9]\d*) .* rad=0 dmg=0 owner=0 ownknown=0 hits=0x0 own=0x0 dmgoff=0x0 radiusoff=0x0' | Select-Object -Last 1
 Check 'the bullets are published with rad=0 dmg=0 when the field half is absent' `
     ($null -ne $ndCount) $(if ($ndCount) { $ndCount.Line.Trim() } else { '' })
+# A run that never adopts a disc must say what its search is doing: silence is what made the
+# 2026-12-10 20:06 run read as "the disc read is broken and nothing says why".
+$ndDisc = $ndt | Select-String -Pattern 'radiusoff=0x0 disc=\d+/\d+' | Select-Object -Last 1
+Check 'a run with no adoptable disc still reports its search state' `
+    ($null -ne $ndDisc) $(if ($ndDisc) { $ndDisc.Line.Trim() } else { '' })
 
 # The fallback: World.Player points at an object that is not in the layer, which
 # is what a wrong player offset looks like. The position witness must find it.

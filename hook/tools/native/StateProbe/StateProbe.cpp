@@ -545,6 +545,10 @@ static int  g_pmHitsOff = 0;      // Projectile.HitsPlayer
 static int  g_pmOwnOff = 0;       // Projectile.PlayerOwned
 static int  g_pmDmgOff = 0;       // Projectile.Damage
 static int  g_pmRadiusOff = 0;    // Projectile.Radius
+// The radius search's progress, reported on the periodic line as `disc=<best>/<scanned>`.
+// Declared here for the same reason as the offsets above; defined with the search.
+static long long g_pmRadiusScans = 0;
+static int PmRadiusBestVotes(void);
 
 // ---------------------------------------------------------------------------
 //  QPC site table (same shape as the N1/Gate1 probes: the frame site is chosen,
@@ -1375,14 +1379,15 @@ static void Snapshot(double elapsed, double interval)
     LogFmt("projmem state=%ld mt=0x%llx count=%d vel=%d nodes=%d layeroff=0x%x listoff=%d "
            "frames=%lld spawns=%lld votes=%lld costus=%lld maxus=%lld faults=%d zone=%d "
            "pok=%d ppos=(%.2f,%.2f) rad=%d dmg=%d owner=%d ownknown=%d "
-           "hits=0x%x own=0x%x dmgoff=0x%x radiusoff=0x%x\n",
+           "hits=0x%x own=0x%x dmgoff=0x%x radiusoff=0x%x disc=%d/%lld\n",
            (long)g_pmState, g_pmMt, g_pmCount, g_pmVelCount, g_pmNodeCount,
            (unsigned)g_pmLayerFound, g_pmListFound,
            g_pmFrames, g_pmSpawnsSeen, g_pmVotes,
            g_pmCostUs, g_pmCostMax, g_pmFaults, g_pmZone,
            g_pmPlayerOk, (double)g_pmPlayerX, (double)g_pmPlayerY,
            g_pmDescrRadius, g_pmDescrDamage, g_pmOwnerFlagged, g_pmOwnerKnownCount,
-           g_pmHitsOff, g_pmOwnOff, g_pmDmgOff, g_pmRadiusOff);
+           g_pmHitsOff, g_pmOwnOff, g_pmDmgOff, g_pmRadiusOff,
+           PmRadiusBestVotes(), g_pmRadiusScans);
 
     // top packet ids, so the log says what the client is actually seeing
     {
@@ -3298,22 +3303,24 @@ static int PmReadPlayerPos(float* px, float* py)
 
 // Node-relative offsets are all discovered; 0 means "not known yet".
 #define PM_FIELD_SCANS_MAX  20000      /* NEW bullets usable for damage/ownership votes */
-#define PM_RADIUS_SCANS_MAX 600        /* bullets the (expensive) radius search may read */
-#define PM_FIELD_BUL_LIMIT  4          /* bullets examined per walk while searching */
+#define PM_RADIUS_SCANS_MAX 20000      /* DISTINCT bullets the radius search may read */
+#define PM_RADIUS_SEEN      2048       /* node hash: a bullet votes once, not once a walk */
+#define PM_FIELD_BUL_LIMIT  4          /* bullets READ per walk while searching */
 #define PM_SPAWN_RING       32         /* young announcements read per walk (saturation) */
 #define PM_FIELD_MAX        0x1000     /* bound for every offset and vote table */
 #define PM_OWN_DELTA        3          /* PlayerOwned - HitsPlayer on this build */
 #define PM_OWN_DELTA_MAX    4
 #define PM_RADIUS_MIN       0.01f
 #define PM_RADIUS_MAX       5.0f
+#define PM_RADIUS_TOL       1e-4f      /* relative slack on `Radius == k * size` */
 #define PM_SIZE_MIN         0.02f
 #define PM_SIZE_MAX         64.0f
+#define PM_SIZE_MAX_CAND    16         /* float values one node may offer as `size` */
 #define PM_DAMAGE_MAX       65535
 
 static float g_pmRadiusK = PM_DEFAULT_RADIUS_K;  // Size -> Radius factor (config)
 static long long g_pmFieldScans = 0;             // NEW bullets billed to a vote
-static long long g_pmRadiusScans = 0;            // bullets the radius search read
-static int  g_pmFieldBul = 0;                    // bullets examined this walk
+static int  g_pmFieldBul = 0;                    // bullets read this walk
 static int  g_pmVoteRadius[PM_FIELD_MAX];        // votes per Radius offset
 static int  g_pmVoteDmg[PM_FIELD_MAX];           // votes per Damage offset
 static int  g_pmVoteHits[PM_FIELD_MAX];          // announced-bullet votes per HitsPlayer
@@ -3321,6 +3328,12 @@ static int  g_pmVoteOwn[PM_FIELD_MAX];           // own-shot votes per HitsPlaye
 static int  g_pmOwnDelta[PM_FIELD_MAX];          // the delta the own-shot vote pinned
 static float g_pmRadiusSize[PM_FIELD_MAX];       // last `size` a Radius offset matched
 static int  g_pmDmgValue[PM_FIELD_MAX];          // last damage a Damage offset matched
+// The nodes the radius search has already read, open-addressed.  ONE BULLET IS EVIDENCE
+// FOR ONE SIZE ONLY, so re-reading it cannot advance the vote -- and the walk's first four
+// bullets are the same four nodes on every walk until they die.  Without this, the whole
+// budget was spent re-reading them: 600 reads at 4 per walk is ~150 walks (~2.6 s live),
+// which is what starved the search in the runs of 2026-12-10 13:33, 16:19 and 20:06.
+static unsigned long long g_pmRadiusSeen[PM_RADIUS_SEEN];
 static unsigned char g_pmNodeBuf[PM_NODE_MAX_BYTES];
 static int  g_pmNodeBytes = 0;                   // the learned class's base size, capped
 
@@ -3422,9 +3435,29 @@ static void PmVoteOwner(const unsigned char* node, int nodeBytes, int announced,
 
 // One bullet's contribution to the Radius search.  Adopted after two DIFFERENT
 // sizes agree, which is what rejects a constant that is a fifth of one type's size.
+//
+// `sizes` is capped, but the cap is a bound on the WORK, not on the evidence: the live
+// node repeats its size in three places (SetSize writes Size.X, Size.Y, ObjSize) and the
+// first copy is reached long before eleven other duplicated floats are.
+static int PmRadiusMatches(float value, float want)
+{
+    float diff = value - want;
+    if (diff < 0.0f) diff = -diff;
+    // 1e-4 relative is ~800 ULP: far tighter than the 0.18/0.22/0.25 spacing of the discs
+    // this has to tell apart, and far wider than one rounding difference in the low bits.
+    return diff <= PM_RADIUS_TOL * (want > 1.0f ? want : 1.0f);
+}
+
+static int PmRadiusSizeIndex(const float* sizes, int nSizes, float v)
+{
+    int j;
+    for (j = 0; j < nSizes; j++) if (sizes[j] == v) return j;
+    return -1;
+}
+
 static void PmVoteRadius(const unsigned char* node, int nodeBytes)
 {
-    float sizes[8];
+    float sizes[PM_SIZE_MAX_CAND];
     int nSizes = 0;
     int i;
     int k;
@@ -3432,13 +3465,11 @@ static void PmVoteRadius(const unsigned char* node, int nodeBytes)
     int bestOff = 0;
     int bestVotes = 0;
 
-    for (i = 8; i + 4 <= nodeBytes && nSizes < (int)(sizeof sizes / sizeof sizes[0]); i += 4)
+    for (i = 8; i + 4 <= nodeBytes && nSizes < PM_SIZE_MAX_CAND; i += 4)
     {
         float v = PmF32At(node, i);
-        int j;
         if (!(v >= PM_SIZE_MIN && v <= PM_SIZE_MAX)) continue;
-        for (j = 0; j < nSizes; j++) if (sizes[j] == v) break;
-        if (j < nSizes) continue;
+        if (PmRadiusSizeIndex(sizes, nSizes, v) >= 0) continue;
         if (PmFloatCopies(node, nodeBytes, v, i) < 1) continue;  // needs a second copy
         sizes[nSizes++] = v;
     }
@@ -3448,7 +3479,7 @@ static void PmVoteRadius(const unsigned char* node, int nodeBytes)
         if (!(want >= PM_RADIUS_MIN && want <= PM_RADIUS_MAX)) continue;
         for (r = 8; r + 4 <= nodeBytes; r += 4)
         {
-            if (PmF32At(node, r) != want) continue;
+            if (!PmRadiusMatches(PmF32At(node, r), want)) continue;
             if (g_pmVoteRadius[r] == 0)
             {
                 g_pmVoteRadius[r] = 1;
@@ -3474,6 +3505,98 @@ static void PmVoteRadius(const unsigned char* node, int nodeBytes)
     LogFmt("projfield radius=+0x%x (%.3f = %.1f * size %.3f, %d sizes)\n",
            bestOff, (double)(g_pmRadiusK * g_pmRadiusSize[bestOff]), (double)g_pmRadiusK,
            (double)g_pmRadiusSize[bestOff], bestVotes);
+}
+
+// Why the radius search has not adopted anything: the size evidence it saw, and the best
+// offset the vote holds.  A run that never adopts a disc used to leave NO trace at all
+// (silence is exactly what made the 2026-12-10 20:06 run read as "it always falls back"),
+// so the search says what it was missing -- one size only, no repeated size at all, or a
+// candidate that never got a second size.
+static void PmRadiusReport(const char* why)
+{
+    int r;
+    int best[3];
+    int bestVotes[3];
+    int n = 0;
+    int i;
+
+    for (i = 0; i < 3; i++) { best[i] = 0; bestVotes[i] = 0; }
+    for (r = 8; r + 4 <= PM_FIELD_MAX; r += 4)
+    {
+        int v = g_pmVoteRadius[r];
+        int k;
+        if (v <= 0) continue;
+        for (k = 0; k < 3; k++)
+        {
+            if (v > bestVotes[k])
+            {
+                int m;
+                for (m = 2; m > k; m--) { best[m] = best[m - 1]; bestVotes[m] = bestVotes[m - 1]; }
+                best[k] = r;
+                bestVotes[k] = v;
+                if (n < k + 1) n = k + 1;
+                break;
+            }
+        }
+    }
+    LogFmt("projdisc %s after %lld distinct bullets, best candidate has %d size%s\n",
+           why, g_pmRadiusScans, bestVotes[0], bestVotes[0] == 1 ? "" : "s");
+    if (n == 0)
+    {
+        Log("projdisc  no candidate at all: `value == 0.2 * size` never matched, so either the\n"
+            "projdisc  object repeats no float of its own or `projradiusk` is wrong for this build\n");
+        return;
+    }
+    for (i = 0; i < n; i++)
+    {
+        LogFmt("projdisc  candidate +0x%x: %d size%s, last %.4f (= 0.2 * %.4f)\n",
+               best[i], bestVotes[i], bestVotes[i] == 1 ? "" : "s",
+               (double)(g_pmRadiusK * g_pmRadiusSize[best[i]]), (double)g_pmRadiusSize[best[i]]);
+    }
+    Log("projdisc  the disc needs two DIFFERENT sizes on the same offset before it is adopted\n");
+}
+
+// The open-addressed seen set.  A pointer is never 0 here (checked by the walk), so 0 is
+// "empty".  A probe run of 8 that finds no empty slot is treated as unseen: it costs one
+// redundant read, and it can only happen if the table is saturated.
+static int PmRadiusSeen(unsigned long long node)
+{
+    unsigned int h = (unsigned int)((node >> 4) * 2654435761u) & (PM_RADIUS_SEEN - 1);
+    int i;
+    for (i = 0; i < 8; i++)
+    {
+        unsigned long long v = g_pmRadiusSeen[(h + (unsigned int)i) & (PM_RADIUS_SEEN - 1)];
+        if (v == node) return 1;
+        if (v == 0) return 0;
+    }
+    return 0;
+}
+
+static void PmRadiusSeenAdd(unsigned long long node)
+{
+    unsigned int h = (unsigned int)((node >> 4) * 2654435761u) & (PM_RADIUS_SEEN - 1);
+    int i;
+    for (i = 0; i < 8; i++)
+    {
+        unsigned long long* slot = &g_pmRadiusSeen[(h + (unsigned int)i) & (PM_RADIUS_SEEN - 1)];
+        if (*slot == node) return;
+        if (*slot == 0) { *slot = node; return; }
+    }
+    g_pmRadiusSeen[h] = node;   // saturated: replace the first slot
+}
+
+// The strongest vote in the table: the number of distinct sizes that have agreed on one
+// offset (what the adoption rule needs to reach 2).  Published on the periodic line so a
+// run's `disc=1/9600` says "one size only" without reading the accumulation out of the log.
+static int PmRadiusBestVotes(void)
+{
+    int r;
+    int best = 0;
+    for (r = 8; r + 4 <= PM_FIELD_MAX; r += 4)
+    {
+        if (g_pmVoteRadius[r] > best) best = g_pmVoteRadius[r];
+    }
+    return best;
 }
 
 // One announced bullet's contribution to the Damage search.
@@ -3557,6 +3680,8 @@ static int PmFieldFill(unsigned long long node, float x, float y,
     int announced;
     int saturated;
     int spawnIndex;
+    int wantRadius = 0;
+    int wantField = 0;
     int wireDamage = 0;
     float spawnDist = 0.0f;
 
@@ -3567,12 +3692,17 @@ static int PmFieldFill(unsigned long long node, float x, float y,
 
     // Discovery reads the WHOLE object, so it is budgeted per walk.  Only a NEW bullet
     // can carry the damage/ownership evidence (it is the one a young announcement
-    // explains), and an OLD bullet is only useful to the radius search -- so the budget
-    // must not be spent on the first four bullets of the walk, which are usually old
-    // (that starved the damage and ownership votes in the first cut).
-    if (open && g_pmFieldScans < PM_FIELD_SCANS_MAX
-        && g_pmFieldBul < PM_FIELD_BUL_LIMIT
-        && (isNew || (g_pmRadiusOff == 0 && g_pmRadiusScans < PM_RADIUS_SCANS_MAX)))
+    // explains), and the radius search only needs a bullet it has NOT read yet (one
+    // bullet is evidence for one size).  Both gates are therefore per distinct bullet:
+    // re-reading the same node used to burn the radius budget without adding a vote.
+    if (open && g_pmFieldBul < PM_FIELD_BUL_LIMIT)
+    {
+        wantRadius = (g_pmRadiusOff == 0 && g_pmRadiusScans < PM_RADIUS_SCANS_MAX)
+                     ? !PmRadiusSeen(node) : 0;
+        wantField = (isNew && g_pmFieldScans < PM_FIELD_SCANS_MAX)
+                    && (g_pmDmgOff == 0 || g_pmHitsOff == 0);
+    }
+    if (wantRadius || wantField)
     {
         int billed = 0;
         // "Saturated" means the spawn ring may have hidden a young announcement: only
@@ -3595,10 +3725,17 @@ static int PmFieldFill(unsigned long long node, float x, float y,
             // so it keeps its own budget.  Damage/ownership only cost a full-node read on
             // a NEW bullet, and they may have to WAIT for the right evidence (a different
             // damage, one own shot), so they must not be starved by the radius pass.
-            if (g_pmRadiusOff == 0 && g_pmRadiusScans < PM_RADIUS_SCANS_MAX)
+            if (wantRadius)
             {
                 g_pmRadiusScans++;
+                PmRadiusSeenAdd(node);
                 PmVoteRadius(g_pmNodeBuf, nodeBytes);
+                // The budget is the last thing that can stop the search, so a run that
+                // spends it without adopting a disc must say so instead of going quiet.
+                if (g_pmRadiusOff == 0 && g_pmRadiusScans >= PM_RADIUS_SCANS_MAX)
+                {
+                    PmRadiusReport("budget spent ");
+                }
             }
             if (isNew && announced && g_pmDmgOff == 0)
             {
@@ -4011,6 +4148,8 @@ static void PmWalk(unsigned long long nowQpc)
     g_pmVelMax = 0.0f;
             g_pmZone++;             // the layer was lost: the next find is a new zone
             g_pmZoneValid = 0;
+            // The next layer is a new set of projectile types; see the layer-change block.
+            if (g_pmRadiusOff == 0 && g_pmRadiusScans >= PM_RADIUS_SCANS_MAX) g_pmRadiusScans = 0;
             Log("projmem: the layer moved (zone change?); rediscovering\n");
         }
         return;
@@ -4050,6 +4189,14 @@ static void PmWalk(unsigned long long nowQpc)
         g_pmDumpPeerDone = 0;
         g_pmDumpWireDone = 0;
         g_pmDumpNoWireDone = 0;
+        // A zone change is a new set of projectile types: a search that ran out of budget
+        // in the last one gets a fresh window here, because the next dungeon is exactly
+        // where the missing second size may live.  The votes (the evidence) are kept.
+        if (g_pmRadiusOff == 0 && g_pmRadiusScans >= PM_RADIUS_SCANS_MAX)
+        {
+            g_pmRadiusScans = 0;
+            Log("projdisc  new zone: the radius search gets a fresh budget\n");
+        }
         if (g_pmZone <= 9)
         {
             LogFmt("projmem layer changed (zone=%d container=0x%llx list=0x%llx "

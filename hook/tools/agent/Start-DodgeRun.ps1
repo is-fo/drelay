@@ -22,6 +22,7 @@
 #
 #   .\Start-DodgeRun.ps1 -Seconds 900                  # launch, inject, pause, dodge
 #   .\Start-DodgeRun.ps1 -Seconds 900 -ProjDump        # + full-class ownership dumps
+#   .\Start-DodgeRun.ps1 -Seconds 900 -ProjFields      # pin the measured disc/damage/owner offsets
 #   .\Start-DodgeRun.ps1 -Seconds 900 -DirectionLean 2 # lean on the held direction (see below)
 #   .\Start-DodgeRun.ps1 -NoLaunch -Seconds 900        # attach to an injected client
 #   .\Start-DodgeRun.ps1 -NoPause -Seconds 120         # start the dodge immediately
@@ -65,6 +66,15 @@ param(
     # never-announced bullet in each zone, and logs the discovered ownership offset.
     # It is off by default because the dumps are ~45 log lines each.
     [switch] $ProjDump,
+    # Pin the field offsets the live dumps measured (`projhits=0x55e projown=0x561
+    # projdmg=0x510 projradius=0x328`) instead of letting the walk discover them.
+    # OFF by default: discovery is the safer path (each offset is adopted from evidence and
+    # re-validated on every read), and the 2026-12-10 20:06 run that lost the disc was a
+    # budget accounting bug, fixed -- see docs/hook/aot/HANDOFF-20261210-DISC-STARVE.md.
+    # Use this when a run's log says `radiusoff=0x0` and the disc is what is being judged:
+    # a pin is re-validated on every read, so a stale one degrades to the fallback instead
+    # of resurrecting the 2026-12-09 failure mode.
+    [switch] $ProjFields,
     # The collision-grid A/B. The rebuilt probe publishes `drelayMapGrid` from the client's own
     # MapInfo/Tiles traffic and DodgeHost reads it into the snapshot by default; `-NoGrid` is
     # the pre-grid build's behaviour (`PathPlanner` -> NoGrid). Same binary, same session
@@ -151,6 +161,13 @@ mapgridlog=1
     if ($ProjDump) {
         Add-Content -LiteralPath (Join-Path $probe 'bin\drelay-state.ini') -Value 'projdump=1' -Encoding ascii
     }
+    if ($ProjFields) {
+        # The MEASURED layout (six live dumps plus every run that adopted it): the disc at
+        # +0x328, damage at +0x510, HitsPlayer/PlayerOwned at +0x55e/+0x561.  A pin is still
+        # validated on every read, so this can only ever degrade to the fallback.
+        Add-Content -LiteralPath (Join-Path $probe 'bin\drelay-state.ini') -Encoding ascii -Value @(
+            'projhits=0x55e', 'projown=0x561', 'projdmg=0x510', 'projradius=0x328')
+    }
 
     Write-Host "launching, reaching a world, injecting the probe..."
     $enter = @{ DllPath = $dll }
@@ -187,6 +204,7 @@ Write-Host "probe log : $probeLog"
 Write-Host "preset    : $Preset"
 Write-Host "lean      : $DirectionLean"
 Write-Host "grid      : $(if ($NoGrid) { 'OFF (--no-grid A/B)' } else { 'on when drelayMapGrid is published' })"
+Write-Host "disc      : $(if ($ProjFields) { 'PINNED (projradius=0x328)' } else { 'discovered from the live node' })"
 Write-Host "duration  : $Seconds s"
 Write-Host ""
 Write-Host "Now: walk through a portal into a dungeon with enemies. Stand in the open"

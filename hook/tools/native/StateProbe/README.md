@@ -267,7 +267,8 @@ order, so nothing follows from anything else (2026-12-10 measured, see
 * **radius** `+0x328`: a float equal to `0.2 * size` where `size` is a float the SAME object
   repeats (`SetSize` writes Size.X/Size.Y/ObjSize), adopted only when **two bullets with
   different sizes** agree on the offset — the node also carries a repeated `0.5` next to a
-  `0.1`, which a one-size rule would wrongly accept;
+  `0.1`, which a one-size rule would wrongly accept. The search is billed per *distinct*
+  bullet, not per read (see below), because one bullet is evidence for one size;
 * **damage** `+0x510`: an `int` equal to a young 0x56 spawn's `dmg`, for two bullets with
   **different damages**;
 * **owner** `+0x55E`/`+0x561`: a byte pair with `HitsPlayer XOR PlayerOwned`, where the first
@@ -284,6 +285,21 @@ evidence. `projdump` emits `bullet-wire` for the first new node a young 0x56 ann
 explains and `bullet-nowire` for the first new node none explained — the own-vs-enemy diff,
 labelled. `owner=`/`ownknown=` in the periodic line are the live coverage counts: own records
 (`PlayerOwned`) published, and records whose ownership pair was read validly.
+
+**The radius search is billed per DISTINCT bullet, and says what it is missing.** ONE BULLET
+IS EVIDENCE FOR ONE SIZE ONLY, so re-reading a node cannot advance the two-size rule — and the
+walk's first four bullets are the same four nodes on every walk until they die. The search used
+to spend its budget on reads (600 reads at 4 per walk ≈ 150 walks ≈ 2.6 s live), which starved
+it in three of nine runs on 2026-12-10 (`radiusoff=0x0` for a whole session, the host on
+`--bullet-radius`). It now keeps a node hash (`PM_RADIUS_SEEN`) and a `PM_RADIUS_SCANS_MAX`
+*of distinct bullets* (20 000, ~1.5 min at 4 per walk), so a same-size opening volley no longer
+closes the window, and a zone change reopens it. `disc=<best>/<scanned>` on the periodic line
+is the search's progress: `disc=1/n` means one size only, `disc=0/n` means no float repeated.
+When the budget is finally spent without an adoption, `projdisc …` lines name the top candidate
+offsets and the sizes behind them, so a run is never silent about it. The relation itself is
+compared with a 1e-4 relative tolerance rather than float equality: the measured build computes
+`Size * 0.2f` exactly, but one affix or quality factor that is not `1.0f` would change the low
+bit and nothing else.
 
 **The zone generation (`+104`).** Starts at 0, becomes 1 on the first layer the walk adopts,
 and rises when the `World` is replaced **or** when the layer object / child `List` the walk is
@@ -369,6 +385,12 @@ makes every third shot the player's own and never announces it, so the pair must
 `DRELAY_STATE_PROJHITS=0x160` pin against the zero-filled object must read `(0,0)` and stay
 `ownknown=0`. The fake also carries the live node's trap — a repeated `0.5` next to a `0.1`,
 which is also `0.2 * 0.5` — so a one-size radius rule would be caught here.
+`SH_SAMESIZEHEAD=1` is the starvation control: the first ten bullets share one size and only
+the later ones differ, so a search that billed reads (rather than distinct bullets) would
+spend its budget before the second size exists. It must still adopt
+(`projfield radius=+0x328 … 2 sizes`, `disc=2/n` with `n` just past the head) and must not log
+`projdisc budget spent`. Every run's periodic line carries `disc=<best>/<scanned>`, so even
+`SH_NOFIELDS` says `disc=1/n` (the trap) instead of going quiet.
 
 **Velocity evidence in the log.** `projmem state=... count=N vel=M` says how many published
 bullets carry a measured velocity *on that frame*; `projmem vel ok n=... at=(..) vel=(..)

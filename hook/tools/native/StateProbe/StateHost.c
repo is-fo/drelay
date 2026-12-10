@@ -321,6 +321,13 @@ static int g_ownProj = 0;        // SH_OWNPROJ=1: the first bullet is player-own
 static int g_noOwner = 0;        // SH_NOOWNER=1: no boolean run at all (the 12-09 bug)
 static int g_noFields = 0;       // SH_NOFIELDS=1: no radius/damage bytes (the fail-open shape)
 static int g_lateSpawn = 0;      // SH_LATESPAWN=1: announce ~150 ms AFTER creating the node
+// SH_SAMESIZEHEAD=1: the first `FAKE_HEAD_SAMEBULLETS` bullets all carry ONE size and only
+// the later ones carry a different one.  That is the shape of the 2026-12-10 20:06 live run:
+// the walk's first four bullets were the same four nodes every walk, so a radius search that
+// billed a READ (instead of a distinct bullet) spent its whole budget on them and never saw
+// the second size.  The probe must adopt the disc once the later bullets exist.
+#define FAKE_HEAD_SAMEBULLETS 10
+static int g_sameSizeHead = 0;
 static int g_announceTick = -1;  // frame tick at which to announce the pending spawn
 static SOCKET g_peerSock = INVALID_SOCKET;
 
@@ -432,7 +439,17 @@ static void InitFakeWorld(void)
         else
         {
             g_bullets[i].damage = 0;
-            FakeSetSize(&g_bullets[i], FAKE_BULLET_SIZE + (float)(i % 3));
+            if (g_sameSizeHead)
+            {
+                // Slots spawn in index order, so the head slots are the first bullets the
+                // walk ever sees.  Size A for the head, size B after it.
+                FakeSetSize(&g_bullets[i],
+                            FAKE_BULLET_SIZE + (i < FAKE_HEAD_SAMEBULLETS ? 0.0f : 1.0f));
+            }
+            else
+            {
+                FakeSetSize(&g_bullets[i], FAKE_BULLET_SIZE + (float)(i % 3));
+            }
         }
         FakeSetOwner(&g_bullets[i],
                      g_noOwner ? 0 : (i == 0 && g_ownProj ? 0 : 1),
@@ -1467,6 +1484,7 @@ int main(int argc, char** argv)
         if (EnvFlag("SH_OWNPROJ")) g_ownProj = 1;
         if (EnvFlag("SH_NOOWNER")) g_noOwner = 1;
         if (EnvFlag("SH_NOFIELDS")) g_noFields = 1;
+        if (EnvFlag("SH_SAMESIZEHEAD")) g_sameSizeHead = 1;
         if (EnvFlag("SH_MAPGRID"))
         {
             // Reuse the fabricated-world run for the collision-grid fixture.  The
