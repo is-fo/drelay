@@ -48,6 +48,7 @@ param(
     [double] $Speed = 10.0,
     [double] $PlayerRadius = 0.25,
     [double] $BulletRadius = 0.16,
+    [double] $DiscMargin = 0.15,
     [double] $MaxAge = 2.0,
     [int] $MaxThreats = 0,
     [int[]] $IgnoreOwner = @(),
@@ -135,6 +136,7 @@ $hostArgs = @(
     '--preset', $Preset,
     '--speed', (& $num $Speed),
     '--player-radius', (& $num $PlayerRadius),
+    '--disc-margin', (& $num $DiscMargin),
     '--bullet-radius', (& $num $BulletRadius),
     '--max-age', (& $num $MaxAge),
     '--source', $Source,
@@ -152,6 +154,7 @@ Write-Host "autododge host"
 Write-Host "  preset     : $Preset"
 Write-Host "  source     : $Source"
 Write-Host "  dry run    : $([bool]$DryRun)"
+Write-Host "  disc       : player $PlayerRadius + margin $DiscMargin (tests against $($PlayerRadius + $DiscMargin))"
 Write-Host "  seconds    : $Seconds"
 Write-Host "  evidence   : $evidence"
 Write-Host ""

@@ -75,6 +75,34 @@ namespace Drelay.DodgeHost
         /// solver's own default is 0.25 and the measured disc was 0.41 (§3.5).</summary>
         public double PlayerRadius = 0.25;
 
+        /// <summary>
+        /// World units added to the player's collision radius before the solver tests anything.
+        ///
+        /// THE CLIENT'S DISC IS A LOWER BOUND, NOT A TARGET.  `HitCharacter` tests
+        /// `DistanceSquared < (Player.Radius + Projectile.Radius)^2`, and the solver reproduces
+        /// that exactly -- so a plan whose closest approach is 0.01 u outside the disc is
+        /// "safe" and scores as such.  The 2026-12-10 11:42 run says what that costs: on the
+        /// 33 enemy hits that had a chosen move in the preceding 400 ms, the chosen plan's own
+        /// clearance was p50 **0.046 u**, p90 0.999 u.  The dodge was aiming at the edge with
+        /// sub-centimetre margin, and a 20 ms walk moves a 10 u/s bullet 0.2 u -- five times
+        /// the margin the plan was betting on.  Every prediction error (a curved family, a
+        /// stale sample, a frame of actuation lag) therefore converts straight into a hit.
+        ///
+        /// This knob is the fix: the solver is asked to keep `--disc-margin` of air around the
+        /// disc, so the *preference* for a comfortable plan becomes a hard floor under it.  It
+        /// is not a second model -- there is still one geometry, `(playerR + margin) + bulletR`
+        /// -- and it is applied at the snapshot boundary, so every admission rule, the stand
+        /// and intent early-outs, the decision window and the escape gate all see the same
+        /// number.  Zero reproduces the client's own test exactly (the offline suites and the
+        /// managed build run at zero).
+        ///
+        /// WHY 0.15.  It is half a 30 ms sample of a 10 u/s bullet and roughly one walk of the
+        /// player's own step: the scale of the errors the plan cannot see.  Tune it down if a
+        /// run shows `NoAdmissible` rising, up if chosen clearance stays at the margin and hits
+        /// continue.  `--disc-margin 0` is the old behaviour, byte for byte.
+        /// </summary>
+        public double DiscMargin = 0.15;
+
         /// <summary>`Desc.Size` is not on the wire (§4.1), so this is a calibration value:
         /// 0.41 measured disc - 0.25 player radius.</summary>
         public double BulletRadius = 0.16;
@@ -155,6 +183,7 @@ namespace Drelay.DodgeHost
                     case "--slow-speed": if (!Num(next, out o.SlowSpeed)) { error = Bad(a); return o; } i++; break;
                     case "--slow-owner": if (!Int(next, out o.SlowOwnerType)) { error = Bad(a); return o; } i++; break;
                     case "--player-radius": if (!Num(next, out o.PlayerRadius)) { error = Bad(a); return o; } i++; break;
+                    case "--disc-margin": if (!Num(next, out o.DiscMargin)) { error = Bad(a); return o; } i++; break;
                     case "--bullet-radius": if (!Num(next, out o.BulletRadius)) { error = Bad(a); return o; } i++; break;
                     case "--max-age": if (!Num(next, out o.MaxAge)) { error = Bad(a); return o; } i++; break;
                     case "--cull": if (!Num(next, out o.Cull)) { error = Bad(a); return o; } i++; break;
@@ -196,6 +225,7 @@ namespace Drelay.DodgeHost
             if (o.Hz < 5.0 || o.Hz > 240.0) { error = "--hz must be 5..240"; return o; }
             if (o.Speed <= 0.0) { error = "--speed must be positive"; return o; }
             if (o.PlayerSpeed <= 0.0) { error = "--player-speed must be positive"; return o; }
+            if (o.DiscMargin < 0.0 || o.DiscMargin > 1.0) { error = "--disc-margin must be 0..1"; return o; }
             if (o.Samples < 2 || o.Samples > Drelay.Bootstrap.Trajectory.MaxSamples)
             {
                 error = "--samples must be 2.." + Drelay.Bootstrap.Trajectory.MaxSamples;
@@ -314,6 +344,7 @@ options
   --player-speed N     player walk speed before the first measurement   [8.2]
   --rotation N         WorldRotation, radians (the AOT build cannot read it) [0.0]
   --player-radius N    player collision radius                        [0.25]
+  --disc-margin N      air kept around the collision disc, units       [0.15]
   --bullet-radius N    projectile collision radius                    [0.16]
   --slow-speed N       speed of the measured slow family, u/s          [4.8]
   --slow-owner N       its owner type                                  [1136]

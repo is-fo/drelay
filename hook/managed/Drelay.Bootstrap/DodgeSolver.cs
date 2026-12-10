@@ -1582,6 +1582,33 @@ namespace Drelay.Bootstrap
         private bool AnyThreatNearPlayer(DodgeSnapshot snapshot, float px, float py,
                                          float playerRadius, float pad, float budget)
         {
+            // THE PLAYER'S OWN MOTION, WHICH THIS GATE USED TO IGNORE, AND THAT WAS THE LAST
+            // PATH-AGAINST-A-FIXED-POINT TEST IN THE SOLVER.
+            //
+            // `PlanWalk` (rule 6) was rewritten on 2026-10-15 because "does the bullet's path
+            // cross my arrival point" is the wrong question for a MOVING player. It walks the
+            // plan and the bullet together, one clock. The gate in front of it never got that
+            // fix: it asked whether the bullet's predicted path comes within `r` of where the
+            // player is standing *now*. A walking player is somewhere else by the time the
+            // bullet arrives, so a bullet on a collision course with the character can be
+            // declared a non-threat and the frame returned `NoThreat` without building a single
+            // candidate.
+            //
+            // The 2026-12-10 11:42 run measured the cost: 51 % of the frames that carried at
+            // least one live bullet returned `NoThreat`, and 6 of the 35 enemy hits had more
+            // than 70 % `NoThreat` frames in the 400 ms before them (two had no `Move` at all
+            // -- a bullet spawned on the character). The two halves below are the same question
+            // asked with the player's own velocity: the cheap one is "is the bullet passing
+            // through where I am", the honest one is "will it be where I am going".
+            bool walking = snapshot.Player.CourseValid && snapshot.Player.SpeedPerSecond > 0.01f;
+            float pvxPerMs = 0.0f;
+            float pvyPerMs = 0.0f;
+            if (walking)
+            {
+                pvxPerMs = (float)Math.Cos(snapshot.Player.CourseRadians) * snapshot.Player.SpeedPerSecond / 1000.0f;
+                pvyPerMs = (float)Math.Sin(snapshot.Player.CourseRadians) * snapshot.Player.SpeedPerSecond / 1000.0f;
+            }
+
             for (int i = 0; i < snapshot.Threats.Count; i++)
             {
                 Trajectory t = snapshot.Threats[i];
@@ -1597,6 +1624,21 @@ namespace Drelay.Bootstrap
                     float dx = t.Xs[s] - px;
                     float dy = t.Ys[s] - py;
                     if ((dx * dx) + (dy * dy) <= r2)
+                    {
+                        return true;
+                    }
+                }
+
+                // The player is on a collision course: keep walking and the two bodies are
+                // inside `r` at some instant in the lookahead. This is exactly `PlanWalk` with
+                // the player's measured course in place of a candidate, so it costs one walk
+                // over the same knots the candidate tests use and answers the same question
+                // the solver would ask if it evaluated the frame.
+                if (walking)
+                {
+                    PlanWalk(t, px, py, pvxPerMs, pvyPerMs, r2, trusted, PlanLookaheadMs,
+                             out float nearestD2, out float _, out float _);
+                    if (nearestD2 <= r2)
                     {
                         return true;
                     }

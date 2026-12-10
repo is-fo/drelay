@@ -114,6 +114,24 @@ namespace Drelay.DodgeHost
         }
 
         /// <summary>
+        /// The collision radius the solver is handed: the client's own player radius plus the
+        /// operator's tracking margin (`--disc-margin`).
+        ///
+        /// IT IS ONE NUMBER ON PURPOSE.  Every radius test in the solver is
+        /// `playerRadius + threat.Radius`, so adding the margin here -- once, at the boundary
+        /// where the snapshot is built -- makes the margin apply to rules 4, 5 and 6, the stand
+        /// and intent early-outs, the decision window, `CountUnavoidable` and the escape gate
+        /// with no chance of one of them being forgotten.  A per-site margin would be eight
+        /// places to get wrong and one more way for the safety model to disagree with itself.
+        /// The cost is visible in the log, not hidden: the reported `clear=` already includes
+        /// the margin, so a plan that clears by exactly the margin reads `clear=0.150`.
+        /// </summary>
+        public static double PlayerRadiusFor(HostOptions options)
+        {
+            return options.PlayerRadius + options.DiscMargin;
+        }
+
+        /// <summary>
         /// The host's half of `DodgeAction`, ported from `DodgeAdapter.Publish` (lines
         /// 1688-1720), including the `StandStops` policy that the presets carry:
         ///
@@ -202,11 +220,13 @@ namespace Drelay.DodgeHost
                 }
 
                 Console.Error.WriteLine(
-                    "dodge host: {0} Hz, preset={1}, speed={2}, playerR={3}, bulletR={4}, dry-run={5}",
+                    "dodge host: {0} Hz, preset={1}, speed={2}, playerR={3} (+margin {4} = {5}), bulletR={6}, dry-run={7}",
                     _options.Hz.ToString("0", CultureInfo.InvariantCulture),
                     _options.Preset,
                     _options.Speed.ToString("0.0##", CultureInfo.InvariantCulture),
                     _options.PlayerRadius.ToString("0.0##", CultureInfo.InvariantCulture),
+                    _options.DiscMargin.ToString("0.0##", CultureInfo.InvariantCulture),
+                    PlayerRadiusFor(_options).ToString("0.0##", CultureInfo.InvariantCulture),
                     _options.BulletRadius.ToString("0.0##", CultureInfo.InvariantCulture),
                     _options.DryRun);
 
@@ -546,7 +566,8 @@ namespace Drelay.DodgeHost
             PlayerView p = default(PlayerView);
             p.X = px;
             p.Y = py;
-            p.Radius = (float)_options.PlayerRadius;
+            // THE DISC THE SOLVER TESTS: the client's player radius plus `--disc-margin`.
+            p.Radius = (float)PlayerRadiusFor(_options);
             p.Health = HealthOf(st);
             // THE MEASURED SPEED, NOT THE CONFIGURED ONE. `--speed` is only the estimate the
             // solver uses until the first measured step (`PlayerMotion.NominalSpeed`); the
@@ -786,6 +807,11 @@ namespace Drelay.DodgeHost
                 : "-");
             _log.Write(" steer=");
             _log.Write((! _options.DryRun && (ShouldSteer(d) || ShouldStop(d, _config.StandStops))) ? "1" : "0");
+            // THE DISC THE DECISION USED, so an evidence directory answers "was the margin in
+            // force" without the console line: `clear=` already includes it, but only `pr=` says
+            // what it was added to.
+            _log.Write(" pr=");
+            _log.Write(_snapshot.Player.Radius.ToString("0.000", CultureInfo.InvariantCulture));
             _log.Write('\n');
             _logLines++;
             if ((_logLines % 50) == 0) _log.Flush();

@@ -42,6 +42,14 @@ param(
     [double] $Speed = 10.0,
     [double] $PlayerRadius = 0.25,
     [double] $BulletRadius = 0.16,
+    # Air kept around the client's collision disc, world units. This is the one tuning knob
+    # the 2026-12-10 run asked for: `--disc-margin 0` is the old "aim at the disc edge"
+    # behaviour, and `0.15` is half a 30 ms sample of a 10 u/s bullet.
+    [double] $DiscMargin = 0.15,
+    # Per-threat decision lines (`--dump-threats`). On by default: the `threat` line is the
+    # only record of what the host believed about each bullet, and the `hit` join is what
+    # turns "it still gets hit" into a cause. ~25 MB for a 20-minute run.
+    [switch] $NoThreatDump,
     # Capture the ownership evidence: the probe dumps the whole Projectile node
     # (0x5c0 bytes, past the old 0x180 cap) for the first wire-explained and the first
     # never-announced bullet in each zone, and logs the discovered ownership offset.
@@ -163,7 +171,9 @@ $dodgeArgs = @{
     Speed        = $Speed
     PlayerRadius = $PlayerRadius
     BulletRadius = $BulletRadius
+    DiscMargin   = $DiscMargin
 }
+if (-not $NoThreatDump) { $dodgeArgs['DumpThreats'] = $true }
 if ($Quiet) { $dodgeArgs['Quiet'] = $true }
 
 & $dodge @dodgeArgs

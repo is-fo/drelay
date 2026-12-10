@@ -666,6 +666,107 @@ namespace Drelay.DodgeHost
                 return n == 0 && s.Threats.Count == 0 && live.Armed && live.Records == 0;
             });
 
+            // ---------------------------------------------------------------------------------
+            // The 2026-12-10 disc/path tuning: a tracking margin, a motion-aware threat gate,
+            // and a disc for a bullet whose own radius has not been read yet.
+            // ---------------------------------------------------------------------------------
+
+            Check("the disc margin is the player radius plus --disc-margin", () =>
+            {
+                HostOptions o = new HostOptions { PlayerRadius = 0.25, DiscMargin = 0.15 };
+                HostOptions none = new HostOptions { PlayerRadius = 0.25, DiscMargin = 0.0 };
+                return Math.Abs(DodgeLoop.PlayerRadiusFor(o) - 0.40) < 1e-9
+                    && Math.Abs(DodgeLoop.PlayerRadiusFor(none) - 0.25) < 1e-9;
+            });
+
+            Check("a walking player on a collision course opens the threat gate", () =>
+            {
+                // The bullet crosses (2.5, 0) at t = 0.3 s; the player walks +x at 8 u/s and is
+                // at (2.4, 0) at that instant. The bullet's path never comes near the player's
+                // CURRENT position (2.5 u away), which is the only thing the old gate asked.
+                HostOptions o = new HostOptions { PlayerRadius = 0.25, DiscMargin = 0.0 };
+                DodgeSnapshot walking = NewSnapshot(o, now);
+                walking.Player.SpeedPerSecond = 8.0f;
+                walking.Player.CourseValid = true;
+                walking.Player.CourseRadians = 0.0f;
+                AddLiveLine(walking, 2.5f, -3.0f, 0.0f, 10.0f, 0.18f);
+                DodgeDecision w = NewSolver(o).Decide(walking);
+
+                DodgeSnapshot standing = NewSnapshot(o, now);
+                standing.Player.SpeedPerSecond = 8.0f;
+                standing.Player.CourseValid = false;
+                AddLiveLine(standing, 2.5f, -3.0f, 0.0f, 10.0f, 0.18f);
+                DodgeDecision st = NewSolver(o).Decide(standing);
+
+                return w.Reason != DodgeReason.NoThreat && w.EvaluatedCount > 0
+                    && st.Reason == DodgeReason.NoThreat;
+            });
+
+            Check("a bullet passing ahead of a walking player is not a collision course", () =>
+            {
+                // Same crossing line x = 2.5, but the bullet is already 1 u along it and moving
+                // away: the closest the two bodies ever come is ~2.5 u. The gate must stay shut
+                // so walking next to a passing volley does not evaluate every frame.
+                HostOptions o = new HostOptions { PlayerRadius = 0.25, DiscMargin = 0.0 };
+                DodgeSnapshot s = NewSnapshot(o, now);
+                s.Player.SpeedPerSecond = 8.0f;
+                s.Player.CourseValid = true;
+                s.Player.CourseRadians = 0.0f;
+                AddLiveLine(s, 2.5f, 1.0f, 0.0f, 10.0f, 0.18f);
+                DodgeDecision d = NewSolver(o).Decide(s);
+                return d.Reason == DodgeReason.NoThreat;
+            });
+
+            Check("the margin refuses a plan that only clears the client's disc", () =>
+            {
+                // The bullet passes 0.50 u to the player's side. The client's disc is
+                // 0.25 + 0.18 = 0.43, so with no margin standing is durably safe; with a 0.20
+                // margin the same stand is inside the test disc and the solver must move.
+                HostOptions plain = new HostOptions { PlayerRadius = 0.25, DiscMargin = 0.0 };
+                DodgeSnapshot s0 = NewSnapshot(plain, now);
+                s0.Player.Radius = (float)DodgeLoop.PlayerRadiusFor(plain);
+                AddLiveLine(s0, 0.50f, -1.0f, 0.0f, 10.0f, 0.18f);
+                DodgeDecision d0 = NewSolver(plain).Decide(s0);
+
+                HostOptions margined = new HostOptions { PlayerRadius = 0.25, DiscMargin = 0.20 };
+                DodgeSnapshot s1 = NewSnapshot(margined, now);
+                s1.Player.Radius = (float)DodgeLoop.PlayerRadiusFor(margined);
+                AddLiveLine(s1, 0.50f, -1.0f, 0.0f, 10.0f, 0.18f);
+                DodgeDecision d1 = NewSolver(margined).Decide(s1);
+
+                return d0.Reason == DodgeReason.StandSafe && d0.Action == DodgeAction.None
+                    && d1.Action == DodgeAction.Move && d1.AdmissibleCount > 0
+                    && d0.Clearance > 0.0f;
+            });
+
+            Check("a bullet with no disc yet takes the snapshot s median disc", () =>
+            {
+                HostOptions o = new HostOptions { PlayerRadius = 0.25, BulletRadius = 0.16 };
+                ProjMemThreats live = new ProjMemThreats();
+                DodgeSnapshot s = NewSnapshot(o, now);
+                ProjMemSnapshot snap = LiveSnapshot(2, 0, 3);
+                snap.Records[0] = Live(3.0f, 0.0f, -10.0f, 0.0f, 11);
+                snap.Records[0].Radius = 0.25f;
+                snap.Records[1] = Live(3.0f, 0.2f, -10.0f, 0.0f, 12);
+                snap.Records[1].Radius = 0.25f;
+                snap.Records[2] = Live(3.0f, -0.2f, -10.0f, 0.0f, 13);   // no disc read yet
+                live.Fill(s, snap, o);
+                if (s.Threats.Count != 3) return false;
+                for (int i = 0; i < s.Threats.Count; i++)
+                {
+                    if (Math.Abs(s.Threats[i].Radius - 0.25f) > 1e-5f) return false;
+                }
+
+                // And with no measured disc anywhere it is still the configured fallback.
+                ProjMemThreats none = new ProjMemThreats();
+                DodgeSnapshot s2 = NewSnapshot(o, now);
+                ProjMemSnapshot bare = LiveSnapshot(2, 0, 1);
+                bare.Records[0] = Live(3.0f, 0.0f, -10.0f, 0.0f, 14);
+                none.Fill(s2, bare, o);
+                return s2.Threats.Count == 1
+                    && Math.Abs(s2.Threats[0].Radius - 0.16f) < 1e-5f;
+            });
+
             Console.WriteLine();
             Console.WriteLine("{0}/{1} PASS", _passed, _passed + _failed);
             return _failed == 0 ? 0 : 1;
@@ -712,6 +813,30 @@ namespace Drelay.DodgeHost
             c.Age = age;
             Trajectory t = new Trajectory();
             ThreatBook.FillTrajectory(t, c, options);
+            s.Threats.Add(t);
+        }
+
+        /// <summary>Adds one memory-sourced bullet: observed position, measured velocity, disc.
+        /// The sample grid is the live walk's (21 x 30 ms), so the solver sees exactly what a
+        /// `ProjMemThreats.Fill` would have given it.</summary>
+        private static void AddLiveLine(DodgeSnapshot s, float x, float y,
+                                        float vx, float vy, float radius)
+        {
+            Trajectory t = new Trajectory();
+            t.Count = Trajectory.MaxSamples;
+            t.StepMs = 30.0f;
+            t.Radius = radius;
+            t.LiveX = x;
+            t.LiveY = y;
+            t.HitsPlayer = true;
+            t.Projectable = true;
+            for (int i = 0; i < t.Count; i++)
+            {
+                float tt = (i * 30.0f) / 1000.0f;
+                t.Xs[i] = x + (vx * tt);
+                t.Ys[i] = y + (vy * tt);
+                t.Alive[i] = true;
+            }
             s.Threats.Add(t);
         }
 

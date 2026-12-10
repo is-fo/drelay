@@ -13,6 +13,15 @@ walk no longer reads a `ProjDesc`: it reads `Projectile.Radius`, `Projectile.Dam
 discovers and re-validates on its own evidence. Offline: **83 probe checks, 45 host selftest
 checks, 39 host script checks — 0 failed.** Not yet proven live: the next run is §5.
 
+> **ACCEPTED LIVE 2026-12-10 11:41** (`dodgerun-projfields-20261210-114144`, tag `projfields`):
+> all three `projfield` lines appeared and the `projmem state=` line carries
+> `hits=0x55e own=0x561 dmgoff=0x510 radiusoff=0x328` on every armed walk, with `rad == count`
+> on 241 of 314 walks (the rest are each bullet's first walk, which carries no velocity either).
+> The remaining problem is in the decision, not the read: see
+> [`HANDOFF-20261210-DISC-MARGIN.md`](HANDOFF-20261210-DISC-MARGIN.md), which measures 35 enemy
+> hits against a chosen clearance of p50 0.046 u, and the 51 % of threat-carrying frames the
+> solver never evaluated.
+
 ---
 
 ## 1. What the two 2026-12-10 runs actually showed

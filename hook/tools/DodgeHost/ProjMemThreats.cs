@@ -221,11 +221,23 @@ namespace Drelay.DodgeHost
                 _candidates.RemoveRange(cap, _candidates.Count - cap);
             }
 
+            // THE DISC FOR A RECORD THAT HAS NOT HAD ONE READ YET.
+            //
+            // A bullet's first walk publishes no radius: the node is in the layer before
+            // `UpdateRadius` has run, which is the same walk it has no measured velocity either.
+            // Falling back to `--bullet-radius` (0.16) under-sizes it against the discs this walk
+            // can already see (measured 0.18/0.22/0.25), and the 2026-12-10 11:42 run says how
+            // common that is: 17 of 46 published records on a busy walk, i.e. every new bullet
+            // for one frame. The median of the snapshot's measured discs is the honest stand-in
+            // -- it is a measured value from the same volley, and unlike the maximum it cannot
+            // be dragged up by a single large ability.
+            float snapshotRadius = MedianRadius(snap.Records, usable);
+
             for (int i = 0; i < _candidates.Count; i++)
             {
                 Candidate c = _candidates[i];
                 Trajectory t = Rent(i);
-                FillTrajectory(t, c, options);
+                FillTrajectory(t, c, options, snapshotRadius);
                 // THE OLD ADAPTER'S ADMISSION TEST (`DodgeAdapter.CouldReach`, line 1405): a
                 // bullet that never comes within the player's disc plus its own radius inside
                 // the sampled horizon is not a threat, and the solver must not spend a
@@ -249,6 +261,24 @@ namespace Drelay.DodgeHost
             return a.DistanceSquared.CompareTo(b.DistanceSquared);
         }
 
+        /// <summary>
+        /// The median `Projectile.Radius` among the records of one snapshot that carry one, or 0
+        /// when none does. Reuses <see cref="_radiusScratch"/> so a 50 Hz fill allocates nothing.
+        /// </summary>
+        private float MedianRadius(LiveProj[] records, int usable)
+        {
+            int n = 0;
+            for (int i = 0; i < usable && n < _radiusScratch.Length; i++)
+            {
+                if (records[i].Radius > 0.0f) _radiusScratch[n++] = records[i].Radius;
+            }
+            if (n == 0) return 0.0f;
+            Array.Sort(_radiusScratch, 0, n);
+            return _radiusScratch[n / 2];
+        }
+
+        private readonly float[] _radiusScratch = new float[512];
+
         private Trajectory Rent(int index)
         {
             while (_pool.Count <= index) _pool.Add(new Trajectory());
@@ -260,7 +290,8 @@ namespace Drelay.DodgeHost
         /// are frozen -- never extrapolated -- past `--lifetime`, the same "freeze past the
         /// trace" rule the solver applies to the wire model.
         /// </summary>
-        public void FillTrajectory(Trajectory into, Candidate c, HostOptions options)
+        public void FillTrajectory(Trajectory into, Candidate c, HostOptions options,
+                                   float fallbackRadius = 0.0f)
         {
             bool moving = c.Vx != 0.0f || c.Vy != 0.0f;
             if (!moving) { Frozen++; FrozenLast++; }
@@ -309,8 +340,12 @@ namespace Drelay.DodgeHost
             into.LiveY = c.Y;
             // THE COLLISION DISC.  `Projectile.Radius` is what the client's own hit test
             // adds to the player's, so when the walk could read it there is nothing to
-            // guess; `--bullet-radius` remains the fallback for an unadopted field read.
-            into.Radius = c.Radius > 0.0f ? c.Radius : (float)options.BulletRadius;
+            // guess.  A record from the bullet's first walk has no disc yet; the snapshot's
+            // median measured disc stands in for it (see `Fill`), and `--bullet-radius` is
+            // the last resort when the walk has not adopted the field at all.
+            into.Radius = c.Radius > 0.0f
+                ? c.Radius
+                : (fallbackRadius > 0.0f ? fallbackRadius : (float)options.BulletRadius);
             // THE ESCAPE GATE'S INPUT.  `DodgeSolver` sums `threat.Damage` over the
             // unavoidable set and fires `Escape` only when the total exceeds
             // `health * LethalFraction` (DodgeSolver.cs:1493, 4078).  With `Damage = 0`

@@ -103,6 +103,27 @@ The collision grid is **not** supplied on this seam, so the solver's wall rules 
 `PathPlanner` are inert (`Grid = default`); the client's own collision is the only wall
 handling. Supplying a real terrain window is remote's open work item 2.
 
+## The disc, and why it carries a margin
+
+The client's own hit test is `DistanceSquared(Player.Position) < (Player.Radius + Projectile.Radius)^2`
+(`Projectile.cs:1573`, `:1597`), and the solver reproduces it exactly: `playerRadius` is
+`--player-radius` (0.25) and each threat's `Radius` is the client's `Projectile.Radius`, read
+off the node by the probe (measured 0.18 / 0.22 / 0.25 for the size 0.9 / 1.1 / 1.25 types).
+
+**That disc is a lower bound, not a target.** On the 2026-12-10 11:42 run the chosen plan's own
+clearance in the 400 ms before an enemy hit was **p50 0.046 u** — the dodge was aiming at the
+edge of the disc with a margin smaller than the distance a 10 u/s bullet covers in one 20 ms
+walk (0.2 u). `--disc-margin` adds air around that disc before any test:
+
+```
+test radius = (--player-radius + --disc-margin) + threat.Radius
+```
+
+It is applied once, in `DodgeLoop.PlayerRadiusFor`, so rules 4/5/6, the `stand` and `intent`
+early-outs, the decision window and the escape gate all see the same number. `--disc-margin 0`
+is the client's test, byte for byte; the default is 0.15 (half a 30 ms sample of a 10 u/s
+bullet, and about one step of the player's own body).
+
 ## Hits, `--dump-threats`, `dodge_report.py`
 
 Every threat a hit names is removed from the wire book (`ThreatBook.IngestHits`), and the hit
@@ -153,6 +174,7 @@ typo would otherwise look like a calibrated run. Types absent from the table kee
 
 | option | meaning |
 |---|---|
+| `--disc-margin N` | air kept around the client's collision disc, world units (default 0.15; 0 = the client's own hit test) |
 | `--max-age N` | drop spawns older than N seconds (default 2.0; the ring is an event queue) |
 | `--lifetime N` | freeze samples past N seconds (default 2.0; `ProjDesc.Lifetime` is not on the wire) |
 | `--max-threats N` | trajectory cap, nearest first (default 96) |
@@ -173,13 +195,14 @@ not the probe's / `3` the movement integrator is not hooked / `4` `drelayState` 
 
 ## Tests
 
-`Test-DodgeHost.ps1` is the host's offline coverage: the 45 in-process `selftest` checks (the
+`Test-DodgeHost.ps1` is the host's offline coverage: the 50 in-process `selftest` checks (the
 adapter, the fan/hit model, the speed table, the live set's keying/removal/re-anchor rules,
 collision radius/damage, own-shot exclusion with and without the ownership pair, the
-health clamp and the liveness guard), the `sim` live loop, and `read` against memory-mapped
-blocks this script builds with the probe's layout — including the hit-ring offsets, a hit that
-must prune its threat, the `--dump-threats` line, a `--speed-table` that must change the
-predicted position, a version-2 `drelayProjMem` fixture whose two records name one enemy and
-one own shot (only the enemy may become a threat), and a version-1 fixture that must stay
-hostile because ownership is unknown. The `read` layer is the one that catches a field that
-moved: selftest and sim would both still pass while every live decision was wrong.
+health clamp and the liveness guard, the `--disc-margin` arithmetic, the motion-aware
+threat gate and the snapshot-median disc fallback), the `sim` live loop, and `read` against
+memory-mapped blocks this script builds with the probe's layout — including the hit-ring
+offsets, a hit that must prune its threat, the `--dump-threats` line, a `--speed-table` that
+must change the predicted position, a version-2 `drelayProjMem` fixture whose two records name
+one enemy and one own shot (only the enemy may become a threat), and a version-1 fixture that
+must stay hostile because ownership is unknown. The `read` layer is the one that catches a
+field that moved: selftest and sim would both still pass while every live decision was wrong.
