@@ -301,6 +301,12 @@ compared with a 1e-4 relative tolerance rather than float equality: the measured
 `Size * 0.2f` exactly, but one affix or quality factor that is not `1.0f` would change the low
 bit and nothing else.
 
+**The move survey is O(n), not O(n²).** The once-per-2-s `projmove` diagnostic used to match
+every node against every pointer in the previous 2 s snapshot — up to 1024×1024 comparisons,
+plus 2 checked reads per node. That was a periodic hitch in its own right. It now hashes the
+previous snapshot once (4096 open-addressed slots) and reads with `ReadFast`, so its cost is
+linear and syscall-free.
+
 **The zone generation (`+104`).** Starts at 0, becomes 1 on the first layer the walk adopts,
 and rises when the `World` is replaced **or** when the layer object / child `List` the walk is
 reading is replaced. It is the layer's *objects*, not the child array: a `List` reallocates
@@ -313,6 +319,24 @@ it, and `projmem layer changed (zone=N container=... list=...)` names the same-W
 run whose integrator hook failed. That is the only thread a managed-heap read is allowed
 from, and every read is inside SEH (a fault aborts that tick's walk and is counted).
 Measured cost on the fabricated graph: tens of microseconds per walk.
+
+**The frame budget: checked reads for unearned addresses, `ReadFast` for the steady state.**
+`ReadField` asks `VirtualQuery` whether an address is committed and readable before it reads.
+That is the right guard for the layer scan's *candidates*, which the probe has not earned — a
+bad candidate in a committed private region once stalled the discovery thread. It is the wrong
+guard for the steady state: `VirtualQuery` takes the process address-space lock, measured here
+at **0.44 µs quiet and 9.7 µs with four allocator threads churning**, and inside the client
+the walk's own cost log put it at **~60-100 µs** (`costus` was ~200 µs per bullet with 3
+checked reads and ~420 µs with 4). The 2026-12-10 21:18 run paid 4 of them per bullet per tick
+(plus ~8 per tick on the input path and ~1 200 every 2 s in the move survey) and the walk grew
+to **30-118 ms per tick** at ~100 bullets — the game tick fell from 56/s to 19/s. So every
+steady-state reader now uses `ReadFast` (SEH only, no syscall): `PmResolve`'s per-tick chain
+walk (`PmObjectMtFast`), the player read, `PmFieldFill`'s whole-node and four field reads, the
+move survey, and the integrator's input read/write. The checked read remains for discovery, the
+pin verification, and the dumps — addresses the probe has not earned. `chk=<n>` on the periodic
+line counts checked reads since the previous snapshot: **after learning and layer resolve it
+must be 0**, and `Test-StateProbe.ps1` asserts that. A nonzero `chk` on a steady-state walk is a
+syscall back in the frame budget, whatever added it.
 
 **A zone change replaces the `World` object.** The integrator is then called with a *new*
 pointer and the old object is freed, so the pointer is refreshed on every tick (debounced

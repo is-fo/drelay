@@ -213,6 +213,18 @@ Check 'every published bullet carries its radius and damage in the snapshot' `
 Check 'the snapshot names the discovered layout (damage/radius offsets)' `
     ($null -ne $fieldState) $(if ($fieldState) { $fieldState.Line.Trim() } else { '' })
 
+# THE FRAME BUDGET (2026-12-10 performance fix).  A VirtualQuery is a process
+# address-space-lock syscall: 0.44 us quiet, 9.7 us under allocation churn on this box,
+# and the live run's own cost log put it at ~60-100 us inside the client.  The walk used
+# to make 3-4 of them per bullet per tick plus ~1 200 every 2 s in the move survey, which
+# was the microstutter.  `chk=` counts them per snapshot; once the layout is learned and
+# the layer is resolved, a steady-state walk must make NONE.  A regression here is a
+# syscall in the frame budget, so it is checked, not assumed.
+$chkLine = $wt | Select-String -Pattern 'projmem state=2 .*chk=(\d+)\s*$' | Select-Object -Last 1
+Check 'a steady-state walk makes no checked (VirtualQuery) reads' `
+    ($chkLine -and [int]$chkLine.Matches[0].Groups[1].Value -eq 0) `
+    $(if ($chkLine) { "chk=$($chkLine.Matches[0].Groups[1].Value)" } else { 'no chk= in the snapshot' })
+
 # THE STARVATION SHAPE (live, 2026-12-10 20:06).  The walk's first four bullets are the same
 # four nodes on every walk until they die, and ONE BULLET IS EVIDENCE FOR ONE SIZE ONLY.  A
 # search that billed a READ rather than a distinct bullet therefore spent its whole budget

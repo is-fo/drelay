@@ -528,6 +528,12 @@ static long long g_pmCostMax = 0;
 static long long g_pmSpawnsSeen = 0;
 static long long g_pmVotes = 0;
 static int  g_pmFaults = 0;
+// Every checked (VirtualQuery) read, so a run proves the steady state is free of
+// them instead of trusting the call graph: the periodic line reports `chk=<delta>`,
+// and after learning / discovery it must read 0.  This is the measurement behind the
+// 2026-12-10 performance fix -- see the comment on ReadField.
+static volatile long long g_checkedReads = 0;
+static long long g_chkPrev = 0;   // the snapshot's baseline for the `chk=` delta
 // The field half's coverage counters (version 2): bullets whose record carries a radius,
 // and bullets whose record carries a damage.  Zero here with `count>0` means the field read
 // did not fire, which is the one thing a live run must say out loud.
@@ -1376,18 +1382,26 @@ static void Snapshot(double elapsed, double interval)
     LogFmt("input angle=%.5f moving=%ld speed=%.4f valid=%ld cmdScale=%.2f\n",
            (double)g_inputAngle, (long)g_inputMoving, (double)g_inputSpeed,
            (long)g_inputValid, (double)(g_shared ? g_shared->cmdScale : 0.0f));
-    LogFmt("projmem state=%ld mt=0x%llx count=%d vel=%d nodes=%d layeroff=0x%x listoff=%d "
-           "frames=%lld spawns=%lld votes=%lld costus=%lld maxus=%lld faults=%d zone=%d "
-           "pok=%d ppos=(%.2f,%.2f) rad=%d dmg=%d owner=%d ownknown=%d "
-           "hits=0x%x own=0x%x dmgoff=0x%x radiusoff=0x%x disc=%d/%lld\n",
-           (long)g_pmState, g_pmMt, g_pmCount, g_pmVelCount, g_pmNodeCount,
-           (unsigned)g_pmLayerFound, g_pmListFound,
-           g_pmFrames, g_pmSpawnsSeen, g_pmVotes,
-           g_pmCostUs, g_pmCostMax, g_pmFaults, g_pmZone,
-           g_pmPlayerOk, (double)g_pmPlayerX, (double)g_pmPlayerY,
-           g_pmDescrRadius, g_pmDescrDamage, g_pmOwnerFlagged, g_pmOwnerKnownCount,
-           g_pmHitsOff, g_pmOwnOff, g_pmDmgOff, g_pmRadiusOff,
-           PmRadiusBestVotes(), g_pmRadiusScans);
+    {
+        // Checked (VirtualQuery) reads since the previous snapshot.  A steady-state
+        // walk must read 0: every hot read goes through ReadFast.  Anything else in
+        // the field is a syscall in the frame budget (see ReadField's comment).
+        long long chkTotal = g_checkedReads;
+        long long chk = chkTotal - g_chkPrev;
+        g_chkPrev = chkTotal;
+        LogFmt("projmem state=%ld mt=0x%llx count=%d vel=%d nodes=%d layeroff=0x%x listoff=%d "
+               "frames=%lld spawns=%lld votes=%lld costus=%lld maxus=%lld faults=%d zone=%d "
+               "pok=%d ppos=(%.2f,%.2f) rad=%d dmg=%d owner=%d ownknown=%d "
+               "hits=0x%x own=0x%x dmgoff=0x%x radiusoff=0x%x disc=%d/%lld chk=%lld\n",
+               (long)g_pmState, g_pmMt, g_pmCount, g_pmVelCount, g_pmNodeCount,
+               (unsigned)g_pmLayerFound, g_pmListFound,
+               g_pmFrames, g_pmSpawnsSeen, g_pmVotes,
+               g_pmCostUs, g_pmCostMax, g_pmFaults, g_pmZone,
+               g_pmPlayerOk, (double)g_pmPlayerX, (double)g_pmPlayerY,
+               g_pmDescrRadius, g_pmDescrDamage, g_pmOwnerFlagged, g_pmOwnerKnownCount,
+               g_pmHitsOff, g_pmOwnOff, g_pmDmgOff, g_pmRadiusOff,
+               PmRadiusBestVotes(), g_pmRadiusScans, chk);
+    }
 
     // top packet ids, so the log says what the client is actually seeing
     {
@@ -1524,12 +1538,24 @@ static int ReadBytes(unsigned long long addr, void* out, unsigned int n)
 // region that a plain load does not return from quickly, and the discovery thread
 // sat in it with no further log line (2026-12-08, the first direct-call run).
 // VirtualQuery costs one syscall and answers "committed and readable" first.
+//
+// IT IS NOT A STEADY-STATE READ. VirtualQuery takes the process address-space
+// lock, so it is cheap only while nothing else is changing mappings -- measured
+// 0.44 us quiet and 9.7 us with four allocator threads churning on a 24-core box.
+// Inside the client it is far worse: the walk's cost log says ~200 us per bullet
+// with 3 checked reads and ~420 us with 4, i.e. ~60-100 us per VirtualQuery under
+// the game's own allocation/GC traffic. At 4 checked reads per bullet per tick
+// that is tens of milliseconds per tick -- the 2026-12-10 microstutter -- and the
+// 2 s move survey's ~1 200 checked reads are the older periodic hitch. ReadFast
+// below is the same read without the syscall, and it is what every steady-state
+// caller uses; ReadField is for addresses the probe has NOT earned.
 static volatile unsigned long long g_readingAddr = 0;
 
 static int ReadField(unsigned long long addr, void* out, unsigned int n)
 {
     MEMORY_BASIC_INFORMATION mbi;
     DWORD prot;
+    InterlockedIncrement64(&g_checkedReads);
     g_readingAddr = addr;
     if (!VirtualQuery((LPCVOID)addr, &mbi, sizeof mbi)) return 0;
     if (mbi.State != MEM_COMMIT) return 0;
@@ -1543,6 +1569,18 @@ static int ReadField(unsigned long long addr, void* out, unsigned int n)
         g_readingAddr = 0;
         return ok;
     }
+}
+
+// The steady-state read.  The address comes from a chain the probe has already
+// validated (World -> layer -> List -> object, a MethodTable that is inside the
+// image, or the measured World -> GameScene -> GameInput hops), so the only
+// failure this has to survive is the object being freed between two reads -- and
+// SEH catches that.  It deliberately skips VirtualQuery; see the comment above.
+// A freed or recycled node is refused either by the fault or by the MethodTable
+// sanity check its caller applies next.
+static int ReadFast(unsigned long long addr, void* out, unsigned int n)
+{
+    return ReadBytes(addr, out, n);
 }
 
 // ===========================================================================
@@ -2440,6 +2478,12 @@ static unsigned long long g_pmSurveyCurPtr[PM_SURVEY];
 static float g_pmSurveyCurX[PM_SURVEY];
 static float g_pmSurveyCurY[PM_SURVEY];
 static int  g_pmSurveyCount = 0;
+// The previous snapshot, hashed by node pointer.  The first cut matched every node
+// against every previous pointer -- 1024 x 1024 comparisons every 2 s -- which was a
+// periodic hitch of its own; the index is built once per survey and looked up in
+// O(1).  `index + 1`, so 0 means empty.
+#define PM_SURVEY_SLOTS 4096
+static int  g_pmSurveyPrevIdx[PM_SURVEY_SLOTS];
 static unsigned long long g_pmNodeCur[PM_MAX_NODES];
 static float g_pmNodeX[PM_MAX_NODES];
 static float g_pmNodeY[PM_MAX_NODES];
@@ -2492,6 +2536,22 @@ static int PmObjectMt(unsigned long long p, unsigned long long* mtOut)
     unsigned long long mt = 0;
     if (p < 0x10000ull || (p & 7ull) != 0) return 0;
     if (!ReadField(p, &mt, 8)) return 0;
+    mt &= ~7ull;
+    if (mt == 0 || !PmMtSane(mt)) return 0;
+    if (mtOut) *mtOut = mt;
+    return 1;
+}
+
+// The steady-state form of the same check, for PmResolve's per-tick chain walk.
+// The candidates there are the World, its layer, the container and the child List
+// -- all measured, all re-verified every tick by this very MethodTable check, so a
+// VirtualQuery on each would buy nothing but an address-space-lock syscall per
+// tick. A freed object faults under SEH and is refused, exactly like a bad one.
+static int PmObjectMtFast(unsigned long long p, unsigned long long* mtOut)
+{
+    unsigned long long mt = 0;
+    if (p < 0x10000ull || (p & 7ull) != 0) return 0;
+    if (!ReadFast(p, &mt, 8)) return 0;
     mt &= ~7ull;
     if (mt == 0 || !PmMtSane(mt)) return 0;
     if (mtOut) *mtOut = mt;
@@ -2957,29 +3017,29 @@ static int PmResolve(int layerOff, int listOff, int mode,
     if (world == 0 || layerOff < 0) return 0;
     if (mode == 2)
     {
-        if (!ReadField(world + (unsigned long long)layerOff, &list, 8)) return 0;
-        if (!PmObjectMt(list, NULL)) return 0;
-        if (!ReadField(list + 8, &arr, 8)) return 0;
+        if (!ReadFast(world + (unsigned long long)layerOff, &list, 8)) return 0;
+        if (!PmObjectMtFast(list, NULL)) return 0;
+        if (!ReadFast(list + 8, &arr, 8)) return 0;
         if (!ReadU32(list + 16, &size)) return 0;
     }
     else
     {
-        if (!ReadField(world + (unsigned long long)layerOff, &container, 8)) return 0;
-        if (!PmObjectMt(container, NULL)) return 0;
+        if (!ReadFast(world + (unsigned long long)layerOff, &container, 8)) return 0;
+        if (!PmObjectMtFast(container, NULL)) return 0;
         if (mode == 1)
         {
-            if (!ReadField(container + (unsigned long long)listOff, &arr, 8)) return 0;
+            if (!ReadFast(container + (unsigned long long)listOff, &arr, 8)) return 0;
             if (!ReadU32(arr + 8, &size)) return 0;
         }
         else
         {
-            if (!ReadField(container + (unsigned long long)listOff, &list, 8)) return 0;
-            if (!PmObjectMt(list, NULL)) return 0;
-            if (!ReadField(list + 8, &arr, 8)) return 0;
+            if (!ReadFast(container + (unsigned long long)listOff, &list, 8)) return 0;
+            if (!PmObjectMtFast(list, NULL)) return 0;
+            if (!ReadFast(list + 8, &arr, 8)) return 0;
             if (!ReadU32(list + 16, &size)) return 0;
         }
     }
-    if (!PmObjectMt(arr, NULL)) return 0;
+    if (!PmObjectMtFast(arr, NULL)) return 0;
     if (size > 8192u) return 0;
     *arrOut = arr;
     *countOut = (int)size;
@@ -3011,14 +3071,17 @@ static int PmVerifyPinned(void)
 
     if (world == 0) return 0;
     if (!PmResolve(g_pmLayerFound, g_pmListFound, g_pmModeFound, &arr, &count)) return 0;
-    if (!ReadField(world + g_playerOff, &player, 8)) return 0;
-    if (player == 0 || !PmObjectMt(player, NULL)) return 0;
+    // The witness scan reads at most PM_MAX_NODES array slots; against the layer
+    // PmResolve just re-verified, every slot is earned, so it uses the SEH read. A
+    // checked read here was up to 3072 VirtualQuery calls per verification attempt.
+    if (!ReadFast(world + g_playerOff, &player, 8)) return 0;
+    if (player == 0 || !PmObjectMtFast(player, NULL)) return 0;
 
     n = count;
     if (n > PM_MAX_NODES) n = PM_MAX_NODES;
     for (i = 0; i < n; i++)
     {
-        if (!ReadField(arr + 16 + (unsigned long long)i * 8, &node, 8)) break;
+        if (!ReadFast(arr + 16 + (unsigned long long)i * 8, &node, 8)) break;
         if (node == player)
         {
             idx = i;
@@ -3233,7 +3296,7 @@ static int PmReadPlayerPos(float* px, float* py)
     unsigned long long world = g_worldPtr ? g_worldPtr : g_pmWorldAddr;
     unsigned long long player = 0;
     if (world == 0) return 0;
-    if (!ReadField(world + g_playerOff, &player, 8)) return 0;
+    if (!ReadFast(world + g_playerOff, &player, 8)) return 0;
     if (player == 0) return 0;
     return PmReadPos(player, px, py);
 }
@@ -3719,7 +3782,7 @@ static int PmFieldFill(unsigned long long node, float x, float y,
         announced = (spawnIndex >= 0);
 
         g_pmFieldBul++;
-        if (ReadField(node, g_pmNodeBuf, (unsigned int)nodeBytes))
+        if (ReadFast(node, g_pmNodeBuf, (unsigned int)nodeBytes))
         {
             // The radius search is the only expensive one (`O(size copies)` per bullet),
             // so it keeps its own budget.  Damage/ownership only cost a full-node read on
@@ -3754,7 +3817,7 @@ static int PmFieldFill(unsigned long long node, float x, float y,
     if (g_pmRadiusOff != 0)
     {
         float r = 0.0f;
-        if (ReadField(node + g_pmRadiusOff, &r, 4) && r >= PM_RADIUS_MIN && r <= PM_RADIUS_MAX)
+        if (ReadFast(node + g_pmRadiusOff, &r, 4) && r >= PM_RADIUS_MIN && r <= PM_RADIUS_MAX)
         {
             rec->radius = r;
             rec->size = r / g_pmRadiusK;
@@ -3763,7 +3826,7 @@ static int PmFieldFill(unsigned long long node, float x, float y,
     if (g_pmDmgOff != 0)
     {
         int v = 0;
-        if (ReadField(node + g_pmDmgOff, &v, 4) && v > 0 && v <= PM_DAMAGE_MAX) rec->damage = v;
+        if (ReadFast(node + g_pmDmgOff, &v, 4) && v > 0 && v <= PM_DAMAGE_MAX) rec->damage = v;
     }
     if (g_pmHitsOff != 0 && g_pmOwnOff != 0)
     {
@@ -3771,7 +3834,7 @@ static int PmFieldFill(unsigned long long node, float x, float y,
         unsigned char pb = 0;
         // The client's own invariant, checked on EVERY read: exactly one of the pair.
         // A wrong pin therefore never sets bit 5 and can never withhold a threat.
-        if (ReadField(node + g_pmHitsOff, &hb, 1) && ReadField(node + g_pmOwnOff, &pb, 1)
+        if (ReadFast(node + g_pmHitsOff, &hb, 1) && ReadFast(node + g_pmOwnOff, &pb, 1)
             && hb <= 1 && pb <= 1 && ((hb ^ pb) == 1))
         {
             rec->owner |= 32u;
@@ -3886,6 +3949,28 @@ static void PmVotePending(unsigned long long nowQpc, const ProjRec* spawns, int 
     if (votes > 0) g_pmVotesHere += (int)votes;
 }
 
+// The survey's previous-snapshot index.  Each node is looked up by pointer in O(1);
+// the index is built once per survey.
+static unsigned int PmSurveySlot(unsigned long long p)
+{
+    unsigned long long h = (p >> 4) * 2654435761ull;
+    return (unsigned int)(h ^ (h >> 13)) & (PM_SURVEY_SLOTS - 1);
+}
+
+static int PmSurveyLookup(unsigned long long p)
+{
+    unsigned int slot = PmSurveySlot(p);
+    int i;
+    for (i = 0; i < 8; i++)
+    {
+        unsigned int at = (slot + (unsigned int)i) & (PM_SURVEY_SLOTS - 1);
+        int v = g_pmSurveyPrevIdx[at];
+        if (v == 0) return -1;
+        if (g_pmSurveyPrevPtr[v - 1] == p) return v - 1;
+    }
+    return -1;
+}
+
 // Once a second, while learning: which MethodTables in this layer actually move?
 // The 04:13 run learned a class with `moved=0` after 1356 frames and then published
 // 39 nodes that never changed position.  Nothing said whether a *moving* class was
@@ -3906,6 +3991,26 @@ static void PmMoveSurvey(unsigned long long nowQpc, unsigned long long arr, int 
     memset(t, 0, sizeof t);
 
     n = count < PM_SURVEY ? count : PM_SURVEY;
+    // Hash the previous snapshot once; the per-node match below is then O(1)
+    // instead of a scan over every previous pointer.
+    memset(g_pmSurveyPrevIdx, 0, sizeof g_pmSurveyPrevIdx);
+    for (i = 0; i < g_pmSurveyCount; i++)
+    {
+        unsigned long long p = g_pmSurveyPrevPtr[i];
+        unsigned int slot;
+        int probe;
+        if (p == 0) continue;
+        slot = PmSurveySlot(p);
+        for (probe = 0; probe < 8; probe++)
+        {
+            unsigned int at = (slot + (unsigned int)probe) & (PM_SURVEY_SLOTS - 1);
+            if (g_pmSurveyPrevIdx[at] == 0)
+            {
+                g_pmSurveyPrevIdx[at] = i + 1;
+                break;
+            }
+        }
+    }
     for (i = 0; i < n; i++)
     {
         unsigned long long node = 0;
@@ -3915,9 +4020,9 @@ static void PmMoveSurvey(unsigned long long nowQpc, unsigned long long arr, int 
         int k;
         int moved = 0;
 
-        if (!ReadField(arr + 16 + (unsigned long long)i * 8, &node, 8)) break;
+        if (!ReadFast(arr + 16 + (unsigned long long)i * 8, &node, 8)) break;
         if (node < 0x10000ull || (node & 7ull) != 0) continue;
-        if (!ReadField(node, &mt, 8)) continue;
+        if (!ReadFast(node, &mt, 8)) continue;
         mt &= ~7ull;
         if (mt == 0 || !PmInImage(mt)) continue;
 
@@ -3936,22 +4041,18 @@ static void PmMoveSurvey(unsigned long long nowQpc, unsigned long long arr, int 
         // as objects are added, so an index holds a different node 2 s later.
         if (PmReadPos(node, &x, &y))
         {
-            int p;
-            for (p = 0; p < g_pmSurveyCount; p++)
+            int p = PmSurveyLookup(node);
+            if (p >= 0)
             {
-                if (g_pmSurveyPrevPtr[p] != node) continue;
+                float dx = x - g_pmSurveyPrevX[p];
+                float dy = y - g_pmSurveyPrevY[p];
+                // 2 s apart: a walking enemy or a bullet covers several units,
+                // so the per-tick 4 u gate does not apply here.
+                if (dx > -200.0f && dx < 200.0f && dy > -200.0f && dy < 200.0f &&
+                    (dx > 0.001f || dx < -0.001f || dy > 0.001f || dy < -0.001f))
                 {
-                    float dx = x - g_pmSurveyPrevX[p];
-                    float dy = y - g_pmSurveyPrevY[p];
-                    // 2 s apart: a walking enemy or a bullet covers several units,
-                    // so the per-tick 4 u gate does not apply here.
-                    if (dx > -200.0f && dx < 200.0f && dy > -200.0f && dy < 200.0f &&
-                        (dx > 0.001f || dx < -0.001f || dy > 0.001f || dy < -0.001f))
-                    {
-                        moved = 1;
-                    }
+                    moved = 1;
                 }
-                break;
             }
         }
         if (moved) t[k].moved++;
@@ -4459,7 +4560,7 @@ static void PmWalk(unsigned long long nowQpc)
                     cand[candCount].hasDir = 0;
                     cand[candCount].dirX = 0.0f;
                     cand[candCount].dirY = 0.0f;
-                    if (ReadField(node + 0xB8, &dx2, 4) && ReadField(node + 0xBC, &dy2, 4))
+                    if (ReadFast(node + 0xB8, &dx2, 4) && ReadFast(node + 0xBC, &dy2, 4))
                     {
                         len2 = dx2 * dx2 + dy2 * dy2;
                         if (len2 > 0.25f && len2 < 2.25f)
@@ -6249,37 +6350,35 @@ static void RunWatch(void)
 // ===========================================================================
 
 
-static int SafeWriteFloat(unsigned long long addr, float v)
+// The steady-state writes, for the GameInput fields the integrator detour sets every
+// tick.  The object was just resolved from the measured two-hop chain, and a word that
+// turns out to be unwritable is caught by SEH -- so the three VirtualQuery calls per
+// tick a checked write would cost are pure overhead here (they were ~8 checked
+// reads/writes per tick, i.e. the walk's own floor).  The write is the only place the
+// probe touches the game, so the SEH arm is what keeps a moved field from faulting the
+// client; nothing needs the pre-check.
+static int WriteFastFloat(unsigned long long addr, float v)
 {
-    MEMORY_BASIC_INFORMATION mbi;
-    if (!VirtualQuery((LPCVOID)addr, &mbi, sizeof mbi)) return 0;
-    if (mbi.State != MEM_COMMIT) return 0;
-    if (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) return 0;
-    if (!(mbi.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)))
-        return 0;
     __try { *(volatile float*)addr = v; return 1; }
     __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
 }
 
-static int SafeWriteByte(unsigned long long addr, unsigned char v)
+static int WriteFastByte(unsigned long long addr, unsigned char v)
 {
-    MEMORY_BASIC_INFORMATION mbi;
-    if (!VirtualQuery((LPCVOID)addr, &mbi, sizeof mbi)) return 0;
-    if (mbi.State != MEM_COMMIT) return 0;
-    if (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) return 0;
-    if (!(mbi.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)))
-        return 0;
     __try { *(volatile unsigned char*)addr = v; return 1; }
     __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
 }
 
 // World -> GameScene -> GameInput, both hops read (never assumed dereferenceable).
+// The World came from the integrator's own argument, and the two offsets are measured
+// per build, so the steady-state form is the SEH-only read; a hop that stops resolving
+// is refused by the null/zero check or by the fault, exactly as before.
 static unsigned long long ResolveGameInput(unsigned long long world)
 {
     unsigned long long scene = 0, input = 0;
     if (!world) return 0;
-    if (!ReadField(world + g_sceneOff, &scene, 8) || !scene) return 0;
-    if (!ReadField(scene + g_inputOff, &input, 8) || !input) return 0;
+    if (!ReadFast(world + g_sceneOff, &scene, 8) || !scene) return 0;
+    if (!ReadFast(scene + g_inputOff, &input, 8) || !input) return 0;
     return input;
 }
 
@@ -6288,9 +6387,9 @@ static unsigned long long ResolveGameInput(unsigned long long world)
 static void WriteInput(unsigned long long gameInput, float angle, int moving, float speed)
 {
     if (!gameInput) return;
-    if (SafeWriteFloat(gameInput + g_angleOff, angle)) g_lastAngle = angle;
-    if (SafeWriteFloat(gameInput + g_speedOff, speed)) g_lastSpeed = speed;
-    if (SafeWriteByte(gameInput + g_movingOff, moving ? 1 : 0)) g_lastMoving = moving ? 1 : 0;
+    if (WriteFastFloat(gameInput + g_angleOff, angle)) g_lastAngle = angle;
+    if (WriteFastFloat(gameInput + g_speedOff, speed)) g_lastSpeed = speed;
+    if (WriteFastByte(gameInput + g_movingOff, moving ? 1 : 0)) g_lastMoving = moving ? 1 : 0;
 }
 
 static void IntegratorDetour(void* world, float logicDt, float frameDt)
@@ -6354,9 +6453,9 @@ static void IntegratorDetour(void* world, float logicDt, float frameDt)
                 float inAngle = 0.0f;
                 float inSpeed = 0.0f;
                 unsigned char inMoving = 0;
-                int ok = ReadField(gi + g_angleOff, &inAngle, 4)
-                      && ReadField(gi + g_movingOff, &inMoving, 1);
-                if (ok) { if (!ReadField(gi + g_speedOff, &inSpeed, 4)) inSpeed = 0.0f; }
+                int ok = ReadFast(gi + g_angleOff, &inAngle, 4)
+                      && ReadFast(gi + g_movingOff, &inMoving, 1);
+                if (ok) { if (!ReadFast(gi + g_speedOff, &inSpeed, 4)) inSpeed = 0.0f; }
                 g_inputAngle = inAngle;
                 g_inputMoving = (int)inMoving;
                 g_inputSpeed = inSpeed;
