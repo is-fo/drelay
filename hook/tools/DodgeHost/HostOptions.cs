@@ -65,6 +65,15 @@ namespace Drelay.DodgeHost
         /// </summary>
         public double Rotation = 0.0;
 
+        /// <summary>
+        /// Learn the input-frame rotation from the course the character actually walks instead
+        /// of trusting `--rotation`. On by default: the 2026-12-10 13:14 run walked **opposite**
+        /// the commanded heading for the whole session (~165-180 deg), because the client's
+        /// `WorldRotation` is not reachable on the AOT build and the host assumed zero. See
+        /// `SteerFrame`. `--rotation N` turns this off and pins the value.
+        /// </summary>
+        public bool AutoRotation = true;
+
         /// <summary>Speed for the one slow family measured so far, u/s.  §3.5:
         /// owner type 1136 averaged 4.8 u/s.</summary>
         public double SlowSpeed = 4.8;
@@ -179,7 +188,17 @@ namespace Drelay.DodgeHost
                     case "--seconds": if (!Num(next, out o.Seconds)) { error = Bad(a); return o; } i++; break;
                     case "--speed": if (!Num(next, out o.Speed)) { error = Bad(a); return o; } i++; break;
                     case "--player-speed": if (!Num(next, out o.PlayerSpeed)) { error = Bad(a); return o; } i++; break;
-                    case "--rotation": if (!Num(next, out o.Rotation)) { error = Bad(a); return o; } i++; break;
+                    case "--rotation":
+                        // `auto` (the default) learns the frame from the walked course; a number
+                        // pins it, which is what `--rotation 0` does for the old behaviour.
+                        if (next != null && next.Equals("auto", StringComparison.OrdinalIgnoreCase))
+                        {
+                            o.AutoRotation = true;
+                        }
+                        else if (!Num(next, out o.Rotation)) { error = Bad(a); return o; }
+                        else { o.AutoRotation = false; }
+                        i++;
+                        break;
                     case "--slow-speed": if (!Num(next, out o.SlowSpeed)) { error = Bad(a); return o; } i++; break;
                     case "--slow-owner": if (!Int(next, out o.SlowOwnerType)) { error = Bad(a); return o; } i++; break;
                     case "--player-radius": if (!Num(next, out o.PlayerRadius)) { error = Bad(a); return o; } i++; break;
@@ -342,7 +361,8 @@ options
   --preset NAME        balanced (default) | assist | evasive
   --speed N            default projectile speed, wire model only, u/s   [10.0]
   --player-speed N     player walk speed before the first measurement   [8.2]
-  --rotation N         WorldRotation, radians (the AOT build cannot read it) [0.0]
+  --rotation N         WorldRotation, radians, or `auto`; auto learns it from
+                       the course the character walks                  [auto]
   --player-radius N    player collision radius                        [0.25]
   --disc-margin N      air kept around the collision disc, units       [0.15]
   --bullet-radius N    projectile collision radius                    [0.16]

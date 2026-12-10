@@ -39,6 +39,7 @@ param(
     [ValidateSet('balanced', 'assist', 'evasive')]
     [string] $Preset = 'balanced',
     [double] $DiscMargin = 0.15,
+    [string] $Rotation = 'auto',
     [string] $GamePath,
     [switch] $NoLaunch,
     [switch] $NoPause,
@@ -78,6 +79,7 @@ $childArgs = @(
     '-Tag', $Tag,
     '-Preset', $Preset,
     '-DiscMargin', "$DiscMargin",
+    '-Rotation', $Rotation,
     '-ProjDump'
 )
 if ($GamePath) { $childArgs += @('-GamePath', $GamePath) }

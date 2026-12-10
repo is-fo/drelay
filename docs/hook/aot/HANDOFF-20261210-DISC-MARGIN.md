@@ -27,6 +27,14 @@ Two changes follow from that, both offline-tested:
 A third, small one: a bullet whose disc has not been read yet (its first walk) takes the
 **median measured disc of that snapshot** instead of `--bullet-radius 0.16`.
 
+> **THE RUN THAT TESTED THIS WAS WORSE, AND THIS FILE WAS NOT THE REASON.**
+> `projmargin` 13:14 took 52 enemy hits in 86 s — with the chosen clearance up to p50 0.449 u,
+> i.e. the margin doing exactly its job — because the character walked **~180° away from every
+> command** in that dungeon. The host assumed `WorldRotation == 0` and it is not. That run's
+> cause and the self-calibrating fix are
+> [`HANDOFF-20261210-STEER-FRAME.md`](HANDOFF-20261210-STEER-FRAME.md); the margin stays at 0.15,
+> and `NoAdmissible` (2 → 57 of 4 318) is the one number to watch when it is next judged.
+
 Offline: **50 host selftest checks, the full `Test-DodgeHost.ps1` suite, and the SolverHarness
 scenarios headon/dodge/volley/corridor/passingby/body-close — 0 failed.** The probe is unchanged
 (83 checks still pass). Not yet proven live: §5 is the run, §6 the failure branches.

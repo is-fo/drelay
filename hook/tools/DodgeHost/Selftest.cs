@@ -767,6 +767,85 @@ namespace Drelay.DodgeHost
                     && Math.Abs(s2.Threats[0].Radius - 0.16f) < 1e-5f;
             });
 
+            // ---------------------------------------------------------------------------------
+            // The input frame: the client walks `world = MoveAngle - WorldRotation`, and the
+            // host cannot read WorldRotation on the AOT build.
+            // ---------------------------------------------------------------------------------
+
+            Check("the steer frame learns a flipped input frame", () =>
+            {
+                // The client walks `desired + Offset - pi`: the loop must converge to pi.
+                SteerFrame frame = new SteerFrame();
+                for (int i = 0; i < 400; i++)
+                {
+                    float course = SteerFrame.Normalize(0.7f + (float)frame.Offset - (float)Math.PI);
+                    frame.Frame(true, 0.7f, false, false, 0.0f, true, course, 8.0f);
+                }
+                return Math.Abs(Math.Abs(frame.Offset) - Math.PI) < 0.35
+                    && frame.Corrections > 0;
+            });
+
+            Check("an aligned input frame stays aligned", () =>
+            {
+                SteerFrame frame = new SteerFrame();
+                for (int i = 0; i < 400; i++)
+                {
+                    float course = SteerFrame.Normalize(-1.1f + (float)frame.Offset);
+                    frame.Frame(true, -1.1f, false, false, 0.0f, true, course, 8.0f);
+                }
+                return Math.Abs(frame.Offset) < 0.10;
+            });
+
+            Check("an idle operator's own input gives the rotation in a few frames", () =>
+            {
+                // While the dodge is not steering, the client's MoveAngle produced the course, so
+                // one frame says exactly what the frame offset is. 0.8 rad is deliberately not a
+                // half turn: this path must not be hard-coded to pi.
+                SteerFrame frame = new SteerFrame();
+                const float rotation = 0.8f;
+                for (int i = 0; i < 40; i++)
+                {
+                    float course = SteerFrame.Normalize(1.0f - rotation);
+                    frame.Frame(false, 0.0f, true, true, 1.0f, true, course, 8.0f);
+                }
+                return Math.Abs(frame.Offset - rotation) < 0.05
+                    && frame.IdleSamples >= SteerFrame.MinSamples;
+            });
+
+            Check("no movement means no calibration", () =>
+            {
+                // A knockback-sized step is not a walk ...
+                SteerFrame fast = new SteerFrame();
+                for (int i = 0; i < 200; i++)
+                    fast.Frame(true, 0.7f, true, true, 1.0f, true, 2.0f, 20.0f);
+                if (fast.Samples != 0 || Math.Abs(fast.Offset) > 1e-9) return false;
+
+                // ... neither is a frame whose course could not be measured ...
+                SteerFrame blind = new SteerFrame();
+                for (int i = 0; i < 200; i++)
+                    blind.Frame(true, 0.7f, true, true, 1.0f, false, 2.0f, 8.0f);
+                if (blind.Samples != 0 || Math.Abs(blind.Offset) > 1e-9) return false;
+
+                // ... and a player who is not walking cannot say anything about the input frame.
+                SteerFrame still = new SteerFrame();
+                for (int i = 0; i < 200; i++)
+                    still.Frame(false, 0.0f, true, false, 1.0f, true, 2.0f, 8.0f);
+                return still.Samples == 0 && Math.Abs(still.Offset) < 1e-9;
+            });
+
+            Check("a rotating input frame is followed", () =>
+            {
+                // pi/2 for 400 frames, then 0: the offset must come back.
+                SteerFrame frame = new SteerFrame();
+                for (int i = 0; i < 800; i++)
+                {
+                    float rotation = i < 400 ? (float)(Math.PI / 2.0) : 0.0f;
+                    float course = SteerFrame.Normalize(0.3f + (float)frame.Offset - rotation);
+                    frame.Frame(true, 0.3f, false, false, 0.0f, true, course, 8.0f);
+                }
+                return Math.Abs(frame.Offset) < 0.35;
+            });
+
             Console.WriteLine();
             Console.WriteLine("{0}/{1} PASS", _passed, _passed + _failed);
             return _failed == 0 ? 0 : 1;

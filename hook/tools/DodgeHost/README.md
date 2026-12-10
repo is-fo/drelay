@@ -124,6 +124,22 @@ early-outs, the decision window and the escape gate all see the same number. `--
 is the client's test, byte for byte; the default is 0.15 (half a 30 ms sample of a 10 u/s
 bullet, and about one step of the player's own body).
 
+## The input frame, and why it is measured
+
+The client walks `world = MoveAngle - WorldRotation` (`World.cs:12692`) and the AOT build cannot
+read `WorldRotation`, so the host writes `MoveAngle = world + rotation` and has to know that
+rotation. It used to assume 0. The 2026-12-10 13:14 run walked **~180° away from every command**
+in one dungeon — the dodge steered the character into the bullets — and the 11:42 run of the same
+build walked 95 % of commands within 30°. So the rotation is not a constant of the build or of
+the camera: it is a property of the world the character is in.
+
+`SteerFrame` measures it from the one thing the host can observe: the course the character
+actually walked, against the heading it was asked to walk. Two measurements feed one circular
+average — while steering (stable heading, `R = Offset + heading - course`) and, exactly and
+instantly, while the dodge is idle and the operator walks (`R = inputAngle - course`). The
+offset is applied to the command and mirrored on the intent read, and the decision log carries
+it as `rot=…` with its evidence `rotn=…`. `--rotation N` pins a value instead.
+
 ## Hits, `--dump-threats`, `dodge_report.py`
 
 Every threat a hit names is removed from the wire book (`ThreatBook.IngestHits`), and the hit
@@ -174,6 +190,7 @@ typo would otherwise look like a calibrated run. Types absent from the table kee
 
 | option | meaning |
 |---|---|
+| `--rotation N\|auto` | `WorldRotation` in radians, or `auto` to learn it from the course the character walks (default; see below) |
 | `--disc-margin N` | air kept around the client's collision disc, world units (default 0.15; 0 = the client's own hit test) |
 | `--max-age N` | drop spawns older than N seconds (default 2.0; the ring is an event queue) |
 | `--lifetime N` | freeze samples past N seconds (default 2.0; `ProjDesc.Lifetime` is not on the wire) |
@@ -195,11 +212,12 @@ not the probe's / `3` the movement integrator is not hooked / `4` `drelayState` 
 
 ## Tests
 
-`Test-DodgeHost.ps1` is the host's offline coverage: the 50 in-process `selftest` checks (the
+`Test-DodgeHost.ps1` is the host's offline coverage: the 55 in-process `selftest` checks (the
 adapter, the fan/hit model, the speed table, the live set's keying/removal/re-anchor rules,
 collision radius/damage, own-shot exclusion with and without the ownership pair, the
 health clamp and the liveness guard, the `--disc-margin` arithmetic, the motion-aware
-threat gate and the snapshot-median disc fallback), the `sim` live loop, and `read` against
+threat gate, the snapshot-median disc fallback, and the input-frame calibration), the `sim`
+live loop, and `read` against
 memory-mapped blocks this script builds with the probe's layout — including the hit-ring
 offsets, a hit that must prune its threat, the `--dump-threats` line, a `--speed-table` that
 must change the predicted position, a version-2 `drelayProjMem` fixture whose two records name

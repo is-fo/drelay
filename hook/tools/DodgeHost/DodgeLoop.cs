@@ -46,8 +46,17 @@ namespace Drelay.DodgeHost
         private readonly ThreatBook _book = new ThreatBook();
         private readonly ProjMemThreats _live = new ProjMemThreats();
         private readonly PlayerMotion _motion = new PlayerMotion();
+        private readonly SteerFrame _steer = new SteerFrame();
         private readonly double _epoch;
         private float _lastScale = 1.0f;
+        /// <summary>The input-frame rotation in force this frame: `--rotation`, or the measured
+        /// `SteerFrame.Offset` in auto mode.</summary>
+        private double _rotation;
+        /// <summary>Whether the previous decision published a movement command, and its world
+        /// heading; the calibration's "what did I ask for" half.</summary>
+        private bool _lastSteered;
+        private float _lastCommandHeading;
+        private long _rotChanges;
 
         private IStateChannel _state;
         private ISpawnChannel _ring;
@@ -88,6 +97,7 @@ namespace Drelay.DodgeHost
             _config = ConfigFor(options);
             _solver = new DodgeSolver(_config);
             _motion.Speed = (float)options.PlayerSpeed;
+            _rotation = options.AutoRotation ? 0.0 : options.Rotation;
             _epoch = Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency;
         }
 
@@ -220,7 +230,7 @@ namespace Drelay.DodgeHost
                 }
 
                 Console.Error.WriteLine(
-                    "dodge host: {0} Hz, preset={1}, speed={2}, playerR={3} (+margin {4} = {5}), bulletR={6}, dry-run={7}",
+                    "dodge host: {0} Hz, preset={1}, speed={2}, playerR={3} (+margin {4} = {5}), bulletR={6}, rotation={7}, dry-run={8}",
                     _options.Hz.ToString("0", CultureInfo.InvariantCulture),
                     _options.Preset,
                     _options.Speed.ToString("0.0##", CultureInfo.InvariantCulture),
@@ -228,6 +238,7 @@ namespace Drelay.DodgeHost
                     _options.DiscMargin.ToString("0.0##", CultureInfo.InvariantCulture),
                     PlayerRadiusFor(_options).ToString("0.0##", CultureInfo.InvariantCulture),
                     _options.BulletRadius.ToString("0.0##", CultureInfo.InvariantCulture),
+                    _options.AutoRotation ? "auto" : _options.Rotation.ToString("0.0##", CultureInfo.InvariantCulture),
                     _options.DryRun);
 
                 return Loop();
@@ -303,8 +314,9 @@ namespace Drelay.DodgeHost
                 Console.WriteLine("  cmdAngle     {0:N4}  cmdSteer {1}", st.CmdAngle, st.CmdSteer);
                 Console.WriteLine("  steerCopies  {0}  playerPosOk {1}", st.SteerCopies, st.PlayerPosOk);
                 Console.WriteLine(
-                    "  input        angle {0:N4} moving {1} speed {2:N3} valid {3}  (--rotation {4:N4})",
-                    st.InputAngle, st.InputMoving, st.InputSpeed, st.InputValid, _options.Rotation);
+                    "  input        angle {0:N4} moving {1} speed {2:N3} valid {3}  (rotation {4})",
+                    st.InputAngle, st.InputMoving, st.InputSpeed, st.InputValid,
+                    _options.AutoRotation ? "auto" : _options.Rotation.ToString("N4", CultureInfo.InvariantCulture));
                 Console.WriteLine(
                     "  measured     speed {0:N2} u/s course {1}",
                     _motion.Speed,
@@ -438,6 +450,24 @@ namespace Drelay.DodgeHost
                 float px, py;
                 ResolvePosition(st, out px, out py);
                 if (_livePos) _motion.Update(px, py, (float)rawDt, _lastScale);
+                // THE INPUT-FRAME ROTATION, MEASURED RATHER THAN ASSUMED. This must run before
+                // `BuildSnapshot` (the intent read) and `Publish` (the command write), because
+                // both are expressed in the input frame. See `SteerFrame` for the run that made
+                // this necessary: a dungeon in which the client walked the opposite way.
+                if (_options.AutoRotation)
+                {
+                    if (_steer.Frame(_lastSteered, _lastCommandHeading,
+                                     st.InputValid != 0, st.InputMoving != 0, st.InputAngle,
+                                     _motion.CourseValid, _motion.CourseRadians, _motion.Speed))
+                    {
+                        _rotChanges++;
+                    }
+                    _rotation = _steer.Offset;
+                }
+                else
+                {
+                    _rotation = _options.Rotation;
+                }
                 if (_ring != null)
                 {
                     _book.Ingest(_ring, Stopwatch.Frequency, _options);
@@ -479,8 +509,9 @@ namespace Drelay.DodgeHost
             // the walk was armed is a host defect, and it must be visible without reading 900 s
             // of decision lines.
             Console.WriteLine(
-                "dodge source mem={0} ring={1} threatFrames={2} frozenTotal={3} zones={4}",
-                _memFrames, _ringFrames, _threatFrames, _live.Frozen, _live.ZoneChanges);
+                "dodge source mem={0} ring={1} threatFrames={2} frozenTotal={3} zones={4} rot={5:F3}deg rotn={6} roti={7} rotchg={8}",
+                _memFrames, _ringFrames, _threatFrames, _live.Frozen, _live.ZoneChanges,
+                _rotation * (180.0 / Math.PI), _steer.Samples, _steer.IdleSamples, _rotChanges);
             return 0;
         }
 
@@ -518,10 +549,13 @@ namespace Drelay.DodgeHost
             if (_options.DryRun) return;
             // THE MIRROR OF THE INTENT CONVERSION. The solver decides in world headings; the
             // client's movement law reads `MoveAngle` as `world = MoveAngle - WorldRotation`
-            // (`World.cs:12692`), so the actuator must be handed `world + rotation`. With the
-            // measured rotation of 0.0 it is the identity, which is why it is one expression
-            // and not a branch.
-            float command = CommandHeading(decision.HeadingRadians, _options.Rotation);
+            // (`World.cs:12692`), so the actuator must be handed `world + rotation`. That
+            // rotation is now MEASURED from the course the character walks (`SteerFrame`)
+            // unless `--rotation N` pins it -- the 2026-12-10 13:14 run walked half a turn off
+            // with the old assumed 0.
+            float command = CommandHeading(decision.HeadingRadians, _rotation);
+            _lastSteered = ShouldSteer(decision);
+            _lastCommandHeading = decision.HeadingRadians;
             if (ShouldSteer(decision))
             {
                 // The solver's `SpeedScale` is `GameInput.MoveSpeed`'s multiplier; the probe
@@ -580,7 +614,7 @@ namespace Drelay.DodgeHost
             // logged JIT-run frame, `INPUT-ACTUATION-SPEC.md` §6.3).
             p.Moving = st.InputMoving != 0;
             p.IntentValid = st.InputValid != 0 && st.InputMoving != 0;
-            p.IntentRadians = Normalize(st.InputAngle - (float)_options.Rotation);
+            p.IntentRadians = Normalize(st.InputAngle - (float)_rotation);
             p.CourseRadians = _motion.CourseRadians;
             p.CourseValid = _motion.CourseValid;
             p.Dead = HealthOf(st) == 0;  // the wire's health is the honest death gate; a dead player cannot steer
@@ -812,6 +846,13 @@ namespace Drelay.DodgeHost
             // what it was added to.
             _log.Write(" pr=");
             _log.Write(_snapshot.Player.Radius.ToString("0.000", CultureInfo.InvariantCulture));
+            // THE INPUT-FRAME ROTATION IN FORCE, and how much evidence it has. A run whose
+            // character walks the wrong way is then one number away from its cause: `rot` is
+            // what the command was converted by, `rotn` the accepted measurements behind it.
+            _log.Write(" rot=");
+            _log.Write(_rotation.ToString("0.0000", CultureInfo.InvariantCulture));
+            _log.Write(" rotn=");
+            _log.Write(_steer.Samples.ToString(CultureInfo.InvariantCulture));
             _log.Write('\n');
             _logLines++;
             if ((_logLines % 50) == 0) _log.Flush();

@@ -46,6 +46,9 @@ param(
     # the 2026-12-10 run asked for: `--disc-margin 0` is the old "aim at the disc edge"
     # behaviour, and `0.15` is half a 30 ms sample of a 10 u/s bullet.
     [double] $DiscMargin = 0.15,
+    # `auto` learns the input-frame rotation from the walked course; a number pins it. See
+    # docs/hook/aot/HANDOFF-20261210-STEER-FRAME.md -- one dungeon walked half a turn off.
+    [string] $Rotation = 'auto',
     # Per-threat decision lines (`--dump-threats`). On by default: the `threat` line is the
     # only record of what the host believed about each bullet, and the `hit` join is what
     # turns "it still gets hit" into a cause. ~25 MB for a 20-minute run.
@@ -172,6 +175,7 @@ $dodgeArgs = @{
     PlayerRadius = $PlayerRadius
     BulletRadius = $BulletRadius
     DiscMargin   = $DiscMargin
+    Rotation     = $Rotation
 }
 if (-not $NoThreatDump) { $dodgeArgs['DumpThreats'] = $true }
 if ($Quiet) { $dodgeArgs['Quiet'] = $true }

@@ -49,6 +49,9 @@ param(
     [double] $PlayerRadius = 0.25,
     [double] $BulletRadius = 0.16,
     [double] $DiscMargin = 0.15,
+    # `auto` learns the input-frame rotation from the course the character walks (the 13:14 run
+    # walked half a turn off with the old assumed 0); a number pins it, e.g. `-Rotation 3.14159`.
+    [string] $Rotation = 'auto',
     [double] $MaxAge = 2.0,
     [int] $MaxThreats = 0,
     [int[]] $IgnoreOwner = @(),
@@ -137,6 +140,7 @@ $hostArgs = @(
     '--speed', (& $num $Speed),
     '--player-radius', (& $num $PlayerRadius),
     '--disc-margin', (& $num $DiscMargin),
+    '--rotation', $Rotation,
     '--bullet-radius', (& $num $BulletRadius),
     '--max-age', (& $num $MaxAge),
     '--source', $Source,
@@ -155,6 +159,7 @@ Write-Host "  preset     : $Preset"
 Write-Host "  source     : $Source"
 Write-Host "  dry run    : $([bool]$DryRun)"
 Write-Host "  disc       : player $PlayerRadius + margin $DiscMargin (tests against $($PlayerRadius + $DiscMargin))"
+Write-Host "  rotation   : $Rotation (auto learns it from the walked course)"
 Write-Host "  seconds    : $Seconds"
 Write-Host "  evidence   : $evidence"
 Write-Host ""
