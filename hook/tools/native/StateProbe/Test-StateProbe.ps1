@@ -187,6 +187,27 @@ Check 'the walk publishes a zone generation' `
     ($zoneLine -and [int]$zoneLine.Matches[0].Groups[1].Value -ge 1) `
     $(if ($zoneLine) { "zone=$($zoneLine.Matches[0].Groups[1].Value)" } else { '' })
 
+# THE DESCRIPTOR HALF (block version 2).  The walk finds the ownership run by its
+# invariant (all four bytes 0/1, HitsPlayer XOR PlayerOwned), takes `Desc` 8 bytes
+# before it and `Damage` 40 bytes before it, and accepts the anchor only when the damage
+# equals the wire spawn's.  The fabricated node puts the run at +0x160, a ProjDesc at
+# +0x158 with Size at 0xD8 and Speed at 0x140, `Damage` at +0x138 = the copied 0x56
+# frame's 45, and three copies of Size in the node (SetSize writes Size.X/Size.Y/ObjSize).
+$adopt = $wt | Select-String -Pattern 'projdesc adopted hits=\+0x160 desc=\+0x158 damage=\+0x138 \(wire damage=45 dist=[0-9.]+' | Select-Object -First 1
+Check 'the ownership run is found and the wire damage validates it' ($null -ne $adopt) $(if ($adopt) { $adopt.Line.Trim() } else { '' })
+$size = $wt | Select-String -Pattern 'projdesc size=\+0xd8 \(([0-9]+) node copies' | Select-Object -First 1
+Check 'the descriptor s Size offset is found from the node s own copies' `
+    ($size -and [int]$size.Matches[0].Groups[1].Value -ge 2) $(if ($size) { $size.Line.Trim() } else { '' })
+$cluster = $wt | Select-String -Pattern 'projdesc cluster ok size=5\.000 speed=8\.50 lifetime=2\.50 measured=[0-9.]+' | Select-Object -First 1
+Check 'Size/Speed/Lifetime agree, and Speed matches the measured velocity' `
+    ($null -ne $cluster) $(if ($cluster) { $cluster.Line.Trim() } else { '' })
+# The periodic line is the run summary an operator reads: `rad`/`dmg` count the bullets
+# whose record carries a collision disc / a damage, and `desc`/`size` name the offsets.
+$descState = $wt | Select-String -Pattern 'projmem state=2 .*rad=([1-9]\d*) dmg=([1-9]\d*) desc=0x160 size=0xd8 ok' | Select-Object -Last 1
+Check 'every published bullet carries its radius and damage in the snapshot' `
+    ($descState -and [int]$descState.Matches[0].Groups[1].Value -eq [int]$descState.Matches[0].Groups[2].Value) `
+    $(if ($descState) { "rad=$($descState.Matches[0].Groups[1].Value) dmg=$($descState.Matches[0].Groups[2].Value)" } else { '' })
+
 # THE LIVE REGRESSION OF 2026-12-09, KEPT AS A GUARD.  The own-shot filter that the
 # 17:47 run shipped assumed the `HitsPlayer`/`PlayerOwned` booleans were at
 # `BaseSize - 96`; against the real client that offset read a zero field, so the
@@ -208,6 +229,23 @@ $noCount = $not | Select-String -Pattern 'projmem state=2 .* count=([1-9]\d*) ' 
 Check 'bullets are still published when the owner is unknown' `
     ($null -ne $noCount) `
     $(if ($noCount) { $noCount.Line.Trim() } else { '' })
+
+# THE VERSION-1 SHAPE, AS A GUARD.  A node with no `Desc` pointer must not invent a
+# radius or a damage: the walk publishes the bullets and leaves `rad=0 dmg=0 desc=0x0`,
+# which is what tells a live run "the descriptor read did not fire" instead of it
+# silently steering on a guessed disc.
+Write-Host "`nprojectile memory walk, a bullet with no descriptor:`n"
+$ndLog = Join-Path $outDir 'world-nodesc.log'
+if (Test-Path -LiteralPath $ndLog) { Remove-Item -LiteralPath $ndLog -Force }
+$env:SH_NODESC = '1'
+$ndExit = Invoke-Host @('--world', $dll, $ndLog, '10')
+Remove-Item Env:\SH_NODESC -ErrorAction SilentlyContinue
+$ndt = if (Test-Path -LiteralPath $ndLog) { Get-Content -LiteralPath $ndLog } else { @() }
+Check 'no descriptor layout is adopted without a descriptor' `
+    (($ndt | Select-String -SimpleMatch 'projdesc adopted').Count -eq 0) ''
+$ndCount = $ndt | Select-String -Pattern 'projmem state=2 .* count=([1-9]\d*) .* rad=0 dmg=0 desc=0x0 size=0x0' | Select-Object -Last 1
+Check 'the bullets are published with rad=0 dmg=0 when the descriptor is absent' `
+    ($null -ne $ndCount) $(if ($ndCount) { $ndCount.Line.Trim() } else { '' })
 
 # The fallback: World.Player points at an object that is not in the layer, which
 # is what a wrong player offset looks like. The position witness must find it.

@@ -526,6 +526,37 @@ namespace Drelay.DodgeHost
         /// unique at one tick, and repeated across a zone transition -- pair it with
         /// <see cref="ProjMemSnapshot.Zone"/>, which is what says the zone changed.</summary>
         public int Serial;
+
+        /// <summary>The bullet's collision disc: `Projectile.Radius`, which the client
+        /// computes as `Desc.Size * 0.2 * Affix.ProjectileSize * QualitySize`
+        /// (Projectile.cs:1864-1873). 0 means the descriptor read did not fire, and the
+        /// consumer must fall back to `--bullet-radius`.</summary>
+        public float Radius;
+
+        /// <summary>`Desc.Size`, the sprite extent the radius derives from (diagnostic).</summary>
+        public float Size;
+
+        /// <summary>`Desc.Speed`, world units/second, when the descriptor cluster passed
+        /// the measured-speed cross-check; 0 = unknown.</summary>
+        public float Speed;
+
+        /// <summary>`Desc.Lifetime`, seconds, under the same validity rule as
+        /// <see cref="Speed"/>; 0 = unknown.</summary>
+        public float Lifetime;
+
+        /// <summary>`Projectile.Damage`: the rolled shot damage the client received with
+        /// the spawn (Projectile.cs:113). 0 = unknown.</summary>
+        public int Damage;
+
+        /// <summary>Descriptor/ownership bits: bit0 HitsPlayer, bit1 PlayerOwned,
+        /// bit2 IsAbility, bit3 LocalSeedDerived, bit4 the descriptor read is valid.</summary>
+        public uint Owner;
+
+        public bool OwnerKnown => (Owner & 16u) != 0;
+        public bool HitsPlayer => (Owner & 1u) != 0;
+        public bool PlayerOwned => (Owner & 2u) != 0;
+        public bool IsAbility => (Owner & 4u) != 0;
+        public bool LocalSeedDerived => (Owner & 8u) != 0;
     }
 
     /// <summary>A consistent read of `drelayProjMem` (header + the records `count` names).</summary>
@@ -567,6 +598,16 @@ namespace Drelay.DodgeHost
         /// </summary>
         public int PlayerOk;
 
+        /// <summary>The node offsets the probe discovered (version 2). `HitsOff` is the
+        /// node offset of `Projectile.HitsPlayer`; `DescOff`/`DamageOff` follow from the
+        /// declaration order, and `SizeOff` is the `ProjDesc` offset of `double Size`.
+        /// All zero on a version-1 producer, which is what "the descriptor read did not
+        /// fire" looks like.</summary>
+        public int HitsOff;
+        public int DescOff;
+        public int DamageOff;
+        public int SizeOff;
+
         public LiveProj[] Records = Array.Empty<LiveProj>();
 
         public bool Valid => Magic == ProjMemBlock.MagicValue;
@@ -585,9 +626,11 @@ namespace Drelay.DodgeHost
     {
         public const string Name = "drelayProjMem";
         public const uint MagicValue = 0x4D525044u;   // "DRPM"
-        public const uint VersionValue = 1u;
+        public const uint VersionValue = 2u;
+        public const uint VersionDescriptor = 2u;     // first version with the descriptor half
         public const int HeaderBytes = 128;
-        public const int RecordBytes = 24;
+        public const int RecordBytesV1 = 24;          // x,y,vx,vy,mt,serial
+        public const int RecordBytes = 48;            // + radius,size,speed,lifetime,damage,owner
         public const int Capacity = 512;
 
         private const int OffMagic = 0;
@@ -610,6 +653,10 @@ namespace Drelay.DodgeHost
         private const int OffPlayerY = 100;
         private const int OffZone = 104;
         private const int OffPlayerOk = 108;
+        private const int OffHitsOff = 112;
+        private const int OffDescOff = 116;
+        private const int OffDamageOff = 120;
+        private const int OffSizeOff = 124;
 
         private MemoryMappedFile _map;
         private MemoryMappedViewAccessor _view;
@@ -681,17 +728,23 @@ namespace Drelay.DodgeHost
                     error = "count " + count + " is outside 0.." + Capacity;
                     return false;
                 }
-                long need = HeaderBytes + (long)count * RecordBytes;
+                // The record stride is the block's version: a version-1 producer writes
+                // 24-byte records (position/velocity/MT/serial), a version-2 producer adds
+                // the descriptor half and writes 48.  Reading a v1 block with a v2 stride
+                // would walk off the end on the first record.
+                uint version = _view.ReadUInt32(OffVersion);
+                int recordBytes = version >= VersionDescriptor ? RecordBytes : RecordBytesV1;
+                long need = HeaderBytes + (long)count * recordBytes;
                 if (need > _view.Capacity)
                 {
                     error = "the view is " + _view.Capacity + " bytes, " + need + " needed for "
-                            + count + " records";
+                            + count + " records (version " + version + ")";
                     return false;
                 }
 
                 ProjMemSnapshot s = new ProjMemSnapshot();
                 s.Magic = magic;
-                s.Version = _view.ReadUInt32(OffVersion);
+                s.Version = version;
                 s.Pid = _view.ReadUInt32(OffPid);
                 s.Frames = _view.ReadInt64(OffFrames);
                 s.State = _view.ReadInt32(OffState);
@@ -708,17 +761,40 @@ namespace Drelay.DodgeHost
                 s.PlayerY = StateBlock.ReadF32(_view, OffPlayerY);
                 s.Zone = _view.ReadInt32(OffZone);
                 s.PlayerOk = _view.ReadInt32(OffPlayerOk);
+                if (version >= VersionDescriptor)
+                {
+                    s.HitsOff = _view.ReadInt32(OffHitsOff);
+                    s.DescOff = _view.ReadInt32(OffDescOff);
+                    s.DamageOff = _view.ReadInt32(OffDamageOff);
+                    s.SizeOff = _view.ReadInt32(OffSizeOff);
+                }
 
                 LiveProj[] recs = new LiveProj[count];
                 for (int i = 0; i < count; i++)
                 {
-                    int o = HeaderBytes + i * RecordBytes;
+                    int o = HeaderBytes + i * recordBytes;
                     recs[i].X = StateBlock.ReadF32(_view, o + 0);
                     recs[i].Y = StateBlock.ReadF32(_view, o + 4);
                     recs[i].Vx = StateBlock.ReadF32(_view, o + 8);
                     recs[i].Vy = StateBlock.ReadF32(_view, o + 12);
-                    recs[i].Mt = _view.ReadInt32(o + 16);
-                    recs[i].Serial = _view.ReadInt32(o + 20);
+                    if (version >= VersionDescriptor)
+                    {
+                        // PmRec v2: radius @16, speed @20, lifetime @24, damage @28,
+                        // mt @32, serial @36, owner @40, size @44.
+                        recs[i].Radius = StateBlock.ReadF32(_view, o + 16);
+                        recs[i].Speed = StateBlock.ReadF32(_view, o + 20);
+                        recs[i].Lifetime = StateBlock.ReadF32(_view, o + 24);
+                        recs[i].Damage = _view.ReadInt32(o + 28);
+                        recs[i].Mt = _view.ReadInt32(o + 32);
+                        recs[i].Serial = _view.ReadInt32(o + 36);
+                        recs[i].Owner = _view.ReadUInt32(o + 40);
+                        recs[i].Size = StateBlock.ReadF32(_view, o + 44);
+                    }
+                    else
+                    {
+                        recs[i].Mt = _view.ReadInt32(o + 16);
+                        recs[i].Serial = _view.ReadInt32(o + 20);
+                    }
                 }
 
                 long after = _view.ReadInt64(OffSeq);

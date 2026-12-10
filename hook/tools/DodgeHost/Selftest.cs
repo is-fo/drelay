@@ -399,6 +399,81 @@ namespace Drelay.DodgeHost
                     && live.Frozen == 0;
             });
 
+            Check("the descriptor's radius and damage reach the trajectory", () =>
+            {
+                HostOptions o = new HostOptions();
+                ProjMemThreats live = new ProjMemThreats();
+                DodgeSnapshot s = NewSnapshot(o, now);
+                ProjMemSnapshot snap = LiveSnapshot(3, 0, 1);
+                LiveProj r = Live(5.0f, 0.0f, -10.0f, 0.0f, 0x1459);
+                r.Radius = 1.5f;      // Desc.Size 7.5 * 0.2: bigger than --bullet-radius
+                r.Size = 7.5f;
+                r.Damage = 30;
+                r.Owner = 16u | 1u;   // descriptor valid, HitsPlayer
+                snap.Records[0] = r;
+                int n = live.Fill(s, snap, o);
+                if (n != 1) return false;
+                Trajectory t = s.Threats[0];
+                return Math.Abs(t.Radius - 1.5f) < 1e-5f
+                    && Math.Abs(t.Damage - 30.0f) < 1e-5f
+                    && live.WithRadius == 1 && live.WithDamage == 1
+                    && t.HitsPlayer && !t.LocalSeedDerived;
+            });
+
+            Check("the client's own shot is excluded when the owner booleans are known", () =>
+            {
+                HostOptions o = new HostOptions();
+                ProjMemThreats live = new ProjMemThreats();
+                DodgeSnapshot s = NewSnapshot(o, now);
+                ProjMemSnapshot snap = LiveSnapshot(3, 0, 1);
+                LiveProj r = Live(5.0f, 0.0f, -10.0f, 0.0f, 0x145A);
+                r.Radius = 0.5f;
+                r.Owner = 16u | 2u;   // descriptor valid, PlayerOwned (HitsPlayer == 0)
+                snap.Records[0] = r;
+                int n = live.Fill(s, snap, o);
+                // A version-1 record has no owner bits: it must stay a threat (the
+                // conservative reading the class comment documents).
+                ProjMemSnapshot v1 = LiveSnapshot(3, 0, 1);
+                v1.Version = 1u;
+                v1.Records[0] = Live(5.0f, 0.0f, -10.0f, 0.0f, 0x145B);
+                int n1 = new ProjMemThreats().Fill(NewSnapshot(o, now), v1, o);
+                return n == 0 && live.OwnShot == 1 && n1 == 1;
+            });
+
+            Check("a locally-rolled seed is excluded like the old sampler did", () =>
+            {
+                HostOptions o = new HostOptions();
+                ProjMemThreats live = new ProjMemThreats();
+                DodgeSnapshot s = NewSnapshot(o, now);
+                ProjMemSnapshot snap = LiveSnapshot(3, 0, 1);
+                LiveProj r = Live(5.0f, 0.0f, -10.0f, 0.0f, 0x145C);
+                r.Owner = 16u | 1u | 8u;   // HitsPlayer AND LocalSeedDerived
+                snap.Records[0] = r;
+                int n = live.Fill(s, snap, o);
+                return n == 0 && live.OwnShot == 1;
+            });
+
+            Check("the descriptor's lifetime trims the tail, and never extends it", () =>
+            {
+                HostOptions o = new HostOptions();
+                ProjMemThreats live = new ProjMemThreats();
+                Trajectory shortLife = new Trajectory();
+                live.FillTrajectory(shortLife, new ProjMemThreats.Candidate
+                {
+                    X = 5.0f, Y = 0.0f, Vx = -10.0f, Vy = 0.0f, Serial = 5, Index = 0,
+                    Lifetime = 0.09f,
+                }, o);
+                Trajectory longLife = new Trajectory();
+                live.FillTrajectory(longLife, new ProjMemThreats.Candidate
+                {
+                    X = 5.0f, Y = 0.0f, Vx = -10.0f, Vy = 0.0f, Serial = 6, Index = 1,
+                    Lifetime = 60.0f,
+                }, o);
+                // 30 ms steps: sample 3 is 90 ms, past the 0.09 s lifetime.
+                return shortLife.Alive[2] && !shortLife.Alive[4]
+                    && longLife.Alive[20];    // the option's 2 s floor still binds
+            });
+
             Check("a record with no measured velocity is stationary, not a guess", () =>
             {
                 HostOptions o = new HostOptions();

@@ -177,7 +177,7 @@ try {
     Check 'read decides on it' ($read.Text -match 'decision' -and $read.Text -match '(Move|Escape|NoAdmissible)') ''
 
     # --dump-threats: one line per threat per decision, with the family and the geometry.
-    $threatLine = $read.Text | Select-String -Pattern 'threat frame=0 t=[0-9.]+ key=0x[0-9A-F]+ owner=777 type=1136 start=9000 idx=0 bullet=0/1 age=([0-9.]+) live=\(([\-0-9.]+),([\-0-9.]+)\) toPlayer=([0-9.]+) min=([0-9.]+) hitsPlayer=1 projable=1 heading=.*src=wire' | Select-Object -First 1
+    $threatLine = $read.Text | Select-String -Pattern 'threat frame=0 t=[0-9.]+ key=0x[0-9A-F]+ owner=777 type=1136 start=9000 idx=0 bullet=0/1 age=([0-9.]+) live=\(([\-0-9.]+),([\-0-9.]+)\) toPlayer=([0-9.]+) min=([0-9.]+) hitsPlayer=1 (?:radius=[\-0-9.]+ dmg=[\-0-9.]+ )?projable=1 heading=.*src=wire' | Select-Object -First 1
     Check 'dump-threats prints one line with owner/type/age' ($null -ne $threatLine) $(if ($threatLine) { $threatLine.Matches[0].Value } else { '' })
     if ($threatLine) {
         # The table says 20 u/s, so live.x must equal 17.5 - 20*age (five units east, heading west).
@@ -291,6 +291,67 @@ try {
     if ($pm) { $pm.Dispose() }
     if ($pmMap) { $pmMap.Dispose() }
 }
+
+# ------------------------------------------------------------------------- projread, v2
+# The descriptor half (block version 2): 48-byte records carrying radius, size, damage,
+# speed, lifetime and the ownership bits, plus the four discovered offsets in the header.
+# The same block name and mapping size as version 1 would be 12416 bytes with 256 records;
+# the capacity stays 512 here so a v1 reader's count sanity check is unchanged.
+Write-Host ""
+Write-Host "projread -- the descriptor half (version 2)"
+$pmMapV2 = $null
+try {
+    $pmMapV2 = [System.IO.MemoryMappedFiles.MemoryMappedFile]::CreateNew('drelayProjMem', 24704)
+    $pv = $pmMapV2.CreateViewAccessor()
+    $pv.Write(0, [uint32]0x4D525044)    # DRPM
+    $pv.Write(4, [uint32]2)             # version 2: the descriptor half
+    $pv.Write(8, [uint32]$PID)
+    $pv.Write(16, [long]2)              # seq even: a complete frame
+    $pv.Write(24, [long]500)
+    $pv.Write(32, [int]1)               # count
+    $pv.Write(36, [int]2)               # state: armed
+    $pv.Write(40, [int]12345)
+    $pv.Write(44, [int]700)
+    $pv.Write(48, [int]0x728)
+    $pv.Write(52, [int]8)
+    $pv.Write(56, [int]0)
+    Write-F32 $pv 96 12.5
+    Write-F32 $pv 100 -3.25
+    $pv.Write(104, [int]3)              # zone
+    $pv.Write(108, [int]1)              # playerOK
+    $pv.Write(112, [int]0x160)          # hitsOff: Projectile.HitsPlayer
+    $pv.Write(116, [int]0x158)          # descOff: Projectile.Desc
+    $pv.Write(120, [int]0x138)          # damageOff: Projectile.Damage
+    $pv.Write(124, [int]0xD8)           # sizeOff: ProjDesc.Size
+    $o = 128
+    Write-F32 $pv ($o + 0) 17.5
+    Write-F32 $pv ($o + 4) -3.25
+    Write-F32 $pv ($o + 8) -10.0
+    Write-F32 $pv ($o + 12) 0.0
+    Write-F32 $pv ($o + 16) 1.25         # Projectile.Radius (Desc.Size 6.25 * 0.2)
+    Write-F32 $pv ($o + 20) 12.0         # Desc.Speed
+    Write-F32 $pv ($o + 24) 1.5          # Desc.Lifetime
+    $pv.Write($o + 28, [int]40)          # Projectile.Damage
+    $pv.Write($o + 32, [int]12345)       # mt
+    $pv.Write($o + 36, [int]0x1457)      # serial
+    $pv.Write($o + 40, [uint32]0x11)     # owner: HitsPlayer + descriptor valid
+    Write-F32 $pv ($o + 44) 6.25         # Desc.Size
+
+    $pr2 = Invoke-Host @('projread')
+    $pr2File = Join-Path $ev 'projread-v2.txt'
+    Set-Content -LiteralPath $pr2File -Value $pr2.Text
+    Write-Host $pr2.Text
+    Check 'projread decodes a version-2 block' `
+        ($pr2.Code -eq 0 -and $pr2.Text -match 'version 2') "exit=$($pr2.Code)"
+    Check 'projread reports the discovered descriptor offsets' `
+        ($pr2.Text -match 'descriptor hits 0x160 desc 0x158 damage 0x138 size 0xD8') ''
+    Check 'projread decodes the record s collision disc and damage' `
+        ($pr2.Text -match 'radius 1\.250 size 6\.250 dmg 40 speed 12\.000 life 1\.500 owner 0x11') ''
+} finally {
+    if ($pv) { $pv.Dispose() }
+    if ($pmMapV2) { $pmMapV2.Dispose() }
+}
+
 
 # ------------------------------------------------------------------------- read, from memory
 Write-Host ""

@@ -40,7 +40,7 @@ them by offset in [`ProbeMemory.cs`](ProbeMemory.cs).
 | `drelayState` | player position, health, monotonic liveness counters, `cmdAngle`/`cmdSteer`, actuator diagnostics | the snapshot and the command cells |
 | `drelayProjectiles` | 256 × 80-byte spawn records (`ProjRec`), header 48 | `ThreatBook` rebuilds each spawn as a fan of straight lines (fallback) |
 | `drelayHits` | 256 × 24-byte hit records (`HitRec`), header 48 | prunes the wire model's bullet a `ProjHit` names, and measures it |
-| `drelayProjMem` | 128-byte header + 512 × 24-byte live records (`x, y, vx, vy, mt, serial`) | `ProjMemThreats` re-anchors each threat on the observed position and velocity |
+| `drelayProjMem` | 128-byte header + 512 records: version 1 is 24 bytes (`x, y, vx, vy, mt, serial`); version 2 is 48 and adds `radius, speed, lifetime, damage, owner, size` | `ProjMemThreats` re-anchors each threat on the observed position and velocity, uses the descriptor's collision disc and damage, and drops the client's own shots |
 
 `drelayHits` is optional: a probe built before `ProjHit` existed simply has no hit ring, the
 fallback removes bullets by age only, and the host says so once. `drelayProjMem` is optional

@@ -705,6 +705,13 @@ namespace Drelay.DodgeHost
             Console.WriteLine("  mt          0x{0:X8}  nodes {1}  frames {2}", _projSnap.Mt, _projSnap.Nodes, _projSnap.Frames);
             Console.WriteLine("  layout      layeroff 0x{0:X} listoff {1} listmode {2}",
                 _projSnap.LayerOff, _projSnap.ListOff, _projSnap.ListMode);
+            // The descriptor half (block version 2).  A zero here is the honest "the walk
+            // has not adopted the layout yet", and the probe's `projdesc` lines say why.
+            Console.WriteLine("  descriptor  version {0}  hits 0x{1:X} desc 0x{2:X} damage 0x{3:X} size 0x{4:X}",
+                _projSnap.Version, _projSnap.HitsOff, _projSnap.DescOff, _projSnap.DamageOff,
+                _projSnap.SizeOff);
+            Console.WriteLine("  coverage    {0} bullets  radius {1}  damage {2}  own-shots {3}",
+                _projSnap.Count, _live.WithRadius, _live.WithDamage, _live.OwnShot);
             Console.WriteLine("  cost        {0} us (max {1} us)  spawns {2} votes {3}",
                 _projSnap.CostUs, _projSnap.MaxCostUs, _projSnap.SpawnsSeen, _projSnap.Votes);
             Console.WriteLine("  player      ({0}, {1}) {2}  (the LIVE object read, every walk)",
@@ -995,6 +1002,10 @@ namespace Drelay.DodgeHost
                 w.Write(min.ToString("0.000", CultureInfo.InvariantCulture));
                 w.Write(" hitsPlayer=");
                 w.Write(t.HitsPlayer ? "1" : "0");
+                w.Write(" radius=");
+                w.Write(t.Radius.ToString("0.000", CultureInfo.InvariantCulture));
+                w.Write(" dmg=");
+                w.Write(t.Damage.ToString("0.0", CultureInfo.InvariantCulture));
                 w.Write(" projable=");
                 w.Write(t.Projectable ? "1" : "0");
                 w.Write(" heading=");

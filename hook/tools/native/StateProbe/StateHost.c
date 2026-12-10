@@ -132,6 +132,22 @@ static FakeInput g_fake;
 #define FAKE_LISTOFF   0x18
 #define FAKE_NODEOFF   0x148
 #define FAKE_MAXBULLETS 32
+// The descriptor half of the projectile object (see StateProbe.cpp "Projectile
+// descriptor read"): `Projectile.Damage` 40 bytes before the ownership run, the
+// four ownership booleans, and `Desc` 8 bytes before them.  The descriptor's Size,
+// Speed and Lifetime sit at the 5.8.2 offsets 0xD8/0x140/0x78, and `SetSize`'s
+// copies of the size are the three floats at +0x168.
+#define FAKE_DAMAGEOFF 0x138
+#define FAKE_DESCOFF   0x158
+#define FAKE_HITSOFF   0x160
+#define FAKE_SIZEOFF   0x168
+#define FAKE_NODEBYTES 0x5A8
+#define FAKE_DESC_SIZE_OFF     0xD8
+#define FAKE_DESC_SPEED_OFF    0x140
+#define FAKE_DESC_LIFE_OFF     0x78
+#define FAKE_BULLET_DAMAGE     45      /* the copied 0x56 frame's damage */
+#define FAKE_BULLET_SIZE       5.0     /* Desc.Size; radius = 0.2 * size = 1.0 */
+#define FAKE_BULLET_SPEED      8.5     /* Desc.Speed; the host moves at (8,3) */
 
 // A MethodTable stand-in: the probe checks `u32 flags, u32 baseSize` at the MT,
 // so the fabricated ones must look like a real MethodTable, not zeroed memory.
@@ -157,15 +173,37 @@ static FakeMt g_mtDecoy      = { 0x50000000u, 0x190u, 0 };
 
 typedef struct
 {
-    unsigned long long mt;                      // +0: the MethodTable pointer
-    unsigned char pad0[0xD0 - 8];               // +8 .. +0xCF
-    unsigned int serial;                        // +0xD0: read as the record id
-    unsigned int serialPad;                     // +0xD4
-    unsigned char pad1[FAKE_NODEOFF - 0xD8];    // +0xD8 .. +0x147
-    float x, y;                                 // +0x148: Node.Position
-    unsigned char tail[64];
-    float vx, vy;                               // the host moves it, the probe only reads
+    unsigned long long mt;                        // +0: the MethodTable pointer
+    unsigned char pad0[0xD0 - 8];                 // +8 .. +0xCF
+    unsigned int serial;                          // +0xD0: read as the record id
+    unsigned int serialPad;                       // +0xD4
+    unsigned char pad1[FAKE_DAMAGEOFF - 0xD8];    // +0xD8 .. +0x137
+    int damage;                                   // +0x138: Projectile.Damage
+    unsigned char pad2[FAKE_NODEOFF - 0x13C];     // +0x13C (LocalSeedDerived) .. +0x147
+    float x, y;                                   // +0x148: Node.Position
+    unsigned char pad3[FAKE_DESCOFF - 0x150];     // +0x150 .. +0x157
+    void* desc;                                   // +0x158: Projectile.Desc
+    unsigned char hitsPlayer;                     // +0x160
+    unsigned char lockRotation;                   // +0x161
+    unsigned char playerOwned;                    // +0x162
+    unsigned char isAbility;                      // +0x163
+    unsigned char pad4[FAKE_SIZEOFF - 0x164];     // +0x164 .. +0x167
+    float sizeX, sizeY, objSize;                  // +0x168: SetSize's copies of Desc.Size
+    unsigned char tail[FAKE_NODEBYTES - 0x174 - 8];
+    float vx, vy;                                 // the host moves it, the probe only reads
 } FakeNode;
+
+// A fabricated `DarzaCore.Data.ProjDesc`: a real MethodTable-shaped header, then the
+// fields the walk reads at their 5.8.2 offsets.  `Size` is at 0xD8, `Speed` at 0x140,
+// `Lifetime` at 0x78.  The walk discovers the Size offset (it is the double whose float
+// value appears three times in the node) and derives the other two from it.
+typedef struct
+{
+    unsigned long long mt;
+    unsigned char bytes[0x300 - 8];
+} FakeDesc;
+static FakeDesc g_desc;
+static FakeMt  g_mtDesc       = { 0x50000000u, 0x300u, 0 };
 
 // The four-bool `HitsPlayer`/`lockRotation`/`PlayerOwned`/`IsAbility` run, at 0x160.
 // THE MERGED WALK DOES NOT READ THESE.  The own-shot filter was reverted on 2026-12-10 (the
@@ -176,8 +214,25 @@ typedef struct
 static void FakeSetOwner(FakeNode* node, int hitsPlayer, int playerOwned)
 {
     unsigned char* bytes = (unsigned char*)node;
-    bytes[0x160] = (unsigned char)(hitsPlayer ? 1 : 0);
-    bytes[0x162] = (unsigned char)(playerOwned ? 1 : 0);
+    bytes[FAKE_HITSOFF] = (unsigned char)(hitsPlayer ? 1 : 0);
+    bytes[FAKE_HITSOFF + 1] = 0;                       // lockRotation
+    bytes[FAKE_HITSOFF + 2] = (unsigned char)(playerOwned ? 1 : 0);
+    bytes[FAKE_HITSOFF + 3] = 0;                       // IsAbility
+}
+
+// The fabricated descriptor.  `SH_NODESC=1` leaves the node's `Desc` null, which is the
+// version-1 shape: bullets must still publish, with `rad=0 dmg=0`.
+static void FakeBuildDesc(void)
+{
+    unsigned char* p = (unsigned char*)&g_desc;
+    double size = FAKE_BULLET_SIZE;
+    double speed = FAKE_BULLET_SPEED;
+    double life = 2.5;
+    memset(p, 0, sizeof g_desc);
+    g_desc.mt = (unsigned long long)(ULONG_PTR)&g_mtDesc;
+    memcpy(p + FAKE_DESC_SIZE_OFF, &size, 8);
+    memcpy(p + FAKE_DESC_SPEED_OFF, &speed, 8);
+    memcpy(p + FAKE_DESC_LIFE_OFF, &life, 8);
 }
 
 typedef struct
@@ -256,6 +311,7 @@ static int g_frozen = 0;         // SH_FROZEN=1: bullets never move (velocity mu
 static int g_noDecoy = 0;        // SH_NODECOY=1: no static competing class
 static int g_ownProj = 0;        // SH_OWNPROJ=1: the first bullet is player-owned
 static int g_noOwner = 0;        // SH_NOOWNER=1: no boolean run at all (the 12-09 bug)
+static int g_noDesc = 0;         // SH_NODESC=1: no descriptor pointer (the version-1 shape)
 static int g_lateSpawn = 0;      // SH_LATESPAWN=1: announce ~150 ms AFTER creating the node
 static int g_announceTick = -1;  // frame tick at which to announce the pending spawn
 static SOCKET g_peerSock = INVALID_SOCKET;
@@ -321,6 +377,8 @@ static void InitFakeWorld(void)
         }
     }
 
+    if (!g_noDesc) FakeBuildDesc();
+
     for (i = 0; i < FAKE_MAXBULLETS; i++)
     {
         g_bullets[i].mt = (unsigned long long)(ULONG_PTR)&g_mtProjectile;
@@ -329,6 +387,11 @@ static void InitFakeWorld(void)
         g_bullets[i].y = -1000.0f;
         g_bullets[i].vx = 0.0f;
         g_bullets[i].vy = 0.0f;
+        g_bullets[i].damage = g_noDesc ? 0 : FAKE_BULLET_DAMAGE;
+        g_bullets[i].desc = g_noDesc ? NULL : (void*)&g_desc;
+        g_bullets[i].sizeX = g_noDesc ? 0.0f : (float)FAKE_BULLET_SIZE;
+        g_bullets[i].sizeY = g_bullets[i].sizeX;
+        g_bullets[i].objSize = g_bullets[i].sizeX;
         FakeSetOwner(&g_bullets[i],
                      g_noOwner ? 0 : (i == 0 && g_ownProj ? 0 : 1),
                      g_noOwner ? 0 : (i == 0 && g_ownProj ? 1 : 0));
@@ -886,6 +949,7 @@ int main(int argc, char** argv)
         // the probe is pointed at the world it must read.
         if (EnvFlag("SH_OWNPROJ")) g_ownProj = 1;
         if (EnvFlag("SH_NOOWNER")) g_noOwner = 1;
+        if (EnvFlag("SH_NODESC")) g_noDesc = 1;
         InitFakeWorld();
         g_worldMode = 1;
         SetEnvironmentVariableA("DRELAY_STATE_DISCOVER", "0");

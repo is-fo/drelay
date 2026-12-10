@@ -131,7 +131,7 @@ measurement, not a design gap:
 | managed input | what it changes | what it needs |
 |---|---|---|
 | `TrajectorySampler` samples `Projectile.GetPosition(desc, age+s·30, sin, cos)` | the nine curved/anchored families' paths | the `ProjDesc` pointer + a **direct call** to `GetPosition` (DIRECT-CALL.md's machinery), or a family classifier. Today the host uses the observed position + measured velocity, which is exact at t=0 and tangent-honest for the horizon |
-| `into.Radius` (`Desc.Size`), `into.Damage` (`Desc.Damage`) | the collision disc; the **escape gate** (`ProjectedUnavoidableDamage > health·LethalFraction`) | a node/desc field. With `Damage = 0` a memory-sourced threat set can never trigger `Escape` — the single most consequential gap |
+| `into.Radius` (`Desc.Size`), `into.Damage` (`Desc.Damage`) | the collision disc; the **escape gate** (`ProjectedUnavoidableDamage > health·LethalFraction`) | a node/desc field. With `Damage = 0` a memory-sourced threat set can never trigger `Escape` — the single most consequential gap. **DONE 2026-12-10:** `Projectile.Radius` and `Projectile.Damage` are read and published ([`HANDOFF-20261210-PROJDESC.md`](HANDOFF-20261210-PROJDESC.md)) |
 | `HitsPlayer`, `LocalSeedDerived` | the client's own exclusion of the player's shots (51.8 % of one old run's threats) | two booleans on the node; the `0x180`-byte dump is the input |
 | `Player.Radius`, `Player.Dead`, `World.IsSafeArea` | the disc, the dead/safe gates | player node offsets / a world flag; today radius is a config value, dead is `health == 0`, safe is false |
 | `RefreshGrid` (the client's collision grid) | rules 1/2/3: the dodge never chooses through a wall | the grid array + `Tilemap` offsets (`DungeonMap.cs` is the managed reader). Without it the solver's wall rules degrade away and the client's own collision stops the character |
@@ -220,7 +220,8 @@ fabricated `World+0x278 → scene+0x2D0 → input` chain).
 1. **`Damage` and `HitsPlayer`** (escrow: the escape gate and the self-shot filter). Both are
    node fields; the `0x180`-byte `bullet-first`/`bullet-peer` dumps already in runs 6-10 are the
    input to derive them, and run 10 gives a third sample. This is the highest-value remaining
-   sensor read.
+   sensor read. **DONE 2026-12-10** (the full `0x5a8` node, not `0x180`):
+   [`HANDOFF-20261210-PROJDESC.md`](HANDOFF-20261210-PROJDESC.md).
 2. **The collision grid** (walls). Without it the solver's rules 1/2/3 are inert and the client's
    own collision is the only wall handling — a dodge that grinds against a corner.
 3. **`GetPosition` families.** With `Projectile.GetPosition` called directly the host's

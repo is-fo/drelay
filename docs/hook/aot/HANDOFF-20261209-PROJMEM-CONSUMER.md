@@ -125,6 +125,8 @@ anchor rule without `ProjDesc`. Specifics that are decisions, not details:
   out of a burst it cannot outrun. The wire record still carries per-spawn `Damage`; joining a
   live bullet to its spawn (or reading the node's own damage field) is what restores the gate.
   This is the strongest argument for the probe-side ownership/damage read in §5.
+  **SUPERSEDED 2026-12-10:** the probe now reads `Projectile.Damage`, `Projectile.Radius` and
+  the ownership booleans; see [`HANDOFF-20261210-PROJDESC.md`](HANDOFF-20261210-PROJDESC.md).
 - Cull and cap reuse the host's own knobs (`--cull`, `--max-threats`), the nearest live
   position wins, and samples freeze past `--lifetime` like the wire model.
 
@@ -241,8 +243,11 @@ and remains the wire model.
    across a few ticks is the fix (the discovery scan already works that way).
 4. **Ownership.** Derive `HitsPlayer`/`LocalSeedDerived` from the `0x180`-byte node dump, then
    stop publishing the local player's own projectiles as threats.
+   **DONE 2026-12-10** (from the full `0x5a8` node): [`HANDOFF-20261210-PROJDESC.md`](HANDOFF-20261210-PROJDESC.md).
 5. **`ProjDesc`** (speed/lifetime/family): with live velocity it is a curvature improvement,
    not a correctness need. `--lifetime` is still the ring's 2.0 s assumption for live bullets.
+   **PARTLY DONE 2026-12-10:** `Desc.Size`/`Speed`/`Lifetime` are read and published (the disc
+   and the freeze horizon); the per-family `GetPosition` trajectory is still open.
 
 ## 6. Evidence
 

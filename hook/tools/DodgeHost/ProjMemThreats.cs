@@ -23,6 +23,26 @@
 // That is an over-approximation of danger, which is the safe direction, and it is stated here
 // rather than discovered in a run.
 //
+// THE DESCRIPTOR HALF (block version 2).  The record now carries what the wire cannot:
+//
+//   radius   `Projectile.Radius` -- `Desc.Size * 0.2 * Affix.ProjectileSize * QualitySize`
+//            (Projectile.cs:1864-1873).  This is the disc the client's own collision test
+//            adds to the player's, so it replaces `--bullet-radius`; it matters most for
+//            the big slow shots, which the old default under-sized.
+//   damage   `Projectile.Damage`, the rolled shot damage received with the spawn.  This is
+//            the value the solver's escape gate sums
+//            (`ProjectedUnavoidableDamage > health * LethalFraction`, DodgeSolver.cs:1493),
+//            so a memory-sourced threat set can now fire `Escape`.  With `Damage = 0` it
+//            never could, and a lethal wall of bullets read as an ordinary move.
+//   owner    `HitsPlayer`/`PlayerOwned`/`IsAbility`/`LocalSeedDerived`, the four booleans
+//            the client dispatches on: `Hit()` sends `HitsPlayer == false` to `HitEnemy()`
+//            and never to `HitCharacter()`, so `!HitsPlayer || LocalSeedDerived` is the
+//            client's own exclusion of the player's shots (TrajectorySampler.CannotHitPlayer).
+//            Unknown (version 1, or a probe that has not adopted the layout) keeps the
+//            conservative `HitsPlayer = true`.
+//   speed/lifetime  `Desc.Speed`/`Desc.Lifetime`, published only after the measured-speed
+//            cross-check; `lifetime` replaces the wire model's 2.0 s freeze horizon.
+//
 // A RECORD WITH NO MEASURED VELOCITY IS PUBLISHED AS A STATIONARY HAZARD.
 //
 // `vx/vy` are zero on a bullet's first walk (no previous position) and on a delta the walk
@@ -79,6 +99,17 @@ namespace Drelay.DodgeHost
         /// adapter's `CouldReach` admission test).</summary>
         public long Unreachable;
 
+        /// <summary>Records dropped because the client says they cannot hit the player
+        /// (`!HitsPlayer` or `LocalSeedDerived`): the player's own shots.  Only counted when
+        /// the descriptor read is available; a version-1 record is published as hostile.</summary>
+        public long OwnShot;
+
+        /// <summary>Records that carried a collision radius from the descriptor.</summary>
+        public long WithRadius;
+
+        /// <summary>Records that carried a damage from the descriptor.</summary>
+        public long WithDamage;
+
         /// <summary>Zone generations seen, i.e. World/layer changes plus the first adoption.</summary>
         public long ZoneChanges;
 
@@ -113,6 +144,9 @@ namespace Drelay.DodgeHost
             _candidates.Clear();
             _info.Clear();
             FrozenLast = 0;
+            OwnShot = 0;
+            WithRadius = 0;
+            WithDamage = 0;
 
             if (snap == null)
             {
@@ -147,6 +181,16 @@ namespace Drelay.DodgeHost
                 float dy = r.Y - py;
                 float d2 = (dx * dx) + (dy * dy);
                 if (d2 > cull2) { Culled++; continue; }
+                // THE CLIENT'S OWN EXCLUSION, when the descriptor read can speak: a shot
+                // with `HitsPlayer == false` or a locally-rolled seed never calls
+                // `HitCharacter()` on the local player, so it is not a threat at all.
+                if (r.OwnerKnown && (!r.HitsPlayer || r.LocalSeedDerived))
+                {
+                    OwnShot++;
+                    continue;
+                }
+                if (r.Radius > 0.0f) WithRadius++;
+                if (r.Damage > 0) WithDamage++;
                 _candidates.Add(new Candidate
                 {
                     X = r.X,
@@ -157,6 +201,12 @@ namespace Drelay.DodgeHost
                     Mt = r.Mt,
                     Index = i,
                     DistanceSquared = d2,
+                    Radius = r.Radius,
+                    Damage = r.Damage,
+                    Speed = r.Speed,
+                    Lifetime = r.Lifetime,
+                    HitsPlayer = r.OwnerKnown ? r.HitsPlayer : true,
+                    LocalSeedDerived = r.OwnerKnown && r.LocalSeedDerived,
                 });
             }
 
@@ -216,7 +266,11 @@ namespace Drelay.DodgeHost
             if (n > Trajectory.MaxSamples) n = Trajectory.MaxSamples;
             if (n < 1) n = 1;
             float stepSeconds = (float)(options.StepMs / 1000.0);
+            // The descriptor's own lifetime when the walk could read it; otherwise the
+            // wire model's `--lifetime` assumption.  A shorter true lifetime trims the
+            // tail; a longer one must not manufacture danger, so the option is the floor.
             float lifetime = (float)options.Lifetime;
+            if (c.Lifetime > 0.0f && c.Lifetime < lifetime) lifetime = c.Lifetime;
 
             float lastX = c.X;
             float lastY = c.Y;
@@ -251,8 +305,16 @@ namespace Drelay.DodgeHost
             into.StepMs = (float)options.StepMs;
             into.LiveX = c.X;
             into.LiveY = c.Y;
-            into.Radius = (float)options.BulletRadius;
-            into.Damage = 0.0f;              // not read: the node's damage is not on the walk yet
+            // THE DESCRIPTOR'S COLLISION DISC.  `Projectile.Radius` is what the client's
+            // own hit test adds to the player's, so when the walk could read it there is
+            // nothing to guess; `--bullet-radius` remains the version-1 fallback.
+            into.Radius = c.Radius > 0.0f ? c.Radius : (float)options.BulletRadius;
+            // THE ESCAPE GATE'S INPUT.  `DodgeSolver` sums `threat.Damage` over the
+            // unavoidable set and fires `Escape` only when the total exceeds
+            // `health * LethalFraction` (DodgeSolver.cs:1493, 4078).  With `Damage = 0`
+            // a memory-sourced threat set could never trigger it; the node carries the
+            // rolled damage, so now it can.
+            into.Damage = c.Damage;
             into.DamagePercent = 0.0f;
             into.ManaDamage = 0;
             // THE OLD SAMPLER'S LINEARITY GATE (`TrajectorySampler.FillSamples`'s last line,
@@ -262,8 +324,8 @@ namespace Drelay.DodgeHost
             // paint danger along a lane that does not exist.
             into.Projectable = moving
                 && LinearityGate.IsLinear(into.Xs, into.Ys, n, LinearityGate.DefaultTolerance);
-            into.HitsPlayer = true;          // see the class comment: the memory walk cannot say
-            into.LocalSeedDerived = false;
+            into.HitsPlayer = c.HitsPlayer;
+            into.LocalSeedDerived = c.LocalSeedDerived;
             into.Key = KeyOf(Zone, c.Serial, c.Index);
             into.StartTime = 0;
         }
@@ -305,6 +367,12 @@ namespace Drelay.DodgeHost
             public int Mt;
             public int Index;
             public float DistanceSquared;
+            public float Radius;
+            public int Damage;
+            public float Speed;
+            public float Lifetime;
+            public bool HitsPlayer;
+            public bool LocalSeedDerived;
         }
     }
 }

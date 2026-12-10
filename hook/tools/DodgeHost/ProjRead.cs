@@ -57,6 +57,14 @@ namespace Drelay.DodgeHost
                 Console.WriteLine(
                     "cost last {0}us max {1}us spawns {2} votes {3}",
                     s.CostUs, s.MaxCostUs, s.SpawnsSeen, s.Votes);
+                if (s.Version >= ProjMemBlock.VersionDescriptor)
+                {
+                    // The offsets the probe discovered and is reading (version 2).  A zero
+                    // here is "not adopted yet", and the probe's `projdesc` lines say why.
+                    Console.WriteLine(
+                        "descriptor hits 0x{0:X} desc 0x{1:X} damage 0x{2:X} size 0x{3:X}",
+                        s.HitsOff, s.DescOff, s.DamageOff, s.SizeOff);
+                }
 
                 if (s.Count == 0)
                 {
@@ -68,9 +76,17 @@ namespace Drelay.DodgeHost
                 for (int i = 0; i < s.Count; i++)
                 {
                     LiveProj r = s.Records[i];
-                    Console.WriteLine(
+                    string rec = string.Format(CultureInfo.InvariantCulture,
                         "rec {0} id 0x{1:X8} ({2}, {3}) vel ({4}, {5}) mt 0x{6:X8}",
                         i, (uint)r.Serial, F(r.X), F(r.Y), F(r.Vx), F(r.Vy), r.Mt);
+                    if (s.Version >= ProjMemBlock.VersionDescriptor)
+                    {
+                        rec += string.Format(CultureInfo.InvariantCulture,
+                            " radius {0} size {1} dmg {2} speed {3} life {4} owner 0x{5:X2}",
+                            F(r.Radius), F(r.Size), r.Damage, F(r.Speed), F(r.Lifetime),
+                            r.Owner);
+                    }
+                    Console.WriteLine(rec);
                 }
             }
             return 0;

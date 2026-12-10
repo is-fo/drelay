@@ -521,6 +521,16 @@ static long long g_pmCostMax = 0;
 static long long g_pmSpawnsSeen = 0;
 static long long g_pmVotes = 0;
 static int  g_pmFaults = 0;
+// The descriptor half's coverage counters (version 2): bullets whose record carries a
+// radius, and bullets whose record carries a damage.  Zero here with `count>0` means the
+// descriptor read did not fire, which is the one thing a live run must say out loud.
+static int  g_pmDescrRadius = 0;
+static int  g_pmDescrDamage = 0;
+// The discovered descriptor offsets (0 = not found yet).  Declared here because the
+// periodic snapshot reports them; the search itself lives with the walk.
+static int  g_pmHitsOff = 0;
+static int  g_pmDescSizeOff = 0;
+static int  g_pmDescSizeValid = 0;
 
 // ---------------------------------------------------------------------------
 //  QPC site table (same shape as the N1/Gate1 probes: the frame site is chosen,
@@ -1340,12 +1350,14 @@ static void Snapshot(double elapsed, double interval)
            (long)g_inputValid, (double)(g_shared ? g_shared->cmdScale : 0.0f));
     LogFmt("projmem state=%ld mt=0x%llx count=%d vel=%d nodes=%d layeroff=0x%x listoff=%d "
            "frames=%lld spawns=%lld votes=%lld costus=%lld maxus=%lld faults=%d zone=%d "
-           "pok=%d ppos=(%.2f,%.2f)\n",
+           "pok=%d ppos=(%.2f,%.2f) rad=%d dmg=%d desc=0x%x size=0x%x%s\n",
            (long)g_pmState, g_pmMt, g_pmCount, g_pmVelCount, g_pmNodeCount,
            (unsigned)g_pmLayerFound, g_pmListFound,
            g_pmFrames, g_pmSpawnsSeen, g_pmVotes,
            g_pmCostUs, g_pmCostMax, g_pmFaults, g_pmZone,
-           g_pmPlayerOk, (double)g_pmPlayerX, (double)g_pmPlayerY);
+           g_pmPlayerOk, (double)g_pmPlayerX, (double)g_pmPlayerY,
+           g_pmDescrRadius, g_pmDescrDamage, g_pmHitsOff, g_pmDescSizeOff,
+           g_pmDescSizeValid ? " ok" : "");
 
     // top packet ids, so the log says what the client is actually seeing
     {
@@ -1545,18 +1557,30 @@ static int ReadField(unsigned long long addr, void* out, unsigned int n)
 // ===========================================================================
 #define PM_NAME    "drelayProjMem"
 #define PM_MAGIC   0x4D525044u          // "DRPM"
-#define PM_VERSION 1u
+// VERSION 2 adds the descriptor half: collision radius, damage, and (when the
+// cluster validates) speed/lifetime.  Version 1 records were 24 bytes and carried
+// only position, measured velocity, MethodTable and serial; a version-1 reader
+// still works against a version-1 producer, and the host reads both (ProbeMemory.cs).
+#define PM_VERSION 2u
 #define PM_MAX_REC   512
 #define PM_MAX_NODES 3072
 #define PM_HASH      8192
 #define PM_HASH_PROBE 16
+#define PM_NODE_MAX_BYTES 0x1000
 
 typedef struct
 {
-    float x, y;      // live position (Node.Position)
-    float vx, vy;    // measured velocity, from the previous frame's position
-    int   mt;        // MethodTable, mark bits masked (diagnostic)
-    int   flags;     // reserved
+    float x, y;        // live position (Node.Position)
+    float vx, vy;      // measured velocity, from the previous frame's position
+    float radius;      // collision disc (Desc.Size); 0 = unknown
+    float speed;       // Desc.Speed, world units/s; 0 = unknown
+    float lifetime;    // Desc.Lifetime, seconds; 0 = unknown
+    int   damage;      // Projectile.Damage -- the rolled shot damage; 0 = unknown
+    int   mt;          // MethodTable, mark bits masked (diagnostic)
+    int   serial;      // the node's `+0xD0` serial (the version-1 `flags`)
+    unsigned int owner;// bit0 HitsPlayer, bit1 PlayerOwned, bit2 IsAbility,
+                       // bit3 LocalSeedDerived, bit4 descriptor read valid
+    float size;        // Desc.Size (the sprite extent; radius = 0.2 * size)
 } PmRec;
 
 typedef struct
@@ -1597,14 +1621,41 @@ typedef struct
     // of 7 570 frames). A failed object read publishes (0,0), so the flag is what keeps a
     // host from believing the player teleported to the origin.
     volatile int   playerOK;           // 108: 1 = the object read above succeeded this walk
-    unsigned int pad2[4];              // 112..128
+    // The descriptor half (version 2).  These four are the NODE / ProjDesc offsets the
+    // walk is reading, so a run reports the layout it actually found:
+    //   hitsOff   +0 = not adopted; else the node offset of `Projectile.HitsPlayer`,
+    //             the first of the four ownership booleans (Desc pointer = hitsOff - 8,
+    //             `Projectile.Damage` = hitsOff - 40, from the declaration order).
+    //   descOff   the node offset of the `ProjDesc*` itself (hitsOff - 8).
+    //   damageOff the node offset of the `int Damage` (hitsOff - 40).
+    //   sizeOff   the ProjDesc offset of the `double Size`; Speed = sizeOff + 104 and
+    //             Lifetime = sizeOff - 96 from the 5.8.2 declaration order.
+    volatile int   hitsOff;            // 112
+    volatile int   descOff;            // 116
+    volatile int   damageOff;          // 120
+    volatile int   sizeOff;            // 124
     PmRec rec[PM_MAX_REC];
 } PmShared;
 
-static_assert(sizeof(PmRec) == 24, "PmRec is read by the host");
+static_assert(sizeof(PmRec) == 48, "PmRec is read by the host (record stride)");
 static_assert(offsetof(PmShared, rec) == 128, "PmShared header is 128 bytes");
 static_assert(offsetof(PmShared, zone) == 104, "zone is read by the dodge host at 104");
 static_assert(offsetof(PmShared, playerOK) == 108, "playerOK is read by the dodge host at 108");
+static_assert(offsetof(PmShared, hitsOff) == 112, "hitsOff is read by the dodge host at 112");
+static_assert(offsetof(PmShared, sizeOff) == 124, "sizeOff is read by the dodge host at 124");
+
+// Node-relative deltas from the ownership run (see "Projectile descriptor read" below).
+#define PM_HITS_TO_DESC     (-8)
+#define PM_HITS_TO_DAMAGE   (-40)
+#define PM_HITS_TO_LOCALSEED (-36)
+// Descriptor-relative deltas from `Size` (5.8.2 declaration order, ProjDesc.cs).
+#define PM_SIZE_TO_SPEED     104
+#define PM_SIZE_TO_LIFETIME  (-96)
+// `Projectile.UpdateRadius` is `Radius = (float)Desc.Size * <0.2> * Affix.ProjectileSize
+// * QualitySize` (Projectile.cs:1864-1873); the 0.2 is the float constant-pool entry the
+// call site uses, not the double entry the resolved decomp prints.  The walk publishes
+// both `size` and `radius` so a build with a different factor is visible in one run.
+#define PM_DEFAULT_RADIUS_K  0.2f
 
 static PmShared* g_pm = NULL;
 static HANDLE     g_pmMap = NULL;
@@ -1902,7 +1953,7 @@ static void PmPrevInsert(unsigned long long p, float x, float y)
 
 static void PmDumpObject(const char* tag, unsigned long long node, int bytes)
 {
-    unsigned char buf[0x180];
+    static unsigned char buf[0x800];
     char hex[3 * 32 + 8];
     int off;
     if (bytes > (int)sizeof buf) bytes = (int)sizeof buf;
@@ -1913,6 +1964,21 @@ static void PmDumpObject(const char* tag, unsigned long long node, int bytes)
     }
     LogFmt("objdump %s node=0x%llx bytes=%d posxoff=0x%llx\n",
            tag, node, bytes, (unsigned long long)g_posXOff);
+    for (off = 0; off + 32 <= bytes; off += 32)
+    {
+        Hex(hex, sizeof hex, buf + off, 32);
+        LogFmt("  +%03x %s\n", off, hex);
+    }
+}
+
+// Dump a buffer that was already read under SEH (a descriptor, typically), without a
+// second pointer chase.
+static void PmDumpBuffer(const char* tag, unsigned long long ptr, const unsigned char* buf,
+                         int bytes)
+{
+    char hex[3 * 32 + 8];
+    int off;
+    LogFmt("objdump %s ptr=0x%llx bytes=%d\n", tag, ptr, bytes);
     for (off = 0; off + 32 <= bytes; off += 32)
     {
         Hex(hex, sizeof hex, buf + off, 32);
@@ -2557,6 +2623,10 @@ static void PmPublish(float playerX, float playerY, int playerOk)
     g_pm->playerX = playerX;
     g_pm->playerY = playerY;
     g_pm->playerOK = playerOk;
+    g_pm->hitsOff = g_pmHitsOff;
+    g_pm->descOff = g_pmHitsOff ? g_pmHitsOff + PM_HITS_TO_DESC : 0;
+    g_pm->damageOff = g_pmHitsOff ? g_pmHitsOff + PM_HITS_TO_DAMAGE : 0;
+    g_pm->sizeOff = g_pmDescSizeOff;
     for (i = 0; i < g_pmCount; i++) g_pm->rec[i] = g_pmRecs[i];
     InterlockedIncrement64(&g_pm->seq);
 }
@@ -2571,6 +2641,417 @@ static int PmReadPlayerPos(float* px, float* py)
     if (!ReadField(world + g_playerOff, &player, 8)) return 0;
     if (player == 0) return 0;
     return PmReadPos(player, px, py);
+}
+
+// ---------------------------------------------------------------------------
+//  Projectile descriptor read: collision disc, damage, speed, lifetime.
+//
+//  WHY THIS EXISTS.  The decision path needs the bullet's COLLISION DISC and its
+//  DAMAGE.  Both are in the live object: `Projectile.UpdateRadius` writes `Radius`
+//  from `Desc.Size` (Projectile.cs:1864), and the rolled shot damage the client
+//  received with the spawn is stored on the node as `Projectile.Damage`
+//  (Projectile.cs:113, set in `ProcessProjectileData`).  The descriptor also holds
+//  `Size`, `Speed` and `Lifetime`; `Speed`/`Lifetime` are what the host can use for
+//  its freeze horizon instead of the wire model's 2.0 s assumption.
+//
+//  HOW THE OFFSETS ARE FOUND, NOT GUESSED.  The DECLARATION ORDER is known from the
+//  5.8.2 decompilation, but the node's absolute offsets are not: the base classes
+//  moved between builds (`Node.Position` is measured at +0x148, which the 5.8.2
+//  layout arithmetic does not reproduce).  So the walk anchors on the one run that
+//  is self-validating: `HitsPlayer`, `lockRotation`, `PlayerOwned`, `IsAbility` are
+//  four CONSECUTIVE boolean bytes (Projectile.cs:131-137), and the client's
+//  invariant is that `HitsPlayer` and `PlayerOwned` are never both true -- exactly
+//  one of them is.  A byte run with all four in {0,1} and `b0 + b2 == 1`, preceded by
+//  a sane object pointer 8 bytes earlier (`Desc`) and a plausible `int Damage`
+//  40 bytes earlier, is that run.  The WIRE then validates it: the candidate's
+//  damage must equal the damage of the young spawn announcement the node
+//  materialised at.  From the anchor the rest is the declaration order:
+//
+//      Desc        = hitsOff - 8     (an 8-byte aligned pointer)
+//      Damage      = hitsOff - 40
+//      LocalSeed   = hitsOff - 36
+//      Affix       = hitsOff + 24    (not read)
+//      ProjDesc.Size     = discovered (see below)
+//      ProjDesc.Speed    = Size + 104
+//      ProjDesc.Lifetime = Size - 96
+//
+//  THE SIZE FIELD.  `GameObject.SetSize` copies the value into `Size.X`, `Size.Y` and
+//  `ObjSize` (GameObject.cs:1610/1627), so the descriptor's `Size` is the double whose
+//  (float) value appears at least twice among the node's floats.  That match is
+//  checked across bullets, and the derived `Speed` is then compared with the bullet's
+//  MEASURED velocity -- a wrong Size offset cannot survive that test, which is why
+//  `speed`/`lifetime` are only published once the cluster has passed it.
+// ---------------------------------------------------------------------------
+
+// Node-relative deltas from the ownership run (see the block comment).
+#define PM_DESC_SCAN_MAX   0x1000
+#define PM_DESC_SCANS_MAX  400        /* walks that may run the (cheap) search */
+#define PM_DESC_BUL_LIMIT  4          /* bullets examined per walk while searching */
+#define PM_DESC_CACHE      16
+
+typedef struct
+{
+    unsigned long long ptr;
+    float size;
+    float speed;
+    float lifetime;
+    int   ok;
+} PmDescEntry;
+
+static int  g_pmDescOwnerValid = 0;   // the ownership bytes were read at least once
+static float g_pmRadiusK = PM_DEFAULT_RADIUS_K;  // Size -> Radius factor (config)
+static long long g_pmDescScans = 0;
+static long long g_pmDescAdopted = 0;
+static long long g_pmDescLogs = 0;
+static long long g_pmDescSamples = 0;
+static int  g_pmHitsVotes[PM_DESC_SCAN_MAX / 8];
+static int  g_pmSizeVotes[PM_DESC_SCAN_MAX / 8];
+static int  g_pmSizeSeen = 0;
+static PmDescEntry g_pmDescCache[PM_DESC_CACHE];
+static int  g_pmDescCacheUsed = 0;
+static unsigned char g_pmNodeBuf[PM_NODE_MAX_BYTES];
+static unsigned char g_pmDescBuf[PM_NODE_MAX_BYTES];
+static int  g_pmNodeBytes = 0;        // the learned class's base size, capped
+
+// The learned class's object size, from its MethodTable (`u32 flags, u32 baseSize`).
+static int PmNodeBytes(void)
+{
+    unsigned int bs = 0;
+    if (g_pmNodeBytes > 0) return g_pmNodeBytes;
+    if (!g_pmMt) return 0;
+    if (!ReadU32((unsigned long long)g_pmMt + 4, &bs)) return 0;
+    if (bs < 0x100u) return 0;
+    if (bs > PM_NODE_MAX_BYTES) bs = PM_NODE_MAX_BYTES;
+    g_pmNodeBytes = (int)bs;
+    return g_pmNodeBytes;
+}
+
+static int PmI32At(const unsigned char* buf, int off)
+{
+    int v = 0;
+    memcpy(&v, buf + off, 4);
+    return v;
+}
+
+static unsigned long long PmU64At(const unsigned char* buf, int off)
+{
+    unsigned long long v = 0;
+    memcpy(&v, buf + off, 8);
+    return v;
+}
+
+static double PmF64At(const unsigned char* buf, int off)
+{
+    double v = 0.0;
+    memcpy(&v, buf + off, 8);
+    return v;
+}
+
+// The descriptor's Size/Speed/Lifetime, read once per descriptor and cached.  A
+// descriptor is immutable while the client runs, so this is one read per weapon, not
+// one per bullet per walk.  `speedOk` says whether this read passed the measured-speed
+// cross-check (the caller knows the bullet's velocity; `-1` means "not measured").
+static PmDescEntry* PmDescFor(unsigned long long desc, int sizeOff)
+{
+    int i;
+    unsigned long long mt = 0;
+    unsigned int bs = 0;
+    PmDescEntry* e = NULL;
+    double size = 0.0;
+    double speed = 0.0;
+    double life = 0.0;
+
+    for (i = 0; i < g_pmDescCacheUsed; i++)
+    {
+        if (g_pmDescCache[i].ptr == desc) return &g_pmDescCache[i];
+    }
+    if (!PmObjectMt(desc, &mt)) return NULL;
+    if (!ReadU32(mt + 4, &bs)) return NULL;
+    if (bs < 0x40u || bs > PM_NODE_MAX_BYTES) return NULL;
+    if (!ReadField(desc, g_pmDescBuf, bs)) return NULL;
+    if (sizeOff <= 0 || sizeOff + 8 > (int)bs) return NULL;
+    if (sizeOff + PM_SIZE_TO_SPEED + 8 > (int)bs) return NULL;
+    if (sizeOff + PM_SIZE_TO_LIFETIME < 8) return NULL;
+    size = PmF64At(g_pmDescBuf, sizeOff);
+    speed = PmF64At(g_pmDescBuf, sizeOff + PM_SIZE_TO_SPEED);
+    life = PmF64At(g_pmDescBuf, sizeOff + PM_SIZE_TO_LIFETIME);
+    if (!(size > 0.0 && size < 64.0)) return NULL;
+    if (!(speed >= 0.0 && speed < 512.0)) return NULL;
+    if (!(life > 0.0 && life < 600.0)) return NULL;
+
+    if (g_pmDescCacheUsed >= PM_DESC_CACHE)
+    {
+        // Replace the oldest slot: a zone with many weapons must not stop learning.
+        for (i = 1; i < PM_DESC_CACHE; i++) g_pmDescCache[i - 1] = g_pmDescCache[i];
+        g_pmDescCacheUsed = PM_DESC_CACHE - 1;
+    }
+    e = &g_pmDescCache[g_pmDescCacheUsed++];
+    e->ptr = desc;
+    e->size = (float)size;
+    e->speed = (float)speed;
+    e->lifetime = (float)life;
+    e->ok = 1;
+    return e;
+}
+
+// The best `Size` candidate in one descriptor: the double whose (float) value appears at
+// least twice in the node (Size.X, Size.Y and ObjSize are all copies of it).  Returns the
+// descriptor offset, or 0.
+static int PmSizeFind(unsigned long long desc, const unsigned char* node, int nodeBytes,
+                      int* copiesOut)
+{
+    int off;
+    int bestOff = 0;
+    int bestCopies = 0;
+    int i;
+    unsigned long long mt = 0;
+    unsigned int bs = 0;
+
+    if (!PmObjectMt(desc, &mt)) return 0;
+    if (!ReadU32(mt + 4, &bs)) return 0;
+    if (bs < 0x40u || bs > PM_NODE_MAX_BYTES) return 0;
+    if (!ReadField(desc, g_pmDescBuf, bs)) return 0;
+
+    for (off = 8; off + 8 <= (int)bs; off += 8)
+    {
+        double d = PmF64At(g_pmDescBuf, off);
+        float f;
+        int copies = 0;
+        if (!(d > 0.02 && d < 64.0)) continue;
+        f = (float)d;
+        if (!(f > 0.02f && f < 64.0f)) continue;
+        for (i = 8; i + 4 <= nodeBytes; i += 4)
+        {
+            float nv;
+            memcpy(&nv, node + i, 4);
+            if (nv == f) copies++;
+        }
+        // Two copies is the SetSize signature (Size.X/Size.Y/ObjSize); a single copy is
+        // a position or an angle that happens to coincide with the value.
+        if (copies >= 2 && copies > bestCopies)
+        {
+            bestCopies = copies;
+            bestOff = off;
+        }
+    }
+    if (copiesOut) *copiesOut = bestCopies;
+    return bestOff;
+}
+
+// One bullet's contribution to the search, or the steady-state record fill.
+// Returns 1 when the record was filled from a validated descriptor.
+static int PmDescFill(unsigned long long node, float x, float y, float vx, float vy,
+                      const ProjRec* spawns, int spawnCount, unsigned long long nowQpc,
+                      int isNew, PmRec* rec)
+{
+    int nodeBytes;
+    int i;
+    unsigned long long desc = 0;
+    int damage = 0;
+    unsigned int ownerBits = 0;
+
+    nodeBytes = PmNodeBytes();
+    if (nodeBytes <= 0) return 0;
+
+    if (g_pmHitsOff == 0)
+    {
+        int h;
+        int bestH = 0;
+        int bestScore = 0;
+        int bestDamage = 0;
+        int spawnedDamage = -1;
+        float spawnDist = 1.0e9f;
+        int match = 0;
+
+        if (!isNew || spawnCount <= 0) return 0;
+        if (g_pmDescScans >= PM_DESC_SCANS_MAX) return 0;
+
+        // The young announcement this node materialised at is what validates a damage
+        // candidate: compare against the same tolerance the vote gate uses.
+        for (i = 0; i < spawnCount; i++)
+        {
+            double age = (double)(nowQpc - spawns[i].qpc) / g_qpf;
+            float dx;
+            float dy;
+            float d;
+            if (age < 0.0 || age >= 0.35) continue;
+            dx = x - spawns[i].x;
+            dy = y - spawns[i].y;
+            d = (float)sqrt((double)(dx * dx + dy * dy));
+            if (d <= 1.5f + 8.0f * (float)age && d < spawnDist)
+            {
+                spawnDist = d;
+                spawnedDamage = spawns[i].damage;
+            }
+        }
+        if (spawnedDamage < 0) return 0;
+        if (!ReadField(node, g_pmNodeBuf, (unsigned int)nodeBytes)) return 0;
+        g_pmDescScans++;
+
+        for (h = 48; h + 4 <= nodeBytes; h += 8)
+        {
+            unsigned char b0 = g_pmNodeBuf[h];
+            unsigned char b1 = g_pmNodeBuf[h + 1];
+            unsigned char b2 = g_pmNodeBuf[h + 2];
+            unsigned char b3 = g_pmNodeBuf[h + 3];
+            unsigned long long cand;
+            int candDamage;
+            int score = 0;
+
+            if (b0 > 1 || b1 > 1 || b2 > 1 || b3 > 1) continue;
+            // THE INVARIANT: a projectile hits the player XOR is player-owned.  A run of
+            // zeros (the 2026-12-09 zero-filled-offset bug) fails this on purpose.
+            if ((int)b0 + (int)b2 != 1) continue;
+            cand = PmU64At(g_pmNodeBuf, h + PM_HITS_TO_DESC);
+            if (cand == node) continue;
+            if (!PmObjectMt(cand, NULL)) continue;
+            candDamage = PmI32At(g_pmNodeBuf, h + PM_HITS_TO_DAMAGE);
+            if (candDamage <= 0 || candDamage > 65535) continue;
+            score = 1;
+            if (candDamage == spawnedDamage) score += 4;
+            if (score > bestScore)
+            {
+                bestScore = score;
+                bestH = h;
+                bestDamage = candDamage;
+            }
+        }
+        if (bestH == 0 || bestScore < 5) return 0;   // must agree with the wire damage
+        match = bestH / 8;
+        if (match >= 0 && match < (int)(sizeof g_pmHitsVotes / sizeof g_pmHitsVotes[0]))
+        {
+            g_pmHitsVotes[match]++;
+        }
+        if (g_pmHitsVotes[match] < 2) return 0;
+
+        g_pmHitsOff = bestH;
+        g_pmDescAdopted++;
+        LogFmt("projdesc adopted hits=+0x%x desc=+0x%x damage=+0x%x (wire damage=%d "
+               "dist=%.2f node=0x%llx)\n",
+               bestH, bestH + PM_HITS_TO_DESC, bestH + PM_HITS_TO_DAMAGE, bestDamage,
+               (double)spawnDist, node);
+        return 0;
+    }
+
+    // The anchor is known: one guarded read covers `Damage` .. `IsAbility` (44 bytes,
+    // from hitsOff-40 to hitsOff+3), which is the whole cluster this walk reads.
+    if (!ReadField(node + g_pmHitsOff + PM_HITS_TO_DAMAGE, g_pmNodeBuf, 44)) return 0;
+    // Buffer offsets: 0 Damage, 4 LocalSeedDerived, 32 Desc, 40 HitsPlayer,
+    // 41 lockRotation, 42 PlayerOwned, 43 IsAbility.
+    desc = PmU64At(g_pmNodeBuf, 32);
+    damage = PmI32At(g_pmNodeBuf, 0);
+    if (damage < 0 || damage > 65535) damage = 0;
+    {
+        unsigned char ls = g_pmNodeBuf[4];
+        unsigned char h0 = g_pmNodeBuf[40];
+        unsigned char l0 = g_pmNodeBuf[41];
+        unsigned char p0 = g_pmNodeBuf[42];
+        unsigned char a0 = g_pmNodeBuf[43];
+        if (h0 <= 1 && l0 <= 1 && p0 <= 1 && a0 <= 1 && ls <= 1)
+        {
+            g_pmDescOwnerValid = 1;
+            if (h0) ownerBits |= 1u;   // HitsPlayer
+            if (p0) ownerBits |= 2u;   // PlayerOwned
+            if (a0) ownerBits |= 4u;   // IsAbility
+            if (ls) ownerBits |= 8u;   // LocalSeedDerived
+        }
+    }
+    rec->owner = ownerBits;
+    if (damage > 0) rec->damage = damage;
+
+    // Size discovery: up to a few bullets per walk, each descriptor voted once.
+    if (g_pmDescSizeOff == 0 && g_pmDescScans < PM_DESC_SCANS_MAX)
+    {
+        int copies = 0;
+        int off;
+        int slot;
+        if (g_pmDescSamples < PM_DESC_BUL_LIMIT && desc != 0)
+        {
+            g_pmDescSamples++;
+            g_pmDescScans++;
+            off = PmSizeFind(desc, g_pmNodeBuf, nodeBytes, &copies);
+            if (off > 0)
+            {
+                slot = off / 8;
+                if (slot >= 0 && slot < (int)(sizeof g_pmSizeVotes / sizeof g_pmSizeVotes[0]))
+                {
+                    g_pmSizeVotes[slot] += copies;
+                }
+                g_pmSizeSeen++;
+            }
+        }
+        if (g_pmSizeSeen >= 2 || g_pmDescScans >= PM_DESC_SCANS_MAX)
+        {
+            int bestSlot = -1;
+            int bestVotes = 0;
+            for (slot = 0; slot < (int)(sizeof g_pmSizeVotes / sizeof g_pmSizeVotes[0]); slot++)
+            {
+                if (g_pmSizeVotes[slot] > bestVotes)
+                {
+                    bestVotes = g_pmSizeVotes[slot];
+                    bestSlot = slot;
+                }
+            }
+            if (bestSlot > 0 && bestVotes >= 2)
+            {
+                g_pmDescSizeOff = bestSlot * 8;
+                LogFmt("projdesc size=+0x%x (%d node copies, %d bullets, %lld walks)\n",
+                       g_pmDescSizeOff, bestVotes, g_pmSizeSeen, g_pmDescScans);
+            }
+        }
+    }
+
+    if (g_pmDescSizeOff == 0 || desc == 0) return 0;
+
+    {
+        PmDescEntry* e = PmDescFor(desc, g_pmDescSizeOff);
+        float measured = 0.0f;
+        if (!e) return 0;
+        if (vx != 0.0f || vy != 0.0f)
+        {
+            measured = (float)sqrt((double)(vx * vx + vy * vy));
+        }
+        if (!g_pmDescSizeValid)
+        {
+            // THE SPEED TEST.  A wrong Size offset makes Speed (Size + 104) something
+            // else; a right one makes it the bullet's own speed.  One agreeing bullet is
+            // enough to publish, but the value is only trusted once it agrees: this is
+            // what stops a coincidence from becoming the collision disc.
+            if (measured > 1.0f && e->speed > 0.5f)
+            {
+                float ratio = e->speed / measured;
+                if (ratio > 0.75f && ratio < 1.25f)
+                {
+                    g_pmDescSizeValid = 1;
+                    LogFmt("projdesc cluster ok size=%.3f speed=%.2f lifetime=%.2f "
+                           "measured=%.2f desc=0x%llx\n",
+                           (double)e->size, (double)e->speed, (double)e->lifetime,
+                           (double)measured, desc);
+                    if (g_pmDump) PmDumpBuffer("bullet-desc", desc, g_pmDescBuf, 0x180);
+                }
+                else if (g_pmDescLogs < 8)
+                {
+                    g_pmDescLogs++;
+                    LogFmt("projdesc speed mismatch size=%.3f speed=%.2f measured=%.2f "
+                           "sizeoff=+0x%x desc=0x%llx\n",
+                           (double)e->size, (double)e->speed, (double)measured,
+                           g_pmDescSizeOff, desc);
+                }
+            }
+        }
+        if (e->size > 0.0f)
+        {
+            rec->size = e->size;
+            rec->radius = e->size * g_pmRadiusK;
+        }
+        if (g_pmDescSizeValid)
+        {
+            rec->speed = e->speed;
+            rec->lifetime = e->lifetime;
+            rec->owner |= 16u;          // descriptor read valid
+        }
+    }
+    return 1;
 }
 
 // A vote used to require "the node is new in THIS walk AND a young spawn record
@@ -2909,6 +3390,8 @@ static void PmWalk(unsigned long long nowQpc)
     if (count > PM_MAX_NODES) count = PM_MAX_NODES;
     g_pmVelCount = 0;
     g_pmVelMax = 0.0f;
+    g_pmDescrRadius = 0;
+    g_pmDescrDamage = 0;
 
     // A zone change that does NOT replace the World (runs 6 and 10: same pointer,
     // 672 -> 347 nodes, and 767 -> 371) is invisible in the World pointer, but the
@@ -2942,8 +3425,13 @@ static void PmWalk(unsigned long long nowQpc)
 
     if (learning)
     {
-        spawnCount = PmRecentSpawns(nowQpc, spawns, 8);
         g_pmLearningFrames++;
+    }
+    // The descriptor search needs the spawn ring too (its damage is the validation), so
+    // it is read while the layer search or the descriptor search is still open.
+    if (learning || g_pmHitsOff == 0 || g_pmDescSizeOff == 0)
+    {
+        spawnCount = PmRecentSpawns(nowQpc, spawns, 8);
     }
     g_pmSpawnsSeen += spawnCount;
     g_pmGateSpawns += spawnCount;
@@ -3070,7 +3558,13 @@ static void PmWalk(unsigned long long nowQpc)
                 g_pmRecs[bullets].vx = vx;
                 g_pmRecs[bullets].vy = vy;
                 g_pmRecs[bullets].mt = (int)(mt & 0xFFFFFFFFull);
-                // Read inside the SEH block: the node is live right now.  `flags`
+                g_pmRecs[bullets].radius = 0.0f;
+                g_pmRecs[bullets].speed = 0.0f;
+                g_pmRecs[bullets].lifetime = 0.0f;
+                g_pmRecs[bullets].damage = 0;
+                g_pmRecs[bullets].owner = 0;
+                g_pmRecs[bullets].size = 0.0f;
+                // Read inside the SEH block: the node is live right now.  `serial`
                 // carries the zone-scoped object serial the consumer keys on; the
                 // `+0x15C` value stays as the refuted tripwire.
                 {
@@ -3078,12 +3572,22 @@ static void PmWalk(unsigned long long nowQpc)
                     unsigned int id = 0;
                     if (!ReadU32(node + g_pmSerialOff, &ser)) ser = 0;
                     if (!ReadU32(node + g_pmIdOff, &id)) id = 0;
-                    g_pmRecs[bullets].flags = (int)ser;
+                    g_pmRecs[bullets].serial = (int)ser;
                     if (bullets < 8)
                     {
                         g_pmBulletSer[bullets] = ser;
                         g_pmBulletId[bullets] = id;
                     }
+                }
+                // The descriptor half: collision disc (`Desc.Size`), the node's rolled
+                // `Damage`, and the ownership booleans.  The offsets are discovered by
+                // the first bullets that also match a wire spawn (PmDescFill), then
+                // cached; a run that never sees a spawn announces it in the log.
+                if (PmDescFill(node, x, y, vx, vy, spawns, spawnCount, nowQpc, isNew,
+                               &g_pmRecs[bullets]))
+                {
+                    if (g_pmRecs[bullets].radius > 0.0f) g_pmDescrRadius++;
+                    if (g_pmRecs[bullets].damage > 0) g_pmDescrDamage++;
                 }
                 // The first bullet of the zone is also the node of the identity
                 // dump pair (first and +20 walks), which is how the next live run
@@ -3094,12 +3598,12 @@ static void PmWalk(unsigned long long nowQpc)
                 {
                     g_pmDumpFirstNode = node;
                     g_pmDumpFirstFrame = g_pmFrames;
-                    PmDumpObject("bullet-first", node, 0x180);
+                    PmDumpObject("bullet-first", node, 0x5A8);
                 }
                 else if (g_pmDump && !g_pmDumpPeerDone && node != g_pmDumpFirstNode)
                 {
                     g_pmDumpPeerDone = 1;
-                    PmDumpObject("bullet-peer", node, 0x180);
+                    PmDumpObject("bullet-peer", node, 0x5A8);
                 }
                 bullets++;
             }
@@ -5456,6 +5960,27 @@ static void Start(void)
     g_pmMax           = (int)CfgU64(ini, "projmax", "DRELAY_STATE_PROJMAX", PM_MAX_REC);
     g_pmStride        = CfgU64(ini, "projstride", "DRELAY_STATE_PROJSTRIDE", 1);
     g_pmDump          = (int)CfgU64(ini, "projdump", "DRELAY_STATE_PROJDUMP", 0);
+    // The descriptor half's offsets are DISCOVERED from the ownership run and validated
+    // by the wire's damage; both can be pinned once a run has reported them, so a later
+    // run reads them in its first armed frame (`projhits` = node offset of HitsPlayer,
+    // `projdescsize` = ProjDesc offset of Size).
+    g_pmHitsOff       = (int)CfgU64(ini, "projhits", "DRELAY_STATE_PROJHITS", 0);
+    g_pmDescSizeOff   = (int)CfgU64(ini, "projdescsize", "DRELAY_STATE_PROJDESCSIZE", 0);
+    if (g_pmHitsOff < 48 || g_pmHitsOff > PM_DESC_SCAN_MAX) g_pmHitsOff = 0;
+    if (g_pmDescSizeOff < 8 || g_pmDescSizeOff > PM_DESC_SCAN_MAX) g_pmDescSizeOff = 0;
+    if (g_pmHitsOff)
+    {
+        LogFmt("projdesc: pinned hits=+0x%x desc=+0x%x damage=+0x%x (size=+0x%x%s)\n",
+               g_pmHitsOff, g_pmHitsOff + PM_HITS_TO_DESC, g_pmHitsOff + PM_HITS_TO_DAMAGE,
+               g_pmDescSizeOff, g_pmDescSizeValid ? " trusted" : "");
+    }
+    // The Size -> collision-radius factor, 0.2 in `Projectile.UpdateRadius` on this
+    // build.  A run reports `size` AND `radius`, so a different build is one log read away.
+    {
+        double k = CfgDouble(ini, "projradiusk", "DRELAY_STATE_PROJRADIUSK",
+                             (double)g_pmRadiusK);
+        if (k > 0.01 && k < 4.0) g_pmRadiusK = (float)k;
+    }
     if (g_pmListOff == 0xFFFFFFFFll) g_pmListOff = -1;
     if (g_pmMax <= 0 || g_pmMax > PM_MAX_REC) g_pmMax = PM_MAX_REC;
     if (g_pmStride < 1) g_pmStride = 1;

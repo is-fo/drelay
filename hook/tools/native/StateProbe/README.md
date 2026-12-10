@@ -247,6 +247,30 @@ delta is treated as unknown rather than claimed as speed). The same summary is m
 `drelayState` at `projState` 284, `projCount` 288, `projMt` 292, `projNodes` 296,
 `projLayerOff` 300, `projListOff` 304, `projZone` 308, `projCostUs` 312.
 
+**Version 2 adds the descriptor half.** The header's last four ints (112/116/120/124) are the
+offsets the walk found — `hitsOff` (`Projectile.HitsPlayer`), `descOff` (`Projectile.Desc`),
+`damageOff` (`Projectile.Damage`), `sizeOff` (`ProjDesc.Size`) — and records grow to
+**48 bytes**: `x, y, vx, vy` (16), `radius` 16, `speed` 20, `lifetime` 24, `damage` 28,
+`mt` 32, `serial` 36, `owner` 40, `size` 44.  `radius` is `Desc.Size * 0.2` (the client's own
+`Projectile.UpdateRadius`), `damage` is the node's rolled damage, `owner` carries
+HitsPlayer/PlayerOwned/IsAbility/LocalSeedDerived plus a "descriptor valid" bit, and
+`speed`/`lifetime` are published only after the derived Speed matched the measured velocity.
+A version-1 reader still works against a version-2 producer only if it uses the version to
+pick the stride — `ProbeMemory.cs` does.
+
+**How the descriptor offsets are found, not guessed.** The four ownership booleans are four
+consecutive bytes with the invariant `HitsPlayer XOR PlayerOwned` (never both). A byte run with
+all four in {0,1} and that XOR, preceded by a sane object pointer 8 bytes earlier and a
+plausible `int` 40 bytes earlier, is the anchor — and it is accepted only when that int equals
+the damage of the young spawn announcement the node materialised at (`projdesc adopted ...`).
+`ProjDesc.Size` is then the descriptor's double whose (float) value appears at least twice in
+the node (`SetSize` writes Size.X/Size.Y/ObjSize), and the cluster is trusted once
+`Size + 104` (Speed) matches the bullet's measured velocity (`projdesc cluster ok ...`).
+Both offsets can be pinned with `projhits` / `projdescsize`, and `projradiusk` overrides the
+0.2 Size→radius factor. A run with no descriptor leaves `rad=0 dmg=0 desc=0x0`, which is the
+honest "the read did not fire"; the `objdump bullet-first` block (now the full `0x5a8` node)
+is then the input for the next offset.
+
 **The zone generation (`+104`).** Starts at 0, becomes 1 on the first layer the walk adopts,
 and rises when the `World` is replaced **or** when the layer object / child `List` the walk is
 reading is replaced. It is the layer's *objects*, not the child array: a `List` reallocates
