@@ -38,6 +38,7 @@
 #include <windows.h>
 #include <intrin.h>
 #include <stddef.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -322,6 +323,14 @@ static int g_noFields = 0;       // SH_NOFIELDS=1: no radius/damage bytes (the f
 static int g_lateSpawn = 0;      // SH_LATESPAWN=1: announce ~150 ms AFTER creating the node
 static int g_announceTick = -1;  // frame tick at which to announce the pending spawn
 static SOCKET g_peerSock = INVALID_SOCKET;
+
+// SH_MAPGRID=1: reuse --world to drive the collision-grid fixture.  The peer sends
+// a fixed sequence of `MapInfo`/`Tiles` packets and the frame thread checks the
+// published `drelayMapGrid` block against known cells (see the fixture section).
+static int g_mapGrid = 0;
+static char g_mapGridOut[MAX_PATH];   // `<log>.mapgrid`: the fixture PASS/FAIL lines
+static unsigned int g_mgGenA = 0;
+static int g_mgGenAValid = 0;
 
 // Announce one spawn on the socket the probe is hooked to (server -> client).
 static int BuildProjectiles(unsigned char* out);   /* defined with the frame builders */
@@ -780,6 +789,361 @@ static int BuildProjectilesAoe(unsigned char* out)
     return 4 + (int)len;
 }
 
+// ---------------------------------------------------------------------------
+//  Collision-grid fixture (SH_MAPGRID=1, reusing --world).
+//
+//  The probe's `drelayMapGrid` producer is driven from the wire only: a peer that
+//  sends `MapInfo` (0x05) and `Tiles` (0x0A) packets exactly as the real server
+//  does, and a reader that opens the block and checks known cells.  The cells
+//  are chosen to cover the two rules that are easy to get wrong:
+//
+//    * World A has (90,50)=5, then a SECOND Tiles packet clears (91,50) -- a
+//      listed tile with no collision run must clear a wall (World.cs applies
+//      EVERY tile), and the collision count must follow;
+//    * World B is a NEW MapInfo, so the old walls must be gone: (90,50) reads 0
+//      even though world A had a wall there.
+//
+//  One extra zero-collision tile in A1 (80,45) is emitted after (100,55), which
+//  exercises a NEGATIVE dX/dY in the running accumulator without changing any
+//  asserted cell.
+// ---------------------------------------------------------------------------
+typedef struct
+{
+    int x;
+    int y;
+    int collision;
+} MgFixtureTile;
+
+// The probe's block layout, mirrored byte for byte.  The host opens the mapping
+// itself, so it has to agree with the producer's static_asserts (StateProbe.cpp).
+typedef struct
+{
+    unsigned int magic;
+    unsigned int version;
+    unsigned int pid;
+    unsigned int pad0;
+    volatile long long seq;
+    volatile long long frames;
+    volatile int present;
+    volatile int width;
+    volatile int height;
+    volatile int originX;
+    volatile int originY;
+    volatile int mapWidth;
+    volatile int mapHeight;
+    volatile unsigned int generation;
+    volatile unsigned int windowGeneration;
+    volatile unsigned int pad1;
+    volatile long long mapInfoFrames;
+    volatile long long tileFrames;
+    volatile long long tileRejected;
+    volatile long long collisionCells;
+    volatile long long lastTileQpc;
+    volatile int windowChanges;
+    volatile int tilesBeforeMap;
+    volatile int lastReject;
+    volatile int pad2;
+    unsigned char cells[128 * 128];
+} MgShared;
+
+// Compile-time proof that the mirror is the producer's 128-byte header + 16384 cells.
+typedef char MgSharedSizeCheck[(sizeof(MgShared) == 128 + 128 * 128) ? 1 : -1];
+
+#define MG_FIX_MAGIC   0x474D5244u
+#define MG_FIX_VERSION 1u
+#define MG_FIX_NAME    "drelayMapGrid"
+
+// The client's varint with the sign bit in the FIRST byte (6 value bits + sign).
+static unsigned char* PutSVarint(unsigned char* p, int v)
+{
+    int negative = (v < 0);
+    unsigned int mag = (unsigned int)(negative ? -v : v);
+    unsigned char b = (unsigned char)(mag & 0x3F);
+    mag >>= 6;
+    if (mag) b |= 0x80;
+    if (negative) b |= 0x40;
+    *p++ = b;
+    while (mag)
+    {
+        b = (unsigned char)(mag & 0x7F);
+        mag >>= 7;
+        if (mag) b |= 0x80;
+        *p++ = b;
+    }
+    return p;
+}
+
+static void MgSetFrameLength(unsigned char* out, unsigned int payloadLen)
+{
+    out[0] = (unsigned char)(payloadLen >> 24);
+    out[1] = (unsigned char)(payloadLen >> 16);
+    out[2] = (unsigned char)(payloadLen >> 8);
+    out[3] = (unsigned char)payloadLen;
+}
+
+// MapInfo (0x05): string8 Name, string8 AssetName, varint Width, varint Height.
+// The real packet carries Music and more after those; the probe needs only the
+// size, so the fixture stops there (the probe does not require the frame's tail).
+static int BuildMapInfoFix(unsigned char* out, int w, int h, const char* name, const char* asset)
+{
+    unsigned char* p = out + 4;
+    unsigned char* body;
+    unsigned int nameLen = (unsigned int)strlen(name);
+    unsigned int assetLen = (unsigned int)strlen(asset);
+    unsigned int len;
+
+    p[0] = 0x05;
+    p[1] = 0x00;
+    body = p + 2;
+    *body++ = (unsigned char)nameLen;
+    memcpy(body, name, nameLen);
+    body += nameLen;
+    *body++ = (unsigned char)assetLen;
+    memcpy(body, asset, assetLen);
+    body += assetLen;
+    body = PutVarint(body, (unsigned int)w);
+    body = PutVarint(body, (unsigned int)h);
+    len = (unsigned int)(body - p);
+    MgSetFrameLength(out, len);
+    return 4 + (int)len;
+}
+
+// Tiles (0x0A): varint TileCount, per tile {varint Type, dX, dY}, then the sparse
+// collision run list encoded as (gap << 1) | (collision == 5).
+static int BuildTilesFix(unsigned char* out, const MgFixtureTile* tiles, int count,
+                         unsigned char tileType)
+{
+    unsigned char* p = out + 4;
+    unsigned char* body;
+    unsigned int len;
+    int i;
+    int x = 0;
+    int y = 0;
+    int runs = 0;
+    int prev = 0;
+
+    p[0] = 0x0A;
+    p[1] = 0x00;
+    body = p + 2;
+    body = PutSVarint(body, count);
+    for (i = 0; i < count; i++)
+    {
+        body = PutSVarint(body, (int)tileType);
+        body = PutSVarint(body, tiles[i].x - x);
+        body = PutSVarint(body, tiles[i].y - y);
+        x = tiles[i].x;
+        y = tiles[i].y;
+    }
+    for (i = 0; i < count; i++)
+        if (tiles[i].collision != 0) runs++;
+    body = PutSVarint(body, runs);
+    for (i = 0; i < count; i++)
+    {
+        int v;
+        if (tiles[i].collision == 0) continue;
+        v = ((i - prev) << 1) | ((tiles[i].collision == 5) ? 1 : 0);
+        body = PutSVarint(body, v);
+        prev = i;
+    }
+    len = (unsigned int)(body - p);
+    MgSetFrameLength(out, len);
+    return 4 + (int)len;
+}
+
+static void MgSend(unsigned char* out, int len)
+{
+    if (g_peerSock == INVALID_SOCKET) return;
+    send(g_peerSock, (const char*)out, len, 0);
+}
+
+// World A: MapInfo(200x200) then Tiles A1 and A2.  A2 clears the wall A1 put at
+// (91,50) and adds (110,60)=1.
+static void MgFixtureWorldA(void)
+{
+    static const MgFixtureTile a1[] =
+    {
+        {  90, 50, 5 },
+        {  91, 50, 1 },
+        {  92, 50, 0 },
+        { 100, 55, 5 },
+        {  80, 45, 0 }     /* negative delta: -20, -10 */
+    };
+    static const MgFixtureTile a2[] =
+    {
+        {  91, 50, 0 },    /* listed without a run: clears A1's wall */
+        { 110, 60, 1 }
+    };
+    unsigned char out[1024];
+    int len;
+
+    len = BuildMapInfoFix(out, 200, 200, "fixture", "fixture.map");
+    MgSend(out, len);
+    len = BuildTilesFix(out, a1, (int)(sizeof a1 / sizeof a1[0]), 1);
+    MgSend(out, len);
+    len = BuildTilesFix(out, a2, (int)(sizeof a2 / sizeof a2[0]), 1);
+    MgSend(out, len);
+}
+
+// World B: a new MapInfo(120x160) and one Tiles packet.  (90,50) must read 0.
+static void MgFixtureWorldB(void)
+{
+    static const MgFixtureTile b[] =
+    {
+        { 95, 50, 1 }
+    };
+    unsigned char out[1024];
+    int len;
+
+    len = BuildMapInfoFix(out, 120, 160, "fixture", "fixture.map");
+    MgSend(out, len);
+    len = BuildTilesFix(out, b, (int)(sizeof b / sizeof b[0]), 1);
+    MgSend(out, len);
+}
+
+// ONE line per check, on stdout (a manual run) and in `<log>.mapgrid` (the
+// harness invokes the host with stdout discarded, so the sidecar is the record).
+static void MapGridReport(const char* fmt, ...)
+{
+    char line[512];
+    va_list ap;
+    FILE* f;
+
+    va_start(ap, fmt);
+    _vsnprintf_s(line, sizeof line, _TRUNCATE, fmt, ap);
+    va_end(ap);
+    printf("%s", line);
+    fflush(stdout);
+    if (!g_mapGridOut[0]) return;
+    if (fopen_s(&f, g_mapGridOut, "a") == 0 && f)
+    {
+        fputs(line, f);
+        fclose(f);
+    }
+}
+
+// Open `drelayMapGrid`, verify the header, then the exact cells through the
+// header's own origin (exactly how a consumer reads it).
+static void MapGridCheck(const char* label, int wantW, int wantH)
+{
+    static const MgFixtureTile wantA[] =
+    {
+        {  90, 50, 5 },
+        {  91, 50, 0 },
+        {  92, 50, 0 },
+        { 100, 55, 5 },
+        { 110, 60, 1 }
+    };
+    static const MgFixtureTile wantB[] =
+    {
+        {  90, 50, 0 },    /* must be gone with world A */
+        {  95, 50, 1 }
+    };
+    const MgFixtureTile* want = (wantW == 120) ? wantB : wantA;
+    int wantCount = (wantW == 120) ? (int)(sizeof wantB / sizeof wantB[0])
+                                   : (int)(sizeof wantA / sizeof wantA[0]);
+    int worldB = (wantW == 120);
+    HANDLE h;
+    MgShared* m;
+    char why[192];
+    int ok = 1;
+    int i;
+
+    h = OpenFileMappingA(FILE_MAP_READ, FALSE, MG_FIX_NAME);
+    if (!h)
+    {
+        MapGridReport("mapgrid fixture %s FAIL why=open error=%lu\n", label, GetLastError());
+        return;
+    }
+    m = (MgShared*)MapViewOfFile(h, FILE_MAP_READ, 0, 0, 0);
+    if (!m)
+    {
+        MapGridReport("mapgrid fixture %s FAIL why=map error=%lu\n", label, GetLastError());
+        CloseHandle(h);
+        return;
+    }
+    why[0] = 0;
+    if (m->magic != MG_FIX_MAGIC)
+    {
+        ok = 0;
+        _snprintf_s(why, sizeof why, _TRUNCATE, "magic got=0x%08x want=0x%08x",
+                    m->magic, MG_FIX_MAGIC);
+    }
+    else if (m->version != MG_FIX_VERSION)
+    {
+        ok = 0;
+        _snprintf_s(why, sizeof why, _TRUNCATE, "version got=%u want=%u",
+                    m->version, MG_FIX_VERSION);
+    }
+    else if (m->present != 1)
+    {
+        ok = 0;
+        _snprintf_s(why, sizeof why, _TRUNCATE, "present got=%d want=1", m->present);
+    }
+    else if (m->width != 128 || m->height != 128)
+    {
+        ok = 0;
+        _snprintf_s(why, sizeof why, _TRUNCATE, "window got=%dx%d want=128x128",
+                    m->width, m->height);
+    }
+    else if (m->mapWidth != wantW || m->mapHeight != wantH)
+    {
+        ok = 0;
+        _snprintf_s(why, sizeof why, _TRUNCATE, "map got=%dx%d want=%dx%d",
+                    m->mapWidth, m->mapHeight, wantW, wantH);
+    }
+    else if (m->windowGeneration != m->generation)
+    {
+        ok = 0;
+        _snprintf_s(why, sizeof why, _TRUNCATE,
+                    "windowGeneration got=%u generation=%u",
+                    m->windowGeneration, m->generation);
+    }
+    else if (worldB && m->generation <= (g_mgGenAValid ? g_mgGenA : 0u))
+    {
+        ok = 0;
+        _snprintf_s(why, sizeof why, _TRUNCATE, "generation got=%u want>%u",
+                    m->generation, g_mgGenAValid ? g_mgGenA : 0u);
+    }
+    for (i = 0; ok && i < wantCount; i++)
+    {
+        int cx = want[i].x - m->originX;
+        int cy = want[i].y - m->originY;
+        int got;
+        if (cx < 0 || cy < 0 || cx >= 128 || cy >= 128)
+        {
+            ok = 0;
+            _snprintf_s(why, sizeof why, _TRUNCATE,
+                        "cell(%d,%d) outside window origin=(%d,%d)",
+                        want[i].x, want[i].y, m->originX, m->originY);
+            break;
+        }
+        got = (int)m->cells[cy * 128 + cx];
+        if (got != want[i].collision)
+        {
+            ok = 0;
+            _snprintf_s(why, sizeof why, _TRUNCATE, "cell(%d,%d) got=%d want=%d",
+                        want[i].x, want[i].y, got, want[i].collision);
+        }
+    }
+    if (ok)
+    {
+        if (!worldB)
+        {
+            g_mgGenA = m->generation;
+            g_mgGenAValid = 1;
+        }
+        MapGridReport("mapgrid fixture %s PASS gen=%u map=%dx%d origin=(%d,%d) present=%d cells=%lld\n",
+                      label, m->generation, m->mapWidth, m->mapHeight,
+                      m->originX, m->originY, m->present, m->collisionCells);
+    }
+    else
+    {
+        MapGridReport("mapgrid fixture %s FAIL why=%s\n", label, why);
+    }
+    UnmapViewOfFile(m);
+    CloseHandle(h);
+}
+
 // The peer: accepts one connection and answers every read with a health frame.
 static DWORD WINAPI PeerThread(LPVOID param)
 {
@@ -789,10 +1153,13 @@ static DWORD WINAPI PeerThread(LPVOID param)
     unsigned char out[256];
     int n;
     int len;
+    int replies = 0;
+    int worldB = 0;
 
     peer = accept(srv, NULL, NULL);
     if (peer == INVALID_SOCKET) return 1;
     g_peerSock = peer;
+    if (g_mapGrid) MgFixtureWorldA();
     for (;;)
     {
         n = recv(peer, (char*)buf, sizeof buf, 0);
@@ -800,6 +1167,19 @@ static DWORD WINAPI PeerThread(LPVOID param)
         if (!g_run) break;
         len = BuildHealth(out, 120, (int)((g_ticks % 100) + 20));
         send(peer, (const char*)out, len, 0);
+        if (g_mapGrid)
+        {
+            /* Grid fixture: world B replaces world A after ~25 replies (~1.25 s at
+               the wire thread's 50 ms Move cadence).  No projectile traffic -- the
+               checks read the map block, and big 0x56 frames would only add noise. */
+            replies++;
+            if (!worldB && replies >= 25)
+            {
+                worldB = 1;
+                MgFixtureWorldB();
+            }
+            continue;
+        }
         if (g_lateSpawn) continue;   /* the frame thread announces, after the node exists */
         /* SH_OWNPROJ: the player's own shots are never announced; the frame thread
            places them away from every spawn, so the peer needs no special case. */
@@ -863,9 +1243,21 @@ static DWORD WINAPI WireThread(LPVOID param)
 
     while (g_run)
     {
-        /* a walking path, so the probe sees the position change */
-        g_fake.x = 100.0f + (float)i * 0.25f;
-        g_fake.y = -50.0f + (float)i * 0.10f;
+        if (g_mapGrid)
+        {
+            /* The grid fixture asserts cells through a known window origin, so the
+               player is pinned at (100,50): origin = (100-64, 50-64) = (36,-14).
+               The fake player object (FakeStep copies g_fake into it) carries the
+               same position, so the probe's live-position source agrees too. */
+            g_fake.x = 100.0f;
+            g_fake.y = 50.0f;
+        }
+        else
+        {
+            /* a walking path, so the probe sees the position change */
+            g_fake.x = 100.0f + (float)i * 0.25f;
+            g_fake.y = -50.0f + (float)i * 0.10f;
+        }
         len = BuildMove(out, g_fake.x, g_fake.y);
         if (send(client, (const char*)out, len, 0) <= 0) break;
         /* a hit every third tick: the probe must decode it under the same lock
@@ -894,6 +1286,10 @@ static DWORD WINAPI FrameThread(LPVOID param)
 {
     int ticks = 0;
     unsigned long long last = 0;
+    ULONGLONG mgStart = 0;
+    ULONGLONG nowMs;
+    int mgCheckA = 0;
+    int mgCheckB = 0;
     (void)param;
     while (g_run)
     {
@@ -933,6 +1329,24 @@ static DWORD WINAPI FrameThread(LPVOID param)
                 FakeAnnounceSpawn();
             }
             if (g_worldSwap && ticks == g_swapTick) FakeSwapWorld();
+        }
+        if (g_mapGrid)
+        {
+            /* Two checks at known times: world A publishes within one tick of the
+               first recv, world B is sent after ~1.25 s.  0.7 s / 2.0 s leaves
+               ample margin and keeps the two worlds' assertions apart. */
+            nowMs = GetTickCount64();
+            if (!mgStart) mgStart = nowMs;
+            if (!mgCheckA && nowMs - mgStart >= 700)
+            {
+                mgCheckA = 1;
+                MapGridCheck("A", 200, 200);
+            }
+            if (!mgCheckB && nowMs - mgStart >= 2000)
+            {
+                mgCheckB = 1;
+                MapGridCheck("B", 120, 160);
+            }
         }
         Sleep(5);
     }
@@ -1053,6 +1467,21 @@ int main(int argc, char** argv)
         if (EnvFlag("SH_OWNPROJ")) g_ownProj = 1;
         if (EnvFlag("SH_NOOWNER")) g_noOwner = 1;
         if (EnvFlag("SH_NOFIELDS")) g_noFields = 1;
+        if (EnvFlag("SH_MAPGRID"))
+        {
+            // Reuse the fabricated-world run for the collision-grid fixture.  The
+            // player is pinned at (100,50) BEFORE the fake world is built, so both
+            // the wire Move frames and World.Player agree and the published window
+            // origin is exactly (36,-14) from the first publish.  The PASS/FAIL
+            // lines go to `<log>.mapgrid` because the harness discards the host's
+            // stdout (and the exit code must stay 0 either way).
+            g_mapGrid = 1;
+            g_fake.x = 100.0f;
+            g_fake.y = 50.0f;
+            _snprintf_s(g_mapGridOut, sizeof g_mapGridOut, _TRUNCATE, "%s.mapgrid", logPath);
+            DeleteFileA(g_mapGridOut);
+            SetEnvironmentVariableA("DRELAY_STATE_MAPGRIDLOG", "1");
+        }
         InitFakeWorld();
         g_worldMode = 1;
         SetEnvironmentVariableA("DRELAY_STATE_DISCOVER", "0");

@@ -475,6 +475,86 @@ try {
     if ($pmMap2) { $pmMap2.Dispose() }
 }
 
+# ------------------------------------------------------------------------- read, with a grid
+Write-Host ""
+Write-Host "read -- the collision grid (drelayMapGrid)"
+# The producer's contract: 128-byte header + 128x128 cells, double-written under `seq`. This
+# fixture is one window centred on the player, with a single wall cell. The host must copy it
+# into a CollisionWindow and `Walkable` must agree with the bytes: the player's cell open, the
+# wall's cell closed. That is the host half of the wire-to-grid claim; the probe's half is
+# pinned by Test-StateProbe.ps1's fabricated Tiles stream.
+$gmMap = $null
+$stateMap3 = $null
+try {
+    $stateMap3 = [System.IO.MemoryMappedFiles.MemoryMappedFile]::CreateNew('drelayState', 4096)
+    $state3 = $stateMap3.CreateViewAccessor()
+    $state3.Write(0, [uint32]0x44525354)
+    $state3.Write(4, [uint32]1)
+    $state3.Write(8, [uint32]$PID)
+    $state3.Write(16, [long]600)
+    Write-F32 $state3 56 12.5
+    Write-F32 $state3 60 -3.25
+    $state3.Write(64, [uint32]901)
+    $state3.Write(80, [uint32]420)
+    $state3.Write(84, [uint32]500)
+    $state3.Write(216, [int]1)
+
+    $gmMap = [System.IO.MemoryMappedFiles.MemoryMappedFile]::CreateNew('drelayMapGrid', 128 + 128 * 128)
+    $gm = $gmMap.CreateViewAccessor()
+    $gm.Write(0, [uint32]0x474D5244)    # DRMG
+    $gm.Write(4, [uint32]1)
+    $gm.Write(8, [uint32]$PID)
+    $gm.Write(16, [long]2)              # seq even: a complete window
+    $gm.Write(24, [long]4)              # publishes
+    $gm.Write(32, [int]1)               # present
+    $gm.Write(36, [int]128)             # width
+    $gm.Write(40, [int]128)             # height
+    $gm.Write(44, [int](-52))           # originX = (int)12.5 - 64
+    $gm.Write(48, [int](-67))           # originY = (int)-3.25 - 64
+    $gm.Write(52, [int]200)             # mapWidth
+    $gm.Write(56, [int]200)             # mapHeight
+    $gm.Write(60, [uint32]7)            # generation
+    $gm.Write(64, [uint32]7)            # windowGeneration
+    $gm.Write(72, [long]1)              # mapInfoFrames
+    $gm.Write(80, [long]3)              # tileFrames
+    $gm.Write(88, [long]0)              # tileRejected
+    $gm.Write(96, [long]1)              # collisionCells
+    $gm.Write(112, [int]4)              # windowChanges
+    # One wall at world (20,10): window cell (20-(-52), 10-(-67)) = (72,77).
+    $cells = New-Object byte[] 16384
+    $cells[(77 * 128) + 72] = 5
+    $gm.WriteArray(128, $cells, 0, 16384)
+
+    $gr = Invoke-Host @('read')
+    $grFile = Join-Path $ev 'read-grid.txt'
+    Set-Content -LiteralPath $grFile -Value $gr.Text
+    Write-Host $gr.Text
+    Check 'read exits 0 with a mapgrid block' ($gr.Code -eq 0) "exit=$($gr.Code)"
+    Check 'read decodes the grid header and origin' `
+        ($gr.Text -match 'mapgrid' -and $gr.Text -match 'present\s+1\s+generation 7\s+windowGeneration 7' -and `
+         $gr.Text -match 'map\s+200x200\s+window 128x128\s+origin \(-52,-67\)') ''
+    Check 'the host copies the block into the solver s CollisionWindow' `
+        ($gr.Text -match 'solver\s+Grid present\s+origin \(-52,-67\)\s+128x128') ''
+    Check 'Walkable agrees with the fixture: the player cell is open' `
+        ($gr.Text -match 'walkable\s+player \(12\.500,-3\.250\) = 1') ''
+    Check 'Walkable agrees with the fixture: the wall cell is closed' `
+        ($gr.Text -match 'wall\s+cell \(20,10\) value 5 walkable\(centre\) = 0') ''
+    Check 'the planner runs on the grid (not NoGrid)' `
+        ($gr.Text -match 'decision' -and $gr.Text -notmatch 'Grid = default') ''
+
+    # The A/B's off position: the same binary with --no-grid must hand the solver default.
+    $gx = Invoke-Host @('read', '--no-grid')
+    Set-Content -LiteralPath (Join-Path $ev 'read-nogrid.txt') -Value $gx.Text
+    Write-Host $gx.Text
+    Check '--no-grid disables the block (the pre-grid A/B)' `
+        ($gx.Code -eq 0 -and $gx.Text -match 'DISABLED \(--no-grid\)') ''
+} finally {
+    if ($gm) { $gm.Dispose() }
+    if ($state3) { $state3.Dispose() }
+    if ($gmMap) { $gmMap.Dispose() }
+    if ($stateMap3) { $stateMap3.Dispose() }
+}
+
 if ($failed -eq 0) {
     Write-Host ""
     Write-Host "all DodgeHost checks PASS" -ForegroundColor Green

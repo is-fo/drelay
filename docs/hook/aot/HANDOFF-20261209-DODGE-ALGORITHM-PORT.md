@@ -134,7 +134,7 @@ measurement, not a design gap:
 | `into.Radius` (`Desc.Size`), `into.Damage` (`Desc.Damage`) | the collision disc; the **escape gate** (`ProjectedUnavoidableDamage > health·LethalFraction`) | a node/desc field. With `Damage = 0` a memory-sourced threat set can never trigger `Escape` — the single most consequential gap. **DONE 2026-12-10:** `Projectile.Radius` and `Projectile.Damage` are read and published ([`HANDOFF-20261210-PROJDESC.md`](HANDOFF-20261210-PROJDESC.md)) |
 | `HitsPlayer`, `LocalSeedDerived` | the client's own exclusion of the player's shots (51.8 % of one old run's threats) | two booleans on the node; the `0x180`-byte dump is the input |
 | `Player.Radius`, `Player.Dead`, `World.IsSafeArea` | the disc, the dead/safe gates | player node offsets / a world flag; today radius is a config value, dead is `health == 0`, safe is false |
-| `RefreshGrid` (the client's collision grid) | rules 1/2/3: the dodge never chooses through a wall | the grid array + `Tilemap` offsets (`DungeonMap.cs` is the managed reader). Without it the solver's wall rules degrade away and the client's own collision stops the character |
+| `RefreshGrid` (the client's collision grid) | rules 1/2/3: the dodge never chooses through a wall | the grid array + `Tilemap` offsets (`DungeonMap.cs` is the managed reader). Without it the solver's wall rules degrade away and the client's own collision stops the character. **DONE 2026-12-10:** the probe decodes `MapInfo`/`Tiles` into `drelayMapGrid` and the host supplies `Grid`; see [`COLLISION-GRID.md`](COLLISION-GRID.md). The `Tilemap.NoWalk` half remains out of scope |
 | `EnemyReader.Fill` | rule 7: the dodge does not stand inside a mob | `World.GetEnemies()`'s layer, or a second learned MethodTable |
 | `PortalReader` / `QuestReader` / `Farmer` / `RouteRuntime` / `SteeringPilot` | the locomotion features (lobby, farm, route, pilot plans) | those modules' own reads; none is part of the dodge decision |
 
@@ -224,6 +224,8 @@ fabricated `World+0x278 → scene+0x2D0 → input` chain).
    [`HANDOFF-20261210-PROJDESC.md`](HANDOFF-20261210-PROJDESC.md).
 2. **The collision grid** (walls). Without it the solver's rules 1/2/3 are inert and the client's
    own collision is the only wall handling — a dodge that grinds against a corner.
+   **DONE 2026-12-10:** [`COLLISION-GRID.md`](COLLISION-GRID.md) — wire-decoded window,
+   `drelayMapGrid` → `DodgeSnapshot.Grid`; `NoWalk`/void is the named remainder.
 3. **`GetPosition` families.** With `Projectile.GetPosition` called directly the host's
    trajectories become the client's own; the observed-velocity model is the honest stopgap.
 4. **Enemy bodies** (rule 7) — `World.GetEnemies()` or a second learned table.

@@ -138,6 +138,42 @@ namespace Drelay.DodgeHost
         /// <summary>A named tuning from `DodgeConfig.Preset`: balanced, assist, evasive.</summary>
         public string Preset = "balanced";
 
+        /// <summary>
+        /// Multiplier on the two score terms that point at the direction the player is HOLDING,
+        /// `WeightIntent` and `WeightGoal`, applied after the preset. 1.0 is the preset unchanged.
+        ///
+        /// WHY THIS IS NOT A PRESET. `assist` already leans on the held direction (intent
+        /// 0.40 -> 0.90, goal 0.90 -> 1.60), but it moves five other numbers with them -- the
+        /// safety weights, the move penalty, the hysteresis and `StandStops` -- so a run of it
+        /// cannot say which change the feel came from. This knob moves the direction terms and
+        /// nothing else, which makes it an A/B of one thing on the live seam.
+        ///
+        /// IT CANNOT ADMIT A CANDIDATE. Intent and goal are scored in `ScoreAll`, after
+        /// `Admit` has already built the admissible set, so this trades clearance for obedience
+        /// only among moves that passed the same safety test as before. The `IntentSafe`
+        /// early-out is also untouched: a held direction the solver can walk is still obeyed
+        /// outright, and this knob only decides what happens when it cannot.
+        ///
+        /// 0 is legal and is the A/B's off position: it removes both terms, which is the
+        /// "safety only" dodge the project started from. See `--disc-margin` for the other half
+        /// of the same trade -- that one shrinks the area the solver refuses, this one makes it
+        /// prefer the player's line inside the area it still refuses.
+        /// </summary>
+        public double DirectionLean = 1.0;
+
+        /// <summary>
+        /// Ignore `drelayMapGrid` and hand the solver `Grid = default`, which is the pre-grid
+        /// behaviour: `PathPlanner` says `NoGrid`, rules 1/2/3 are vacuous, and the client's own
+        /// collision is the only wall handling.
+        ///
+        /// IT EXISTS FOR THE A/B, not as a fallback. The grid's effect is a live question -- a
+        /// detour can be better or worse than grinding along a wall -- and a run with the block
+        /// removed is not a control, because the probe build, the zone, the enemies and the
+        /// operator all change with it. One binary, one flag, the same session shape: that is
+        /// the only comparison the decision log can honestly support.
+        /// </summary>
+        public bool NoGrid;
+
         /// <summary>Trajectory geometry.  30 ms x 21 samples = 600 ms, the solver's
         /// `HorizonMs` (§DodgeConfig.Default).</summary>
         public double StepMs = 30.0;
@@ -210,6 +246,8 @@ namespace Drelay.DodgeHost
                     case "--max-threats": if (!Int(next, out o.MaxThreats)) { error = Bad(a); return o; } i++; break;
                     case "--hz": if (!Num(next, out o.Hz)) { error = Bad(a); return o; } i++; break;
                     case "--preset": o.Preset = next ?? ""; i++; break;
+                    case "--direction-lean": if (!Num(next, out o.DirectionLean)) { error = Bad(a); return o; } i++; break;
+                    case "--no-grid": o.NoGrid = true; break;
                     case "--step-ms": if (!Num(next, out o.StepMs)) { error = Bad(a); return o; } i++; break;
                     case "--samples": if (!Int(next, out o.Samples)) { error = Bad(a); return o; } i++; break;
                     case "--log": o.LogPath = next; i++; break;
@@ -245,6 +283,7 @@ namespace Drelay.DodgeHost
             if (o.Speed <= 0.0) { error = "--speed must be positive"; return o; }
             if (o.PlayerSpeed <= 0.0) { error = "--player-speed must be positive"; return o; }
             if (o.DiscMargin < 0.0 || o.DiscMargin > 1.0) { error = "--disc-margin must be 0..1"; return o; }
+            if (o.DirectionLean < 0.0 || o.DirectionLean > 10.0) { error = "--direction-lean must be 0..10"; return o; }
             if (o.Samples < 2 || o.Samples > Drelay.Bootstrap.Trajectory.MaxSamples)
             {
                 error = "--samples must be 2.." + Drelay.Bootstrap.Trajectory.MaxSamples;
@@ -359,6 +398,8 @@ options
   --seconds N          stop after N seconds (0: until Ctrl+C / the probe stops)
   --dry-run            decide and log, never write the command cells
   --preset NAME        balanced (default) | assist | evasive
+  --direction-lean N   multiplier on the held-direction terms, intent and
+                       goal, after the preset (1 = preset, 0 = safety only) [1.0]
   --speed N            default projectile speed, wire model only, u/s   [10.0]
   --player-speed N     player walk speed before the first measurement   [8.2]
   --rotation N         WorldRotation, radians, or `auto`; auto learns it from
@@ -380,6 +421,7 @@ options
   --speed-table PATH   JSON object of ownerType -> u/s, wire model only (overrides --speed)
   --dump-threats       one line per threat per decision (needs --log to be useful)
   --source S           auto | ring | mem: which sensor feeds the threats [auto]
+  --no-grid            ignore drelayMapGrid: the pre-grid A/B (PathPlanner says NoGrid)
   --log PATH           write one line per decision
   --quiet              no per-second console summary
 ";

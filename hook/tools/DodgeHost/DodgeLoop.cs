@@ -64,6 +64,18 @@ namespace Drelay.DodgeHost
         private ProjMemBlock _projmem;
         private ProjMemSnapshot _projSnap;
         private string _projError;
+        private MapGridBlock _mapgrid;
+        private MapGridSnapshot _gridSnap;
+        private string _gridError;
+        // The host's own copy of the window.  Reused every frame: the solver reads it during
+        // the decision only, and a fresh 16 KB allocation per frame at 50 Hz is garbage the
+        // GC would collect between bullets.
+        private readonly byte[] _gridCells = new byte[192 * 192];
+        private long _gridSeq = long.MinValue;
+        private bool _ownsMapgrid;
+        private long _gridFrames;
+        private long _gridAbsentFrames;
+        private long _gridOutsideFrames;
         private bool _livePos;
         private double _memEmptySince;
         private string _source = "N";
@@ -88,6 +100,11 @@ namespace Drelay.DodgeHost
         private long _hitsSeen;
         private long _hitsMatched;
         private long _hitsOwn;
+        // The held-direction metric, over the moves the host actually emitted: the operator's
+        // own sentence ("it fights me") as a number. See `HeldDirectionDegrees`.
+        private double _heldDegreesSum;
+        private long _heldMoveCount;
+        private long _heldWithin30;
         private double _lastSummarySeconds;
         private readonly Liveness _liveness = new Liveness();
 
@@ -120,6 +137,16 @@ namespace Drelay.DodgeHost
                 config.TrustSeconds = config.HorizonMs / 1000.0f;
             }
             config.DefaultPlayerRadius = (float)options.PlayerRadius;
+
+            // THE ONE PREFERENCE THAT IS NOT A PRESET. `--direction-lean` scales the two terms
+            // that point at the direction the player is holding; it is applied here, after the
+            // preset and before the frame, so `selftest`, `sim` and `live` all see one config.
+            // Admission reads none of these weights -- see `HostOptions.DirectionLean`.
+            if (options.DirectionLean != 1.0)
+            {
+                config.WeightIntent = (float)(config.WeightIntent * options.DirectionLean);
+                config.WeightGoal = (float)(config.WeightGoal * options.DirectionLean);
+            }
             return config;
         }
 
@@ -230,9 +257,10 @@ namespace Drelay.DodgeHost
                 }
 
                 Console.Error.WriteLine(
-                    "dodge host: {0} Hz, preset={1}, speed={2}, playerR={3} (+margin {4} = {5}), bulletR={6}, rotation={7}, dry-run={8}",
+                    "dodge host: {0} Hz, preset={1}, lean={2}, speed={3}, playerR={4} (+margin {5} = {6}), bulletR={7}, rotation={8}, dry-run={9}",
                     _options.Hz.ToString("0", CultureInfo.InvariantCulture),
                     _options.Preset,
+                    _options.DirectionLean.ToString("0.0##", CultureInfo.InvariantCulture),
                     _options.Speed.ToString("0.0##", CultureInfo.InvariantCulture),
                     _options.PlayerRadius.ToString("0.0##", CultureInfo.InvariantCulture),
                     _options.DiscMargin.ToString("0.0##", CultureInfo.InvariantCulture),
@@ -365,11 +393,13 @@ namespace Drelay.DodgeHost
                 if (_ring != null) _book.Expire(now, _options);
 
                 RefreshProjMem();
+                RefreshGrid();
                 PrintProjMem();
                 float rpx, rpy;
                 ResolvePosition(st, out rpx, out rpy);
                 BuildSnapshot(st, now, 1.0 / _options.Hz, stale: false, rpx, rpy);
                 DodgeDecision d = _solver.Decide(_snapshot);
+                PrintGrid();
                 PrintThreats();
                 PrintDecisionHeader();
                 PrintDecision(0, d, RelSeconds);
@@ -402,6 +432,7 @@ namespace Drelay.DodgeHost
                 _book.PrimeHits(Math.Max(0, _hits.Head - HitRing.Capacity));
             }
             RefreshProjMem();
+            RefreshGrid();
             _liveness.Prime(start, first.MoveSeq, first.SendFrames, first.RecvFrames,
                 _projSnap != null ? _projSnap.Frames : 0);
             _lastSummarySeconds = start;
@@ -423,6 +454,7 @@ namespace Drelay.DodgeHost
                 // tick, so a quiet second -- standing still, nothing received -- advances it),
                 // and its player position is the live one (see `ResolvePosition`).
                 RefreshProjMem();
+                RefreshGrid();
                 LivenessState live = _liveness.Update(now, st.MoveSeq, st.SendFrames, st.RecvFrames,
                     _projSnap != null ? _projSnap.Frames : 0);
                 bool stale = live == LivenessState.Stale;
@@ -485,6 +517,7 @@ namespace Drelay.DodgeHost
 
                 _frames++;
                 Count(decision);
+                MeasureHeldDirection(decision);
                 WriteDecision(decision, st, stale);
                 DumpThreats(decision);
 
@@ -508,10 +541,18 @@ namespace Drelay.DodgeHost
             // Which sensor actually decided, over the whole run.  A run that says `mem=0` while
             // the walk was armed is a host defect, and it must be visible without reading 900 s
             // of decision lines.
+            PathStats pathStats = _solver.Path.Stats;
             Console.WriteLine(
-                "dodge source mem={0} ring={1} threatFrames={2} frozenTotal={3} zones={4} rot={5:F3}deg rotn={6} roti={7} rotchg={8}",
+                "dodge source mem={0} ring={1} threatFrames={2} frozenTotal={3} zones={4} rot={5:F3}deg rotn={6} roti={7} rotchg={8} hid={9:F1}deg hid30={10:F1}% hidn={11} grid={12}/{13} path={14}/{15} nogrid={16} nopath={17} wallx={18} bodyzones={19}",
                 _memFrames, _ringFrames, _threatFrames, _live.Frozen, _live.ZoneChanges,
-                _rotation * (180.0 / Math.PI), _steer.Samples, _steer.IdleSamples, _rotChanges);
+                _rotation * (180.0 / Math.PI), _steer.Samples, _steer.IdleSamples, _rotChanges,
+                _heldMoveCount > 0 ? _heldDegreesSum / _heldMoveCount : 0.0,
+                _heldMoveCount > 0 ? (100.0 * _heldWithin30 / _heldMoveCount) : 0.0,
+                _heldMoveCount,
+                _gridFrames, _gridAbsentFrames,
+                pathStats.PathsFound, pathStats.Searches,
+                pathStats.NoGridFrames, pathStats.NoPath, pathStats.WallCrossings,
+                pathStats.BodyZoneNodes);
             return 0;
         }
 
@@ -595,7 +636,10 @@ namespace Drelay.DodgeHost
             _snapshot.ClockMs = (float)((nowSeconds - _epoch) * 1000.0);
             _snapshot.FrameSeconds = (float)dt;
             _snapshot.Stale = stale;
-            _snapshot.Grid = default(CollisionWindow);   // no map on this seam: rules 1/2/3 degrade away
+            // THE CLIENT'S OWN COLLISION WINDOW, when the probe published one. Absent or
+            // stale -> default -> PathPlanner's NoGrid, which is the honest degradation; it is
+            // NOT "a map with no walls". See `RefreshGrid` / `ResolveGrid`.
+            _snapshot.Grid = ResolveGrid(px, py);
 
             PlayerView p = default(PlayerView);
             p.X = px;
@@ -743,6 +787,85 @@ namespace Drelay.DodgeHost
             }
         }
 
+        /// <summary>
+        /// Reads `drelayMapGrid` once per decision, before the snapshot is built.
+        ///
+        /// A MISSING BLOCK IS NOT AN ERROR. An older probe has no grid block, and the honest
+        /// answer is `default(CollisionWindow)` -> `PathPlanner` says `NoGrid` -> the dodge
+        /// behaves exactly as the pre-grid build. The one thing that must never happen is an
+        /// absent block reading as "a map with no walls": `Present` is the only bit that turns
+        /// the wall rules on, and it comes from the block, not from a default.
+        /// </summary>
+        private void RefreshGrid()
+        {
+            _gridSnap = null;
+            if (_mapgrid == null) return;
+            MapGridSnapshot s;
+            string error;
+            if (_mapgrid.TryRead(out s, out error))
+            {
+                _gridSnap = s;
+                _gridError = null;
+            }
+            else
+            {
+                _gridError = error;
+            }
+        }
+
+        /// <summary>
+        /// The solver's grid for this frame: the probe's window when it is present and belongs
+        /// to the world the threats are keyed on, `default` otherwise.
+        ///
+        /// THE GENERATION CHECK IS THE MAP-CHANGE GUARD. Tiles stream as chunks and the client
+        /// allocates a new `byte[W,H]` per `MapInfo`; a window copied before the change is a
+        /// different world's walls at the same coordinates. The producer publishes both the
+        /// current generation and the generation the cells came from, and this refuses a
+        /// window whose two do not agree rather than trusting the timing.
+        /// </summary>
+        public static bool GridIsLive(MapGridSnapshot s)
+        {
+            return s != null && s.Valid && s.Present != 0
+                && s.Generation != 0 && s.WindowGeneration == s.Generation
+                && s.Width > 0 && s.Height > 0
+                && s.Cells != null && s.Cells.Length >= s.Width * s.Height;
+        }
+
+        private CollisionWindow ResolveGrid(float px, float py)
+        {
+            CollisionWindow window = default(CollisionWindow);
+            if (_options.NoGrid)
+            {
+                _gridAbsentFrames++;
+                return window;
+            }
+            MapGridSnapshot s = _gridSnap;
+            if (!GridIsLive(s))
+            {
+                _gridAbsentFrames++;
+                return window;
+            }
+            int cells = s.Width * s.Height;
+            if (_gridSeq != s.Seq)
+            {
+                Array.Copy(s.Cells, _gridCells, cells);
+                _gridSeq = s.Seq;
+            }
+            window.Present = true;
+            window.OriginX = s.OriginX;
+            window.OriginY = s.OriginY;
+            window.Width = s.Width;
+            window.Height = s.Height;
+            window.Cells = _gridCells;
+            _gridFrames++;
+            // The window is centred on the probe's own live player read; the host's position
+            // is the same source, so this should not happen. If it does, rule 1 refuses every
+            // candidate for that frame (safe, and visible here) rather than treating the gap
+            // as walkable.
+            if (!window.InWindow(px, py)) _gridOutsideFrames++;
+            return window;
+        }
+
         private void PrintProjMem()
         {
             if (_projmem == null)
@@ -776,6 +899,67 @@ namespace Drelay.DodgeHost
             Console.WriteLine("  source      {0}  (--source {1})", UseMem() ? "memory" : "wire", _options.ProjectileSource);
             Console.WriteLine("  blind       {0}  (the walk published nothing while the wire spawned)",
                 _blindFrames > 0 ? "YES, for " + _blindFrames + " frames" : "no");
+        }
+
+        /// <summary>
+        /// `DodgeHost read`'s grid section: the block, and what the solver actually got.
+        ///
+        /// IT PRINTS A `Walkable` ANSWER, NOT ONLY THE HEADER. The host's whole claim is that
+        /// the probe's bytes become the `CollisionWindow` the rules call; printing the player's
+        /// cell and the first few wall cells turns that claim into a line a test can assert and
+        /// an operator can read.
+        /// </summary>
+        private void PrintGrid()
+        {
+            if (_options.NoGrid)
+            {
+                Console.WriteLine("mapgrid       DISABLED (--no-grid): PathPlanner says NoGrid");
+                return;
+            }
+            if (_mapgrid == null)
+            {
+                Console.WriteLine("mapgrid       NOT FOUND ({0})", _gridError ?? "not openable");
+                return;
+            }
+            if (_gridSnap == null)
+            {
+                Console.WriteLine("mapgrid       NOT READABLE ({0})", _gridError);
+                return;
+            }
+            MapGridSnapshot s = _gridSnap;
+            Console.WriteLine("mapgrid");
+            Console.WriteLine("  present      {0}  generation {1}  windowGeneration {2}",
+                s.Present, s.Generation, s.WindowGeneration);
+            Console.WriteLine("  map          {0}x{1}  window {2}x{3}  origin ({4},{5})",
+                s.MapWidth, s.MapHeight, s.Width, s.Height, s.OriginX, s.OriginY);
+            Console.WriteLine("  tiles        {0} applied  {1} rejected  {2} before MapInfo  collisionCells {3}",
+                s.TileFrames, s.TileRejected, s.TilesBeforeMap, s.CollisionCells);
+            Console.WriteLine("  publishes    {0}  windowChanges {1}", s.Frames, s.WindowChanges);
+            CollisionWindow g = _snapshot.Grid;
+            if (!g.Present)
+            {
+                Console.WriteLine("  solver       Grid = default (PathPlanner says NoGrid)");
+                return;
+            }
+            Console.WriteLine("  solver       Grid present  origin ({0},{1})  {2}x{3}",
+                g.OriginX, g.OriginY, g.Width, g.Height);
+            Console.WriteLine("  walkable     player ({0:0.000},{1:0.000}) = {2}",
+                _snapshot.Player.X, _snapshot.Player.Y,
+                g.Walkable(_snapshot.Player.X, _snapshot.Player.Y) ? 1 : 0);
+            int shown = 0;
+            for (int cy = 0; cy < g.Height && shown < 4; cy++)
+            {
+                int row = cy * g.Width;
+                for (int cx = 0; cx < g.Width && shown < 4; cx++)
+                {
+                    if (g.Cells[row + cx] == 0) continue;
+                    float wx = g.OriginX + cx;
+                    float wy = g.OriginY + cy;
+                    Console.WriteLine("  wall         cell ({0},{1}) value {2} walkable(centre) = {3}",
+                        (int)wx, (int)wy, g.Cells[row + cx], g.Walkable(wx, wy) ? 1 : 0);
+                    shown++;
+                }
+            }
         }
 
         private void Count(DodgeDecision d)
@@ -831,6 +1015,15 @@ namespace Drelay.DodgeHost
             _log.Write(_snapshot.Player.Y.ToString("0.000", CultureInfo.InvariantCulture));
             _log.Write(" pos=");
             _log.Write(_livePos ? "L" : "W");
+            // Whether the wall rules were live on this frame, and what the planner said. A
+            // `grid=0` run is the pre-grid dodge; `grid=1 path=NoTarget` is the planner running
+            // and refusing the ray, which is not the same thing.
+            _log.Write(" grid=");
+            _log.Write(_snapshot.Grid.Present ? "1" : "0");
+            _log.Write(" gen=");
+            _log.Write((_gridSnap != null ? _gridSnap.Generation : 0).ToString(CultureInfo.InvariantCulture));
+            _log.Write(" path=");
+            _log.Write(_solver.Path.Reason.ToString());
             _log.Write(" hp=");
             _log.Write(HealthOf(st).ToString(CultureInfo.InvariantCulture));
             _log.Write(" spd=");
@@ -853,9 +1046,61 @@ namespace Drelay.DodgeHost
             _log.Write(_rotation.ToString("0.0000", CultureInfo.InvariantCulture));
             _log.Write(" rotn=");
             _log.Write(_steer.Samples.ToString(CultureInfo.InvariantCulture));
+            // THE DIRECTION THE PLAYER WAS HOLDING, so the lean can be measured after the run
+            // and not only felt. `intent` is the world-frame `GameInput.MoveAngle` (`-` when the
+            // hand was off the key), `goal` the heading the solver's goal term actually scored
+            // against. `|heading - intent|` over the `Move` frames is the operator's sentence.
+            _log.Write(" intent=");
+            _log.Write(_snapshot.Player.IntentValid
+                ? _snapshot.Player.IntentRadians.ToString("0.0000", CultureInfo.InvariantCulture)
+                : "-");
+            _log.Write(" goal=");
+            _log.Write(_solver.GoalSource != GoalSource.None
+                ? _solver.GoalRadians.ToString("0.0000", CultureInfo.InvariantCulture)
+                : "-");
             _log.Write('\n');
             _logLines++;
             if ((_logLines % 50) == 0) _log.Flush();
+        }
+
+        /// <summary>
+        /// The operator's own sentence as a number: how far an emitted heading is from the
+        /// direction the player was holding, in degrees, wrapped at +-180.
+        ///
+        /// WHY THIS IS AN OUTCOME AND NOT A SCORE TERM. `--direction-lean` is a preference, and a
+        /// preference is judged by what the character did with it: the mean of this over the
+        /// `Move` frames is "does it fight the held direction", and the share within 30 deg is the
+        /// fraction of the time it went where the hands asked. A run's final line carries both, so
+        /// two lean values can be compared without a second implementation of the score: `hid` is
+        /// the mean degrees, `hid30` the share inside 30 deg, `hidn` the moves it was measured on.
+        /// </summary>
+        public static double HeldDirectionDegrees(float heading, float intent)
+        {
+            return Math.Abs(Normalize(heading - intent)) * (180.0 / Math.PI);
+        }
+
+        /// <summary>
+        /// Accumulates the held-direction metric over the moves the host actually emitted. A
+        /// `Move` with zero scale is a `stand` wearing a `Move`'s label (§15.14.2) and has no
+        /// direction to measure, so it is skipped -- as is a frame with no held direction.
+        /// </summary>
+        private void MeasureHeldDirection(DodgeDecision d)
+        {
+            if (d.Action != DodgeAction.Move || d.SpeedScale <= 0.0f)
+            {
+                return;
+            }
+            if (!_snapshot.Player.IntentValid)
+            {
+                return;
+            }
+            double deg = HeldDirectionDegrees(d.HeadingRadians, _snapshot.Player.IntentRadians);
+            _heldDegreesSum += deg;
+            _heldMoveCount++;
+            if (deg <= 30.0)
+            {
+                _heldWithin30++;
+            }
         }
 
         private void PrintSummary(DodgeDecision d, SharedState st)
@@ -875,6 +1120,17 @@ namespace Drelay.DodgeHost
                 _snapshot.Player.CourseValid ? (_snapshot.Player.CourseRadians * (180.0 / Math.PI)).ToString("0.0", CultureInfo.InvariantCulture) : "-",
                 _livePos ? "live" : "wire",
                 _hitsMatched, _hitsSeen, _hitsOwn);
+            // THE GRID AND THE PATH, ON THE SAME LINE AS THE DECISION. They are the two things
+            // that look identical when they are absent: `NoGrid` and "the path ran and did
+            // nothing" both print as no visible change in behaviour, so the reason is carried
+            // here rather than inferred from the absence of an effect.
+            PathStats ps = _solver.Path.Stats;
+            line += string.Format(CultureInfo.InvariantCulture,
+                " grid={0} gen={1} path={2} paths={3}/{4} nogrid={5} nopath={6} wallx={7}",
+                _snapshot.Grid.Present ? "on" : "off",
+                _gridSnap != null ? _gridSnap.Generation : 0,
+                _solver.Path.Reason,
+                ps.PathsFound, ps.Searches, ps.NoGridFrames, ps.NoPath, ps.WallCrossings);
             Console.WriteLine(line);
         }
 
@@ -1168,6 +1424,34 @@ namespace Drelay.DodgeHost
                 }
             }
 
+            try
+            {
+                _mapgrid = MapGridBlock.Open();
+                _ownsMapgrid = true;
+                if (_mapgrid.Magic != MapGridBlock.MagicValue)
+                {
+                    Console.Error.WriteLine(
+                        "drelayMapGrid magic is 0x{0:X8}, not DRMG; the block is not the probe's",
+                        _mapgrid.Magic);
+                    _mapgrid.Dispose();
+                    _mapgrid = null;
+                    _ownsMapgrid = false;
+                }
+            }
+            catch (Exception ex)
+            {
+                // A probe built before the grid existed has no block. The planner then says
+                // NoGrid and the dodge is the pre-grid build -- not a dodge with no walls.
+                _mapgrid = null;
+                _gridError = ex.Message;
+                if (!_options.Quiet)
+                {
+                    Console.Error.WriteLine(
+                        "no drelayMapGrid block ({0}); walls and PathPlanner are off " +
+                        "(rebuild the probe for MapInfo 0x05 / Tiles 0x0A)", ex.Message);
+                }
+            }
+
             if (!string.IsNullOrEmpty(_options.LogPath))
             {
                 try
@@ -1216,6 +1500,9 @@ namespace Drelay.DodgeHost
             if (_projmem != null && _ownsProjmem) { _projmem.Dispose(); }
             _projmem = null;
             _projSnap = null;
+            if (_mapgrid != null && _ownsMapgrid) { _mapgrid.Dispose(); }
+            _mapgrid = null;
+            _gridSnap = null;
             if (_state != null && _ownsState) { ((StateBlock)_state).Dispose(); }
             _state = null;
         }

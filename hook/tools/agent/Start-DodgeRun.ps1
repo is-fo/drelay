@@ -22,6 +22,7 @@
 #
 #   .\Start-DodgeRun.ps1 -Seconds 900                  # launch, inject, pause, dodge
 #   .\Start-DodgeRun.ps1 -Seconds 900 -ProjDump        # + full-class ownership dumps
+#   .\Start-DodgeRun.ps1 -Seconds 900 -DirectionLean 2 # lean on the held direction (see below)
 #   .\Start-DodgeRun.ps1 -NoLaunch -Seconds 900        # attach to an injected client
 #   .\Start-DodgeRun.ps1 -NoPause -Seconds 120         # start the dodge immediately
 #   .\Start-DodgeRun.ps1 -GamePath "D:\Games\Darza's Dominion"   # skip auto-discovery
@@ -46,6 +47,12 @@ param(
     # the 2026-12-10 run asked for: `--disc-margin 0` is the old "aim at the disc edge"
     # behaviour, and `0.15` is half a 30 ms sample of a 10 u/s bullet.
     [double] $DiscMargin = 0.15,
+    # How strongly the dodge prefers the direction the player is holding over its own idea of
+    # where to be, as a multiplier on the `intent` and `goal` score terms. 1 is the preset
+    # unchanged; higher makes it weave along the held line instead of taking a wide detour
+    # among the moves that are already safe; 0 is the safety-only A/B. Admission is untouched
+    # either way -- see `--direction-lean` in DodgeHost/HostOptions.cs.
+    [double] $DirectionLean = 1.0,
     # `auto` learns the input-frame rotation from the walked course; a number pins it. See
     # docs/hook/aot/HANDOFF-20261210-STEER-FRAME.md -- one dungeon walked half a turn off.
     [string] $Rotation = 'auto',
@@ -58,6 +65,11 @@ param(
     # never-announced bullet in each zone, and logs the discovered ownership offset.
     # It is off by default because the dumps are ~45 log lines each.
     [switch] $ProjDump,
+    # The collision-grid A/B. The rebuilt probe publishes `drelayMapGrid` from the client's own
+    # MapInfo/Tiles traffic and DodgeHost reads it into the snapshot by default; `-NoGrid` is
+    # the pre-grid build's behaviour (`PathPlanner` -> NoGrid). Same binary, same session
+    # shape, one flag -- see docs/hook/aot/COLLISION-GRID.md.
+    [switch] $NoGrid,
     [switch] $Quiet
 )
 
@@ -74,8 +86,28 @@ $probeLog = Join-Path $probeEvidence 'state.log'
 $game = $null
 
 if (-not $NoLaunch) {
-    if (-not (Test-Path -LiteralPath $dll)) {
-        Write-Host "the probe DLL is not built; building it..."
+    # A STALE DLL IS THE SILENT failure this feature would otherwise ship: `drelayMapGrid` is
+    # in the probe, so an old `DrelayState.dll` still injects and still dodges -- with no walls
+    # and a one-line warning from the host. Rebuild when the source is newer, not only when the
+    # binary is missing.
+    $probeSources = @(
+        (Join-Path $probe 'StateProbe.cpp'),
+        (Join-Path $probe 'StateHost.c'),
+        (Join-Path $probe 'build.ps1')
+    )
+    $needsBuild = -not (Test-Path -LiteralPath $dll)
+    if (-not $needsBuild) {
+        $dllTime = (Get-Item -LiteralPath $dll).LastWriteTimeUtc
+        foreach ($src in $probeSources) {
+            if ((Test-Path -LiteralPath $src) -and
+                (Get-Item -LiteralPath $src).LastWriteTimeUtc -gt $dllTime) {
+                $needsBuild = $true
+                break
+            }
+        }
+    }
+    if ($needsBuild) {
+        Write-Host "the probe needs a build (missing or older than its source); building it..."
         & (Join-Path $probe 'build.ps1')
         if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $dll)) {
             throw "DrelayState.dll is missing at $dll and the build failed"
@@ -113,6 +145,7 @@ spawnlog=1
 hitlog=1
 projmem=1
 projfind=1
+mapgridlog=1
 "@
     Set-Content -LiteralPath (Join-Path $probe 'bin\drelay-state.ini') -Value $ini -Encoding ascii
     if ($ProjDump) {
@@ -152,6 +185,8 @@ Write-Host ""
 Write-Host "================= DODGE RUN ================="
 Write-Host "probe log : $probeLog"
 Write-Host "preset    : $Preset"
+Write-Host "lean      : $DirectionLean"
+Write-Host "grid      : $(if ($NoGrid) { 'OFF (--no-grid A/B)' } else { 'on when drelayMapGrid is published' })"
 Write-Host "duration  : $Seconds s"
 Write-Host ""
 Write-Host "Now: walk through a portal into a dungeon with enemies. Stand in the open"
@@ -175,8 +210,10 @@ $dodgeArgs = @{
     PlayerRadius = $PlayerRadius
     BulletRadius = $BulletRadius
     DiscMargin   = $DiscMargin
+    DirectionLean = $DirectionLean
     Rotation     = $Rotation
 }
+if ($NoGrid) { $dodgeArgs['NoGrid'] = $true }
 if (-not $NoThreatDump) { $dodgeArgs['DumpThreats'] = $true }
 if ($Quiet) { $dodgeArgs['Quiet'] = $true }
 

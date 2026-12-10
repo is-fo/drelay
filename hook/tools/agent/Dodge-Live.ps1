@@ -49,6 +49,11 @@ param(
     [double] $PlayerRadius = 0.25,
     [double] $BulletRadius = 0.16,
     [double] $DiscMargin = 0.15,
+    # Multiplier on the two score terms that point at the direction the player is HOLDING
+    # (`intent` and `goal`), applied after the preset. 1 = the preset unchanged; 2 = twice the
+    # pull, still inside the same admissibility test; 0 = safety only (the A/B's off position).
+    # This is the "more eager to please the held direction" knob -- see HostOptions.cs.
+    [double] $DirectionLean = 1.0,
     # `auto` learns the input-frame rotation from the course the character walks (the 13:14 run
     # walked half a turn off with the old assumed 0); a number pins it, e.g. `-Rotation 3.14159`.
     [string] $Rotation = 'auto',
@@ -58,6 +63,10 @@ param(
     [string] $SpeedTable = '',
     [ValidateSet('auto', 'mem', 'ring')]
     [string] $Source = 'auto',
+    # The collision-grid A/B. The grid is on by default when the rebuilt probe publishes
+    # `drelayMapGrid`; `-NoGrid` hands the solver `Grid = default` (PathPlanner -> NoGrid) and is
+    # the pre-grid build's behaviour. One binary, one flag: the only honest comparison.
+    [switch] $NoGrid,
     [switch] $DumpThreats,
     [switch] $Read,
     [switch] $Stop,
@@ -140,6 +149,7 @@ $hostArgs = @(
     '--speed', (& $num $Speed),
     '--player-radius', (& $num $PlayerRadius),
     '--disc-margin', (& $num $DiscMargin),
+    '--direction-lean', (& $num $DirectionLean),
     '--rotation', $Rotation,
     '--bullet-radius', (& $num $BulletRadius),
     '--max-age', (& $num $MaxAge),
@@ -147,6 +157,7 @@ $hostArgs = @(
     '--log', $log
 )
 if ($DryRun) { $hostArgs += '--dry-run' }
+if ($NoGrid) { $hostArgs += '--no-grid' }
 if ($Quiet) { $hostArgs += '--quiet' }
 if ($DumpThreats) { $hostArgs += '--dump-threats' }
 if ($SpeedTable) { $hostArgs += @('--speed-table', $SpeedTable) }
@@ -156,7 +167,9 @@ foreach ($owner in $IgnoreOwner) { $hostArgs += @('--ignore-owner', "$owner") }
 Write-Host ""
 Write-Host "autododge host"
 Write-Host "  preset     : $Preset"
+Write-Host "  lean       : $DirectionLean (held-direction terms x this; 1 = preset)"
 Write-Host "  source     : $Source"
+Write-Host "  grid       : $(if ($NoGrid) { 'OFF (--no-grid A/B)' } else { 'on when drelayMapGrid is published' })"
 Write-Host "  dry run    : $([bool]$DryRun)"
 Write-Host "  disc       : player $PlayerRadius + margin $DiscMargin (tests against $($PlayerRadius + $DiscMargin))"
 Write-Host "  rotation   : $Rotation (auto learns it from the walked course)"

@@ -291,6 +291,55 @@ namespace Drelay.DodgeHost
                 return c.PresetName == "assist" && c.SampleCount == 21;
             });
 
+            Check("--direction-lean scales intent and goal, and nothing else", () =>
+            {
+                DodgeConfig plain = DodgeLoop.ConfigFor(new HostOptions { Preset = "balanced" });
+                DodgeConfig lean = DodgeLoop.ConfigFor(new HostOptions { Preset = "balanced", DirectionLean = 2.0 });
+                // A preset's own direction terms are what is multiplied, so the check is a ratio
+                // and not a constant: `assist` leans differently and must lean by the same rule.
+                DodgeConfig assist = DodgeLoop.ConfigFor(new HostOptions { Preset = "assist", DirectionLean = 2.0 });
+                DodgeConfig assistPlain = DodgeLoop.ConfigFor(new HostOptions { Preset = "assist" });
+                return Math.Abs(lean.WeightIntent - (plain.WeightIntent * 2.0f)) < 1e-4
+                    && Math.Abs(lean.WeightGoal - (plain.WeightGoal * 2.0f)) < 1e-4
+                    && Math.Abs(assist.WeightIntent - (assistPlain.WeightIntent * 2.0f)) < 1e-4
+                    && Math.Abs(assist.WeightGoal - (assistPlain.WeightGoal * 2.0f)) < 1e-4
+                    // The safety and continuity terms are the experiment's control, so they must
+                    // not move -- a lean that also softened admission's neighbours would be a
+                    // different test wearing this one's name.
+                    && lean.WeightResolve == plain.WeightResolve
+                    && lean.WeightClearance == plain.WeightClearance
+                    && lean.WeightDurability == plain.WeightDurability
+                    && lean.WeightHeading == plain.WeightHeading
+                    && lean.WeightPath == plain.WeightPath
+                    && lean.WeightLateral == plain.WeightLateral
+                    && lean.WeightMove == plain.WeightMove;
+            });
+
+            Check("--direction-lean parses, and 0 is a legal off position", () =>
+            {
+                string err;
+                HostOptions lean = HostOptions.Parse(new[] { "live", "--direction-lean", "2.5" }, out err);
+                bool leanOk = err == null && Math.Abs(lean.DirectionLean - 2.5) < 1e-9;
+                HostOptions off = HostOptions.Parse(new[] { "live", "--direction-lean", "0" }, out err);
+                bool offOk = err == null && off.DirectionLean == 0.0;
+                DodgeConfig offConfig = DodgeLoop.ConfigFor(off);
+                HostOptions tooBig = HostOptions.Parse(new[] { "live", "--direction-lean", "11" }, out err);
+                return leanOk && offOk && tooBig != null && err != null
+                    && offConfig.WeightIntent == 0.0f && offConfig.WeightGoal == 0.0f;
+            });
+
+            Check("the held-direction metric is in degrees and wraps at 180", () =>
+            {
+                // The lean's outcome metric, asserted on the two ways it can lie: units and the
+                // wrap. `-3.1` against `+3.1` is 4.77 degrees apart, not 355.23.
+                double close = DodgeLoop.HeldDirectionDegrees(0.10f, -0.10f);
+                double wrap = DodgeLoop.HeldDirectionDegrees(-3.1f, 3.1f);
+                double half = DodgeLoop.HeldDirectionDegrees((float)Math.PI, 0.0f);
+                return Math.Abs(close - (0.20 * 180.0 / Math.PI)) < 0.01
+                    && wrap > 4.0 && wrap < 5.5
+                    && Math.Abs(half - 180.0) < 0.01;
+            });
+
             Check("a frozen frame counter is not death", () =>
             {
                 // The live defect: `Shared.frames` is published as 0, so a host that watched it
@@ -846,9 +895,172 @@ namespace Drelay.DodgeHost
                 return Math.Abs(frame.Offset) < 0.35;
             });
 
+            Check("a collision window with a wall makes PathPlanner detour (Found)", () =>
+            {
+                // The fixture is the shape a corridor has: the goal ray goes east, a wall at
+                // world x=5 blocks it from y=-12..12 except a one-cell gap at y=5. The path
+                // must therefore be longer than the straight line and its first waypoint must
+                // point north (toward the gap), not at the goal.
+                DodgeSnapshot s = NewSnapshot(options, now);
+                s.Player.X = 0.0f;
+                s.Player.Y = 0.0f;
+                s.Player.SpeedPerSecond = 10.0f;
+                s.Grid = WallGrid(0.0f, 0.0f, 5);
+                PathPlanner planner = new PathPlanner(DodgeLoop.ConfigFor(options));
+                planner.Plan(s, 0.0f, true, 0.16f, 0.16f, 0.4f);
+                // The straight run to the ray's target is ~14 units; the only route is through
+                // the gap, so a path noticeably longer than that is the detour. (The waypoint
+                // sits late on the path and its heading is only a couple of degrees off the
+                // goal here -- the search really does go east first, then round -- so the
+                // length is the evidence, not the heading.)
+                return planner.Reason == PathReason.Found
+                    && planner.WaypointValid
+                    && planner.Length > 15.0f
+                    && planner.Stats.PathsFound == 1
+                    && planner.Stats.WallCrossings == 0;
+            });
+
+            Check("the same frame with no grid is NoGrid, not 'a map with no walls'", () =>
+            {
+                DodgeSnapshot s = NewSnapshot(options, now);
+                s.Player.X = 0.0f;
+                s.Player.Y = 0.0f;
+                s.Player.SpeedPerSecond = 10.0f;
+                s.Grid = default(CollisionWindow);
+                PathPlanner planner = new PathPlanner(DodgeLoop.ConfigFor(options));
+                planner.Plan(s, 0.0f, true, 0.16f, 0.16f, 0.4f);
+                return planner.Reason == PathReason.NoGrid
+                    && !planner.WaypointValid
+                    && planner.Stats.NoGridFrames == 1
+                    && planner.Stats.PathsFound == 0;
+            });
+
+            Check("the solver's planner consumes the snapshot grid and the waypoint detours", () =>
+            {
+                // The end-to-end version of the two checks above: the same `DodgeSolver.Decide`
+                // the live loop calls, with the grid in the snapshot. `WeightPath` can only
+                // contribute if the planner found a waypoint; `WaypointHeading` different from
+                // the east goal is that contribution, and `NoGrid` without the grid is the
+                // honest degradation.
+                DodgeSnapshot s = NewSnapshot(options, now);
+                s.Player.X = 0.0f;
+                s.Player.Y = 0.0f;
+                s.Player.SpeedPerSecond = 10.0f;
+                s.Player.Moving = true;
+                s.Player.IntentValid = true;
+                s.Player.IntentRadians = 0.0f;
+                s.Grid = WallGrid(0.0f, 0.0f, 5);
+                // A bullet coming down the y axis at the player: the frame has a real threat
+                // and a real Move, exactly the shape the live loop decides on.
+                AddLiveLine(s, 0.0f, 4.0f, 0.0f, -10.0f, 0.2f);
+                DodgeSolver withGrid = NewSolver(options);
+                DodgeDecision dWith = withGrid.Decide(s);
+                bool ran = withGrid.Path.Reason == PathReason.Found
+                           && withGrid.Path.Stats.PathsFound > 0
+                           && withGrid.Path.WaypointValid
+                           && withGrid.Path.Length > 15.0f;
+
+                // THE PATH TERM'S OWN A/B. Same snapshot, same grid, same threat; the only
+                // difference is `WeightPath`. The chosen candidate is the same (the fan and the
+                // threat dominate here), so the score delta IS the path term: ~1.0 with the
+                // shipped weight and 0 without. That is the proof that `WeightPath` stopped
+                // being multiplied by an empty waypoint.
+                DodgeConfig noPath = DodgeLoop.ConfigFor(options);
+                noPath.WeightPath = 0.0f;
+                DodgeSolver withoutWeight = new DodgeSolver(noPath);
+                DodgeSnapshot sameFrame = NewSnapshot(options, now);
+                sameFrame.Player.X = 0.0f;
+                sameFrame.Player.Y = 0.0f;
+                sameFrame.Player.SpeedPerSecond = 10.0f;
+                sameFrame.Player.Moving = true;
+                sameFrame.Player.IntentValid = true;
+                sameFrame.Player.IntentRadians = 0.0f;
+                sameFrame.Grid = WallGrid(0.0f, 0.0f, 5);
+                AddLiveLine(sameFrame, 0.0f, 4.0f, 0.0f, -10.0f, 0.2f);
+                DodgeDecision dNoPath = withoutWeight.Decide(sameFrame);
+
+                DodgeSnapshot noGrid = NewSnapshot(options, now);
+                noGrid.Player.X = 0.0f;
+                noGrid.Player.Y = 0.0f;
+                noGrid.Player.SpeedPerSecond = 10.0f;
+                noGrid.Player.Moving = true;
+                noGrid.Player.IntentValid = true;
+                noGrid.Player.IntentRadians = 0.0f;
+                noGrid.Grid = default(CollisionWindow);
+                AddLiveLine(noGrid, 0.0f, 4.0f, 0.0f, -10.0f, 0.2f);
+                DodgeSolver without = NewSolver(options);
+                without.Decide(noGrid);
+                return ran
+                    && withGrid.Path.Reason == PathReason.Found
+                    && dWith.Action == DodgeAction.Move
+                    && dNoPath.Action == DodgeAction.Move
+                    && Math.Abs(dWith.HeadingRadians - dNoPath.HeadingRadians) < 0.02f
+                    && dWith.Score > dNoPath.Score + 0.1f
+                    && without.Path.Reason == PathReason.NoGrid
+                    && without.Path.Stats.NoGridFrames == 1;
+            });
+
+            Check("a window from another world generation is not live", () =>
+            {
+                MapGridSnapshot ok = new MapGridSnapshot();
+                ok.Magic = MapGridBlock.MagicValue;
+                ok.Present = 1;
+                ok.Generation = 3;
+                ok.WindowGeneration = 3;
+                ok.Width = 8;
+                ok.Height = 8;
+                ok.Cells = new byte[64];
+                MapGridSnapshot stale = new MapGridSnapshot();
+                stale.Magic = ok.Magic;
+                stale.Present = 1;
+                stale.Generation = 4;
+                stale.WindowGeneration = 3;
+                stale.Width = 8;
+                stale.Height = 8;
+                stale.Cells = new byte[64];
+                MapGridSnapshot absent = new MapGridSnapshot();
+                absent.Magic = ok.Magic;
+                absent.Present = 0;
+                absent.Generation = 3;
+                absent.WindowGeneration = 3;
+                absent.Width = 8;
+                absent.Height = 8;
+                absent.Cells = new byte[64];
+                return DodgeLoop.GridIsLive(ok)
+                    && !DodgeLoop.GridIsLive(stale)
+                    && !DodgeLoop.GridIsLive(absent)
+                    && !DodgeLoop.GridIsLive(null);
+            });
+
             Console.WriteLine();
             Console.WriteLine("{0}/{1} PASS", _passed, _passed + _failed);
             return _failed == 0 ? 0 : 1;
+        }
+
+        /// <summary>
+        /// A 128x128 window centred on the player, with a vertical wall at `wallWorldX` spanning
+        /// world y=-12..12 except a one-cell gap at y=5. `CollisionWindow` indexing is the game's
+        /// truncating `[x,y]` convention, stored row-major `[y][x]`.
+        /// </summary>
+        private static CollisionWindow WallGrid(float px, float py, int wallWorldX)
+        {
+            const int size = 128;
+            CollisionWindow g = default(CollisionWindow);
+            g.Present = true;
+            g.OriginX = (int)px - size / 2;
+            g.OriginY = (int)py - size / 2;
+            g.Width = size;
+            g.Height = size;
+            g.Cells = new byte[size * size];
+            int wallCx = wallWorldX - g.OriginX;
+            for (int wy = -12; wy <= 12; wy++)
+            {
+                if (wy == 5) continue;   // the gap the detour has to find
+                int cy = wy - g.OriginY;
+                if (cy < 0 || cy >= size) continue;
+                g.Cells[(cy * size) + wallCx] = 5;
+            }
+            return g;
         }
 
         private static DodgeSolver NewSolver(HostOptions options)

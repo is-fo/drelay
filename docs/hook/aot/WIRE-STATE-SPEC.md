@@ -413,7 +413,7 @@ enemy. Conversely `GmUpdate` itself buffers stats for unknown object ids (`World
 | **AoE telegraph (target/radius/delay)** | **Available but irregular** | `Aoes2` (161) with per-shape decoding; `Aoes` (157) legacy. |
 | **Lasers / sweeps** | **Available** | geometry + duration + target as in §2.5. |
 | **Status effects** | **Available** | stat 78/79, 9-byte entries (§2.1); sufficient for slow/paralyze/confuse state. |
-| **Collision grid** | **Available, hard to decode** | `Tiles` (10), delta/RLE (`CLIENT-FINDINGS.md:748-775`); or ship the map data. |
+| **Collision grid** | **Available, decoded and published** | `Tiles` (10), delta/RLE (`CLIENT-FINDINGS.md:748-775`); the probe now publishes a windowed block (`COLLISION-GRID.md`). The `Tilemap.NoWalk` half is client static data, not on the wire. |
 
 **Bottom line.** A plaintext tap gets *all the inputs the server sends*: local id and 5 Hz
 position, every entity's id/type/HP and 5 Hz position, every projectile's complete spawn record,

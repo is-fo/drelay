@@ -7,7 +7,7 @@
 // read, not a compile error -- which is why the numbers are named constants here rather
 // than buried in expressions.
 //
-// The four blocks:
+// The five blocks:
 //
 //   drelayState        the live state seam: player position, health, the command cells
 //                      `cmdAngle` (188) / `cmdSteer` (192), and the actuator's own
@@ -23,6 +23,11 @@
 //                      128 bytes, then `count` records of 24 bytes.  Doubly written
 //                      under an odd/even `seq`.  This is the *positions*, which the
 //                      wire cannot carry after the spawn (PROJECTILE-MEMORY.md).
+//   drelayMapGrid      a 128x128 window of the client's own collision array, decoded
+//                      from `MapInfo` (0x05) and `Tiles` (0x0A): header 128 bytes,
+//                      then row-major cells.  Doubly written under `seq`.
+//                      This is the walls, which the
+//                      solver's rules 1/2/3 and `PathPlanner` need (COLLISION-GRID.md).
 //
 // WHY `Stopwatch.GetTimestamp()` IS THE RIGHT CLOCK FOR `ProjRec.qpc`.
 // On Windows the probe fills that field from `QueryPerformanceCounter`, and .NET's
@@ -888,6 +893,250 @@ namespace Drelay.DodgeHost
             first = Next;
             count = (int)pending;
             Next = head;
+        }
+    }
+
+    /// <summary>
+    /// One consistent read of `drelayMapGrid`, the client's collision grid windowed on the
+    /// player.
+    ///
+    /// WHY A WINDOW AND NOT THE GRID.  The client's real grid is `byte[MapInfo.Width,
+    /// MapInfo.Height]` and some maps are huge (the Dominion capture is 2698x2634 = 7.1 MB),
+    /// while a decision only ever touches the few units around the player.  The probe keeps
+    /// the whole grid and publishes the 128x128 window the managed adapter used
+    /// (`DodgeAdapter.GridRadius = 64`), which is also comfortably inside `PathPlanner`'s
+    /// 192x192 fixed buffers.  `OriginX/OriginY` are the truncated world cell of the window's
+    /// [0,0], so the host copies the cells into `CollisionWindow` without re-deriving them.
+    /// </summary>
+    public sealed class MapGridSnapshot
+    {
+        public uint Magic;
+        public uint Version;
+        public uint Pid;
+        public long Seq;
+        public long Frames;
+        public int Present;          // 1 = a MapInfo has been seen and the cells are current
+        public int Width;
+        public int Height;
+        public int OriginX;
+        public int OriginY;
+        public int MapWidth;
+        public int MapHeight;
+        public uint Generation;      // rises on every MapInfo; identity of the world
+        public uint WindowGeneration;// the generation the cells belong to
+        public long MapInfoFrames;
+        public long TileFrames;
+        public long TileRejected;
+        public long CollisionCells;  // nonzero cells in the FULL grid (diagnostic)
+        public long LastTileQpc;
+        public int WindowChanges;
+        public int TilesBeforeMap;
+        public int LastReject;
+        public byte[] Cells = Array.Empty<byte>();
+
+        public bool Valid => Magic == MapGridBlock.MagicValue;
+        public bool Writing => (Seq & 1) != 0;
+    }
+
+    /// <summary>
+    /// `drelayMapGrid`, opened by name.  The producer double-writes `seq` (odd while a
+    /// window is being copied), so a torn read is retried, never half-used -- the same
+    /// contract as `drelayProjMem`.
+    ///
+    /// AN OLD PROBE SIMPLY HAS NO BLOCK, and that is not an error: the host keeps reading
+    /// `Grid = default`, the planner says `NoGrid`, and the wire dodge behaves exactly as
+    /// before this feature.  "The block is absent" and "the map is unwalled" are therefore
+    /// different states, which is the whole point.
+    /// </summary>
+    public sealed class MapGridBlock : IDisposable
+    {
+        public const string Name = "drelayMapGrid";
+        public const uint MagicValue = 0x474D5244u;   // "DRMG"
+        public const uint VersionValue = 1u;
+        public const int HeaderBytes = 128;
+        public const int Window = 128;
+        public const int CellBytes = Window * Window;
+
+        private const int OffMagic = 0;
+        private const int OffVersion = 4;
+        private const int OffPid = 8;
+        private const int OffSeq = 16;
+        private const int OffFrames = 24;
+        private const int OffPresent = 32;
+        private const int OffWidth = 36;
+        private const int OffHeight = 40;
+        private const int OffOriginX = 44;
+        private const int OffOriginY = 48;
+        private const int OffMapWidth = 52;
+        private const int OffMapHeight = 56;
+        private const int OffGeneration = 60;
+        private const int OffWindowGeneration = 64;
+        private const int OffMapInfoFrames = 72;
+        private const int OffTileFrames = 80;
+        private const int OffTileRejected = 88;
+        private const int OffCollisionCells = 96;
+        private const int OffLastTileQpc = 104;
+        private const int OffWindowChanges = 112;
+        private const int OffTilesBeforeMap = 116;
+        private const int OffLastReject = 120;
+        private const int OffCells = 128;
+
+        private MemoryMappedFile _map;
+        private MemoryMappedViewAccessor _view;
+        // A published window changes only when the producer has new cells (a Tiles/MapInfo
+        // event or a cell-boundary crossing), so re-decoding the same `seq` every 20 ms is
+        // waste. The cached snapshot is immutable after construction, which is why the host
+        // can keep the previous frame's `_gridSnap` safely.
+        private MapGridSnapshot _cached;
+        private long _cachedSeq = long.MinValue;
+
+        private MapGridBlock(MemoryMappedFile map, MemoryMappedViewAccessor view)
+        {
+            _map = map;
+            _view = view;
+        }
+
+        public uint Magic => _view.ReadUInt32(OffMagic);
+        public uint Version => _view.ReadUInt32(OffVersion);
+        public uint Pid => _view.ReadUInt32(OffPid);
+
+        public static MapGridBlock Open()
+        {
+            string attempts = "";
+            foreach (MemoryMappedFileRights rights in new[]
+                     {
+                         MemoryMappedFileRights.ReadWrite,
+                         MemoryMappedFileRights.FullControl,
+                         MemoryMappedFileRights.Read,
+                     })
+            {
+                try
+                {
+                    MemoryMappedFile map = MemoryMappedFile.OpenExisting(Name, rights);
+                    try
+                    {
+                        MemoryMappedViewAccessor view = rights == MemoryMappedFileRights.Read
+                            ? map.CreateViewAccessor(0, 0, MemoryMappedFileAccess.Read)
+                            : map.CreateViewAccessor();
+                        return new MapGridBlock(map, view);
+                    }
+                    catch
+                    {
+                        map.Dispose();
+                        throw;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    attempts += " [" + rights + ": " + ex.GetType().Name + "]";
+                }
+            }
+            throw new UnauthorizedAccessException("drelayMapGrid could not be opened." + attempts);
+        }
+
+        /// <summary>
+        /// Reads one consistent window.  A block that is not the probe's, is from a future
+        /// version, or whose dimensions exceed what `PathPlanner` can search is refused with
+        /// an error; the caller turns that into `NoGrid` (never into "no walls").
+        /// </summary>
+        public bool TryRead(out MapGridSnapshot snapshot, out string error)
+        {
+            snapshot = null;
+            error = null;
+            for (int attempt = 0; attempt < 8; attempt++)
+            {
+                long before = _view.ReadInt64(OffSeq);
+                if ((before & 1) != 0) continue;
+                if (before == _cachedSeq && _cached != null)
+                {
+                    // `MapInfo` invalidates a world by writing `present`/`generation`
+                    // without touching the cells (so a consumer cannot read old cells under
+                    // a new generation). Those two fields must therefore be re-read before
+                    // the cached window is trusted, not only `seq`.
+                    int cachedPresent = _view.ReadInt32(OffPresent);
+                    uint cachedGeneration = _view.ReadUInt32(OffGeneration);
+                    if (cachedPresent == _cached.Present && cachedGeneration == _cached.Generation)
+                    {
+                        snapshot = _cached;
+                        return true;
+                    }
+                }
+
+                uint magic = _view.ReadUInt32(OffMagic);
+                if (magic != MagicValue)
+                {
+                    error = string.Format("not the probe's block (magic 0x{0:X8})", magic);
+                    return false;
+                }
+                uint version = _view.ReadUInt32(OffVersion);
+                if (version > VersionValue)
+                {
+                    error = "unsupported block version " + version
+                            + " (this host reads 1.." + VersionValue + ")";
+                    return false;
+                }
+                int width = _view.ReadInt32(OffWidth);
+                int height = _view.ReadInt32(OffHeight);
+                // The planner's buffers are 192x192.  A larger window is a producer bug, and
+                // truncating it silently would search a different window than the probe
+                // published, so refuse.
+                if (width < 0 || height < 0 || width > 192 || height > 192
+                    || (long)width * height > CellBytes)
+                {
+                    error = "window " + width + "x" + height + " is outside 0..192";
+                    return false;
+                }
+                int cells = width * height;
+                long need = HeaderBytes + cells;
+                if (need > _view.Capacity)
+                {
+                    error = "the view is " + _view.Capacity + " bytes, " + need + " needed";
+                    return false;
+                }
+
+                MapGridSnapshot s = new MapGridSnapshot();
+                s.Magic = magic;
+                s.Version = version;
+                s.Pid = _view.ReadUInt32(OffPid);
+                s.Frames = _view.ReadInt64(OffFrames);
+                s.Present = _view.ReadInt32(OffPresent);
+                s.Width = width;
+                s.Height = height;
+                s.OriginX = _view.ReadInt32(OffOriginX);
+                s.OriginY = _view.ReadInt32(OffOriginY);
+                s.MapWidth = _view.ReadInt32(OffMapWidth);
+                s.MapHeight = _view.ReadInt32(OffMapHeight);
+                s.Generation = _view.ReadUInt32(OffGeneration);
+                s.WindowGeneration = _view.ReadUInt32(OffWindowGeneration);
+                s.MapInfoFrames = _view.ReadInt64(OffMapInfoFrames);
+                s.TileFrames = _view.ReadInt64(OffTileFrames);
+                s.TileRejected = _view.ReadInt64(OffTileRejected);
+                s.CollisionCells = _view.ReadInt64(OffCollisionCells);
+                s.LastTileQpc = _view.ReadInt64(OffLastTileQpc);
+                s.WindowChanges = _view.ReadInt32(OffWindowChanges);
+                s.TilesBeforeMap = _view.ReadInt32(OffTilesBeforeMap);
+                s.LastReject = _view.ReadInt32(OffLastReject);
+
+                byte[] bytes = new byte[cells];
+                if (cells > 0) _view.ReadArray(OffCells, bytes, 0, cells);
+
+                long after = _view.ReadInt64(OffSeq);
+                if (after != before) continue;      // a window was written during the read
+                s.Seq = before;
+                s.Cells = bytes;
+                _cached = s;
+                _cachedSeq = before;
+                snapshot = s;
+                return true;
+            }
+            error = "seq never settled (the probe writes every tick)";
+            return false;
+        }
+
+        public void Dispose()
+        {
+            if (_view != null) { _view.Dispose(); _view = null; }
+            if (_map != null) { _map.Dispose(); _map = null; }
         }
     }
 }

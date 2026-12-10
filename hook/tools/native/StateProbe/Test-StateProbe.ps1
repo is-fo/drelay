@@ -448,6 +448,38 @@ Check 'the vote gate reports its coverage while learning' `
     ($gate -and [int]$gate.Matches[0].Groups[3].Value -gt 0 -and [int]$gate.Matches[0].Groups[2].Value -gt 0) `
     $(if ($gate) { $gate.Line.Trim() } else { '' })
 
+# ---------------------------------------------------------------------------
+# The collision grid (`drelayMapGrid`).  MapInfo (0x05) names the client's grid
+# and Tiles (0x0A) is the authoritative collision map.  World A's SECOND Tiles
+# packet clears the wall the first one put at (91,50) -- a tile listed with no
+# collision run clears a wall, because World.cs applies every tile -- and world
+# B's new MapInfo must drop world A's cells entirely ((90,50) reads 0).
+# ---------------------------------------------------------------------------
+Write-Host "`ncollision grid from MapInfo and Tiles packets:`n"
+$mgLog = Join-Path $outDir 'world-mapgrid.log'
+$mgSidecar = Join-Path $outDir 'world-mapgrid.log.mapgrid'
+if (Test-Path -LiteralPath $mgLog) { Remove-Item -LiteralPath $mgLog -Force }
+if (Test-Path -LiteralPath $mgSidecar) { Remove-Item -LiteralPath $mgSidecar -Force }
+$env:SH_MAPGRID = '1'
+$mgExit = Invoke-Host @('--world', $dll, $mgLog, '6')
+Remove-Item Env:\SH_MAPGRID -ErrorAction SilentlyContinue
+$mgt = if (Test-Path -LiteralPath $mgLog) { Get-Content -LiteralPath $mgLog } else { @() }
+$mgf = if (Test-Path -LiteralPath $mgSidecar) { Get-Content -LiteralPath $mgSidecar } else { @() }
+
+Check 'the map-grid host exits 0' ($mgExit -eq 0) "exit $mgExit"
+Check 'MapInfo A publishes world generation 1 at 200x200' `
+    (($mgt | Select-String -SimpleMatch 'mapgrid world gen=1 map=200x200').Count -ge 1)
+Check 'MapInfo B publishes world generation 2 at 120x160' `
+    (($mgt | Select-String -SimpleMatch 'mapgrid world gen=2 map=120x160').Count -ge 1)
+Check 'Tiles packets are decoded and applied to the full grid' `
+    (($mgt | Select-String -Pattern 'mapgrid tiles gen=1 n=\d+ runs=\d+ cells=\d+').Count -ge 1)
+$mgA = $mgf | Select-String -SimpleMatch 'mapgrid fixture A PASS' | Select-Object -First 1
+Check 'world A: a listed tile clears, the cells and generation agree' `
+    ($null -ne $mgA) $(if ($mgA) { $mgA.Line.Trim() } else { '' })
+$mgB = $mgf | Select-String -SimpleMatch 'mapgrid fixture B PASS' | Select-Object -First 1
+Check 'world B drops world A cells and carries its own' `
+    ($null -ne $mgB) $(if ($mgB) { $mgB.Line.Trim() } else { '' })
+
 Write-Host ""
 if ($failed -eq 0) {
     Write-Host "PASS  0 failed" -ForegroundColor Green

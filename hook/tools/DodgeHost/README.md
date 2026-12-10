@@ -31,7 +31,7 @@ The operator wrapper is [`../agent/Dodge-Live.ps1`](../agent/Dodge-Live.ps1) (`-
 `../agent/Start-DodgeRun.ps1` is the one-command live session (it writes `projmem=1` and
 `hitlog=1`).
 
-## The four blocks
+## The five blocks
 
 The contracts are pinned by `static_assert` in
 [`../native/StateProbe/StateProbe.cpp`](../native/StateProbe/StateProbe.cpp); this host reads
@@ -43,6 +43,7 @@ them by offset in [`ProbeMemory.cs`](ProbeMemory.cs).
 | `drelayProjectiles` | 256 × 80-byte spawn records (`ProjRec`), header 48 | `ThreatBook` rebuilds each spawn as a fan of straight lines (fallback) |
 | `drelayHits` | 256 × 24-byte hit records (`HitRec`), header 48 | prunes the wire model's bullet a `ProjHit` names, and measures it |
 | `drelayProjMem` | 128-byte header + 512 records: version 1 is 24 bytes (`x, y, vx, vy, mt, serial`); version 2 is 48 and adds `radius, speed, lifetime, damage, owner, size` | `ProjMemThreats` re-anchors each threat on the observed position and velocity, uses the node's own collision disc and damage, and drops the client's own shots |
+| `drelayMapGrid` | 128-byte header + 128×128 cells: `present`, window origin/dims, the client's `mapWidth/mapHeight`, a world `generation`, and `windowGeneration` (the generation the cells came from) | copied into `DodgeSnapshot.Grid` each frame; `PathPlanner` and `Admit`'s wall rules read it. Absent/stale -> `NoGrid` |
 
 `drelayHits` is optional: a probe built before `ProjHit` existed simply has no hit ring, the
 fallback removes bullets by age only, and the host says so once. `drelayProjMem` is optional
@@ -99,9 +100,15 @@ course           = atan2 of the live player displacement, world-space, when the 
 speed            = measured from consecutive positions; `--player-speed` is the fallback
 ```
 
-The collision grid is **not** supplied on this seam, so the solver's wall rules and the
-`PathPlanner` are inert (`Grid = default`); the client's own collision is the only wall
-handling. Supplying a real terrain window is remote's open work item 2.
+The collision grid **is** supplied by the rebuilt probe. `drelayMapGrid` carries a 128×128
+window of the client's own `byte[MapInfo.Width, MapInfo.Height]`, decoded from the `MapInfo`
+(0x05) and `Tiles` (0x0A) traffic the client receives, and the host copies it into
+`DodgeSnapshot.Grid`. `PathPlanner` now runs, and rules 1/2/3 (bounds, walkable destination,
+swept path) refuse moves the client's own collision would refuse. An absent block, a window
+from another world generation, or `--no-grid` still reads as `NoGrid` — **not** as a map with
+no walls. The one deliberate omission is `Tilemap.NoWalk` (the black-void half), which is
+client static data not on the wire; see [`docs/hook/aot/COLLISION-GRID.md`](../../../docs/hook/aot/COLLISION-GRID.md)
+for the consequence and the A/B.
 
 ## The disc, and why it carries a margin
 
@@ -123,6 +130,36 @@ It is applied once, in `DodgeLoop.PlayerRadiusFor`, so rules 4/5/6, the `stand` 
 early-outs, the decision window and the escape gate all see the same number. `--disc-margin 0`
 is the client's test, byte for byte; the default is 0.15 (half a 30 ms sample of a 10 u/s
 bullet, and about one step of the player's own body).
+
+## The held direction, and `--direction-lean`
+
+A safe move is not necessarily a pleasant one. When the player holds a direction into a
+dense pattern, the solver's admissible set is the moves that clear the disc -- and if the
+straight line is refused it will happily take a wide detour, because among the moves that
+remain the safety terms are flat and the direction terms are too quiet to notice. Manual play
+does the opposite: it weaves *through* the pattern along the line the player chose. That
+difference is a preference, not an admission rule.
+
+`--direction-lean N` scales the two terms that point at the held direction -- `intent`
+(`WeightIntent`, alignment with `GameInput.MoveAngle`) and `goal` (`WeightGoal`, progress
+along the resolved goal, which is the held intent whenever `Moving && IntentValid`) -- after
+the preset is applied. `1` is the preset unchanged, `2` doubles both, `0` removes them. It
+does not touch `Admit`, the `IntentSafe` early-out, the escape gate or any safety weight, so
+it can only re-rank moves that already passed the client's own collision test; the worst it
+can do is prefer a tighter *admissible* path over a roomier one.
+
+The presets move this in a bundle: `assist` is intent 0.90 / goal 1.60 against `balanced`'s
+0.40 / 0.90, but it also softens `resolve`, `clearance` and `move`, raises `WeightHeading`
+and (the big one) turns `StandStops` off. Use `assist` for a coherent "safety net, not a
+pilot" character, and `--direction-lean` when the question is only "does the dodge feel
+better when it fights the held direction less".
+
+It is measurable from the run rather than only felt. Every decision line carries `intent=`
+(the world-frame `GameInput.MoveAngle`, or `-` with the hand off the key) and `goal=` (the
+heading the goal term scored), and the final `dodge source …` line adds `hid=` (mean
+`|heading − intent|` in degrees over the emitted moves that had a held direction), `hid30=`
+(the share within 30°) and `hidn=` (the moves measured). Two lean values, compared on those
+three numbers and the hit count, are the A/B.
 
 ## The input frame, and why it is measured
 
@@ -192,6 +229,7 @@ typo would otherwise look like a calibrated run. Types absent from the table kee
 |---|---|
 | `--rotation N\|auto` | `WorldRotation` in radians, or `auto` to learn it from the course the character walks (default; see below) |
 | `--disc-margin N` | air kept around the client's collision disc, world units (default 0.15; 0 = the client's own hit test) |
+| `--direction-lean N` | multiplier on the two terms that point at the held direction, `intent` and `goal`, after the preset (default 1; 0 = safety only; admission untouched) |
 | `--max-age N` | drop spawns older than N seconds (default 2.0; the ring is an event queue) |
 | `--lifetime N` | freeze samples past N seconds (default 2.0; `ProjDesc.Lifetime` is not on the wire) |
 | `--max-threats N` | trajectory cap, nearest first (default 96) |
@@ -199,6 +237,7 @@ typo would otherwise look like a calibrated run. Types absent from the table kee
 | `--gap-units degree\|radian` | `AngleGap` units (degree is the measured convention) |
 | `--ignore-owner N` | drop an owner id (repeatable; the wire has no local-player id) |
 | `--source auto\|ring\|mem` | threat source: memory when armed (default), wire only, or memory only |
+| `--no-grid` | ignore `drelayMapGrid`: the pre-grid A/B (`PathPlanner` says `NoGrid`) |
 | `--dump-threats` | one line per threat per decision |
 | `--speed-table PATH` | per-owner-type speeds for the wire fallback |
 | `--log PATH` | one line per decision, plus hits and, with the flag, threats |
@@ -212,11 +251,12 @@ not the probe's / `3` the movement integrator is not hooked / `4` `drelayState` 
 
 ## Tests
 
-`Test-DodgeHost.ps1` is the host's offline coverage: the 55 in-process `selftest` checks (the
+`Test-DodgeHost.ps1` is the host's offline coverage: the 62 in-process `selftest` checks (the
 adapter, the fan/hit model, the speed table, the live set's keying/removal/re-anchor rules,
 collision radius/damage, own-shot exclusion with and without the ownership pair, the
 health clamp and the liveness guard, the `--disc-margin` arithmetic, the motion-aware
-threat gate, the snapshot-median disc fallback, and the input-frame calibration), the `sim`
+threat gate, the snapshot-median disc fallback, the input-frame calibration, the
+`PathPlanner` wall/detour/NoGrid checks and the world-generation identity check), the `sim`
 live loop, and `read` against
 memory-mapped blocks this script builds with the probe's layout — including the hit-ring
 offsets, a hit that must prune its threat, the `--dump-threats` line, a `--speed-table` that
@@ -224,3 +264,6 @@ must change the predicted position, a version-2 `drelayProjMem` fixture whose tw
 one enemy and one own shot (only the enemy may become a threat), and a version-1 fixture that
 must stay hostile because ownership is unknown. The `read` layer is the one that catches a
 field that moved: selftest and sim would both still pass while every live decision was wrong.
+It also builds a `drelayMapGrid` window and asserts both sides of the copy: the block's header
+and origin arrive as a `CollisionWindow`, the player's cell `Walkable()==1`, the fixture wall's
+cell `Walkable()==0`, and `--no-grid` turns the same frame into the pre-grid path.

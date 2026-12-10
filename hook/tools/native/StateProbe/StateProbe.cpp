@@ -506,6 +506,13 @@ static void DirectCallsFromFrame(void);
 // allowed from).
 static void ProjMemFrame(void);
 
+// The collision grid (defined with `drelayMapGrid` below).  The two handlers run
+// on the net thread under `g_wireLock`; `MapGridFrame` runs on the tick thread and
+// is called from the TOP of ProjMemFrame so the grid never depends on projmode.
+static void MapGridOnMapInfo(const unsigned char* payload, unsigned int plen);
+static void MapGridOnTiles(const unsigned char* payload, unsigned int plen);
+static void MapGridFrame(void);
+
 // The walk's state, declared here because the periodic snapshot and the shared
 // block report it; the walk itself and its configuration live further down.
 static volatile LONG g_pmState = 0;
@@ -1031,6 +1038,16 @@ static void OnFrame(const char* dir, const unsigned char* frame, unsigned int le
         QueryPerformanceCounter(&q);
         InterlockedExchange64(&g_lastMoveQpc, q.QuadPart);
         InterlockedIncrement64(&g_moveSeq);
+    }
+    else if (_stricmp(dir, "R") == 0 && id == 0x05)
+    {
+        // MapInfo: the client's grid size.  S->C (recv) like Tiles.
+        MapGridOnMapInfo(payload, len - 4);
+    }
+    else if (_stricmp(dir, "R") == 0 && id == 0x0A)
+    {
+        // Tiles: the collision grid, applied exactly as World.cs does.
+        MapGridOnTiles(payload, len - 4);
     }
     else if (_stricmp(dir, "R") == 0 && id == 0x46 && len >= 8)
     {
@@ -1660,6 +1677,591 @@ static_assert(offsetof(PmShared, radiusOff) == 124, "radiusOff is read by the do
 
 static PmShared* g_pm = NULL;
 static HANDLE     g_pmMap = NULL;
+
+// ===========================================================================
+//  Collision grid (`drelayMapGrid`).
+//
+//  WHY THIS EXISTS.  The dodge needs the map's collision cells as a plain array
+//  around the player.  The wire carries them in two packets the client already
+//  understands completely:
+//
+//    MapInfo (0x05, S->C)  string8 Name, string8 AssetName, varint Width,
+//                          varint Height, then fields we do not need.
+//    Tiles   (0x0A, S->C)  varint TileCount, per tile { varint Type, dX, dY }
+//                          with running X,Y accumulators, then varint
+//                          CollisionRunCount, per run a varint
+//                          (gap << 1) | (collision == 5).
+//
+//  THEN THE CLIENT APPLIES EVERY TILE LISTED IN THE PACKET:
+//  `World.cs` does `array[tile.X, tile.Y] = tile.Collision` for each one, so a
+//  tile listed with no collision run CLEARS a wall a previous Tiles packet put
+//  there.  Only nonzero collisions ride the run list.  This block mirrors that
+//  rule exactly; a packet that does not walk to its last byte is rejected whole,
+//  never partially applied.
+//
+//  WHY A PROBE-OWNED FULL GRID.  The published block is a fixed 128x128 window
+//  around the player (a host can read it without knowing W/H), and the origin
+//  changes every time the player moves.  Mirroring the full grid here means the
+//  per-frame work is a 16 KiB copy, not a re-read of the client's managed array,
+//  and the cells keep the client's own layout `index = x*H + y`.
+//
+//  The block is a double-written snapshot (`seq` odd while writing), the same
+//  contract `drelayProjMem` uses.
+// ===========================================================================
+#define MG_NAME        "drelayMapGrid"
+#define MG_MAGIC       0x474D5244u      /* "DRMG" little-endian */
+#define MG_VERSION     1u
+#define MG_WINDOW      128
+#define MG_MAX_DIM     4096             /* per axis, also the W*H cap */
+#define MG_MAX_TILES   8192             /* scratch-table cap; a bigger packet is rejected */
+#define MG_WINDOW_LOG_MS 2000
+
+typedef struct
+{
+    unsigned int magic;                        /*   0 */
+    unsigned int version;                      /*   4 */
+    unsigned int pid;                          /*   8 */
+    unsigned int pad0;                         /*  12 */
+    volatile long long seq;                    /*  16 odd while writing; double-write */
+    volatile long long frames;                 /*  24 window publishes that wrote cells */
+    volatile int present;                      /*  32 1 = MapInfo seen, cells current */
+    volatile int width;                        /*  36 window width (128) */
+    volatile int height;                       /*  40 window height (128) */
+    volatile int originX;                      /*  44 world cell x of window[0] */
+    volatile int originY;                      /*  48 world cell y of window[0] */
+    volatile int mapWidth;                     /*  52 client grid W from MapInfo */
+    volatile int mapHeight;                    /*  56 client grid H from MapInfo */
+    volatile unsigned int generation;          /*  60 rises on every MapInfo */
+    volatile unsigned int windowGeneration;    /*  64 generation the cells came from */
+    volatile unsigned int pad1;                /*  68 */
+    volatile long long mapInfoFrames;          /*  72 MapInfo packets seen */
+    volatile long long tileFrames;             /*  80 Tiles packets decoded+applied */
+    volatile long long tileRejected;           /*  88 Tiles packets rejected whole */
+    volatile long long collisionCells;         /*  96 nonzero cells in the FULL grid */
+    volatile long long lastTileQpc;            /* 104 */
+    volatile int windowChanges;                /* 112 window publishes (cells only) */
+    volatile int tilesBeforeMap;               /* 116 Tiles with no MapInfo (rejected) */
+    volatile int lastReject;                   /* 120 MG_REJ_*, 0 = none */
+    volatile int pad2;                         /* 124 */
+    unsigned char cells[MG_WINDOW * MG_WINDOW];/* 128 row-major [y][x] */
+} MapGridShared;
+
+/* The host reads the block by offset (its CollisionWindow uses Cells[cy*Width+cx]),
+   so an accidental field move is a silent wrong read, not a compile error. */
+static_assert(offsetof(MapGridShared, magic)             == 0,   "MapGridShared.magic offset");
+static_assert(offsetof(MapGridShared, version)           == 4,   "MapGridShared.version offset");
+static_assert(offsetof(MapGridShared, pid)               == 8,   "MapGridShared.pid offset");
+static_assert(offsetof(MapGridShared, seq)               == 16,  "MapGridShared.seq offset");
+static_assert(offsetof(MapGridShared, frames)            == 24,  "MapGridShared.frames offset");
+static_assert(offsetof(MapGridShared, present)           == 32,  "MapGridShared.present offset");
+static_assert(offsetof(MapGridShared, width)             == 36,  "MapGridShared.width offset");
+static_assert(offsetof(MapGridShared, height)            == 40,  "MapGridShared.height offset");
+static_assert(offsetof(MapGridShared, originX)           == 44,  "MapGridShared.originX offset");
+static_assert(offsetof(MapGridShared, originY)           == 48,  "MapGridShared.originY offset");
+static_assert(offsetof(MapGridShared, mapWidth)          == 52,  "MapGridShared.mapWidth offset");
+static_assert(offsetof(MapGridShared, mapHeight)         == 56,  "MapGridShared.mapHeight offset");
+static_assert(offsetof(MapGridShared, generation)        == 60,  "MapGridShared.generation offset");
+static_assert(offsetof(MapGridShared, windowGeneration)  == 64,  "MapGridShared.windowGeneration offset");
+static_assert(offsetof(MapGridShared, mapInfoFrames)     == 72,  "MapGridShared.mapInfoFrames offset");
+static_assert(offsetof(MapGridShared, tileFrames)        == 80,  "MapGridShared.tileFrames offset");
+static_assert(offsetof(MapGridShared, tileRejected)      == 88,  "MapGridShared.tileRejected offset");
+static_assert(offsetof(MapGridShared, collisionCells)    == 96,  "MapGridShared.collisionCells offset");
+static_assert(offsetof(MapGridShared, lastTileQpc)       == 104, "MapGridShared.lastTileQpc offset");
+static_assert(offsetof(MapGridShared, windowChanges)     == 112, "MapGridShared.windowChanges offset");
+static_assert(offsetof(MapGridShared, tilesBeforeMap)    == 116, "MapGridShared.tilesBeforeMap offset");
+static_assert(offsetof(MapGridShared, lastReject)        == 120, "MapGridShared.lastReject offset");
+static_assert(offsetof(MapGridShared, cells)             == 128, "MapGridShared.cells offset is read by the dodge host");
+static_assert(sizeof(MapGridShared) == 128 + MG_WINDOW * MG_WINDOW,
+              "MapGridShared is a 128-byte header plus 128x128 cells");
+
+/* Reject reasons published in `lastReject`; the log names the same case. */
+#define MG_REJ_NONE      0
+#define MG_REJ_WALK      1
+#define MG_REJ_DIMS      2
+#define MG_REJ_ALLOC     3
+#define MG_REJ_COUNT     4
+#define MG_REJ_RUNS      5
+#define MG_REJ_INDEX     6
+#define MG_REJ_TRAILING  7
+#define MG_REJ_NOMAP     8
+
+static MapGridShared* g_mg = NULL;
+static HANDLE         g_mgMap = NULL;
+
+/* Probe-owned mirror of the client's byte[W,H], index x*H + y (the client's own
+   layout).  Only touched under `g_mgLock`. */
+static unsigned char* g_mgGrid = NULL;
+static int            g_mgW = 0;
+static int            g_mgH = 0;
+static int            g_mgPresent = 0;             /* a MapInfo was applied */
+static unsigned int   g_mgGeneration = 0;          /* starts at 1 */
+static int            g_mgDirty = 0;               /* cells changed since the last publish */
+static long long      g_mgCollisionCells = 0;      /* nonzero cells in the full grid */
+static long long      g_mgMapInfoFrames = 0;
+static long long      g_mgTileFrames = 0;
+static long long      g_mgTileRejected = 0;
+static long long      g_mgLastTileQpc = 0;
+static int            g_mgWindowChanges = 0;
+static int            g_mgTilesBeforeMap = 0;
+static int            g_mgLastReject = MG_REJ_NONE;
+static int            g_mgTilesInGen = 0;          /* applied packets this generation */
+static int            g_mgPublishedPresent = 0;    /* what the last publish said */
+static int            g_mgOriginX = 0;             /* what the last publish used */
+static int            g_mgOriginY = 0;
+static long long      g_mgFrames = 0;              /* publishes that wrote cells */
+static unsigned int   g_mgWindowGeneration = 0;    /* what the cells were copied from */
+static unsigned int   g_mgLoggedWindowGen = 0xFFFFFFFFu;
+static long long      g_mgLastWindowLogQpc = 0;
+static int            g_mgRejectLogs = 0;
+static int            g_mapGridLog = 0;
+
+/* Serialises the net thread's MapInfo/Tiles application against the tick
+   thread's window copy and header writes.  Lock order is g_wireLock -> g_mgLock:
+   the net thread already holds the wire lock inside OnFrame and nothing that
+   holds g_mgLock ever takes g_wireLock.  The game thread must never take
+   g_wireLock, so ProjMemFrame only ever sees g_mgLock. */
+static CRITICAL_SECTION g_mgLock;
+static volatile LONG   g_mgLockReady = 0;
+
+/* Decode scratch.  The net thread is serialised by g_wireLock, so these need no
+   lock of their own; a packet larger than the cap is rejected before it is
+   applied. */
+static short         g_mgTx[MG_MAX_TILES];
+static short         g_mgTy[MG_MAX_TILES];
+static unsigned char g_mgTc[MG_MAX_TILES];
+
+static void MgRejectLog(const char* kind, const char* why)
+{
+    /* Throttled: a client that never sends MapInfo would otherwise fill the log
+       at the Tiles rate -- but the first few packets must still be visible. */
+    if (g_mgRejectLogs < 8 || (g_mgRejectLogs % 100) == 0)
+        LogFmt("mapgrid reject kind=%s why=%s\n", kind, why);
+    g_mgRejectLogs++;
+}
+
+static int MgReasonFromWhy(const char* why)
+{
+    if (strcmp(why, "dims") == 0) return MG_REJ_DIMS;
+    if (strcmp(why, "alloc") == 0) return MG_REJ_ALLOC;
+    if (strcmp(why, "count") == 0) return MG_REJ_COUNT;
+    if (strcmp(why, "runs") == 0) return MG_REJ_RUNS;
+    if (strcmp(why, "runindex") == 0) return MG_REJ_INDEX;
+    if (strcmp(why, "trailing") == 0) return MG_REJ_TRAILING;
+    if (strcmp(why, "nomap") == 0) return MG_REJ_NOMAP;
+    return MG_REJ_WALK;
+}
+
+static void MgRejectTiles(const char* why)
+{
+    int reason = MgReasonFromWhy(why);
+    if (g_mgLockReady)
+    {
+        EnterCriticalSection(&g_mgLock);
+        g_mgTileRejected++;
+        g_mgLastReject = reason;
+        LeaveCriticalSection(&g_mgLock);
+    }
+    MgRejectLog("tiles", why);
+}
+
+/* MapInfo (0x05, S->C).  Two length-prefixed strings, then Width/Height.  The
+   fields after them (Music, ...) are deliberately not walked: this probe needs
+   only the grid size, and a packet is accepted as long as those four reads fit. */
+static void MapGridOnMapInfo(const unsigned char* payload, unsigned int plen)
+{
+    ProjReader r;
+    LONG w = 0;
+    LONG h = 0;
+    unsigned int i;
+    unsigned char* grid = NULL;
+    size_t cells;
+    const char* why = NULL;
+    unsigned int gen = 0;
+    int reason;
+
+    r.p = payload + 2;
+    r.end = payload + plen;
+    r.ok = 1;
+    for (i = 0; i < 2 && why == NULL; i++)
+    {
+        int strLen = PrU8(&r);
+        if (!r.ok || r.end - r.p < strLen) why = "walk";
+        else r.p += strLen;
+    }
+    if (why == NULL)
+    {
+        w = PrVarint(&r);
+        h = PrVarint(&r);
+        if (!r.ok) why = "walk";
+    }
+    if (why == NULL && (w < 1 || h < 1 || w > MG_MAX_DIM || h > MG_MAX_DIM))
+        why = "dims";
+    if (why == NULL)
+    {
+        cells = (size_t)w * (size_t)h;
+        if (cells > (size_t)MG_MAX_DIM * (size_t)MG_MAX_DIM)
+        {
+            why = "dims";
+        }
+        else
+        {
+            grid = (unsigned char*)malloc(cells);
+            if (!grid) why = "alloc";
+            else memset(grid, 0, cells);
+        }
+    }
+
+    if (!g_mgLockReady)
+    {
+        if (grid) free(grid);
+        return;
+    }
+
+    EnterCriticalSection(&g_mgLock);
+    g_mgMapInfoFrames++;
+    if (why != NULL)
+    {
+        /* A world we cannot represent must not leave the previous world's walls
+           readable under a new generation: drop the grid, bump the generation and
+           publish "absent" until a usable MapInfo arrives. */
+        if (g_mgGrid) { free(g_mgGrid); g_mgGrid = NULL; }
+        g_mgW = 0;
+        g_mgH = 0;
+        g_mgPresent = 0;
+        g_mgDirty = 0;
+        g_mgCollisionCells = 0;
+        g_mgTilesInGen = 0;
+        g_mgGeneration++;
+        reason = MgReasonFromWhy(why);
+        g_mgLastReject = reason;
+        if (g_mg)
+        {
+            g_mg->generation = g_mgGeneration;
+            g_mg->present = 0;
+        }
+        gen = g_mgGeneration;
+    }
+    else
+    {
+        if (g_mgGrid) free(g_mgGrid);
+        g_mgGrid = grid;
+        grid = NULL;
+        g_mgW = (int)w;
+        g_mgH = (int)h;
+        g_mgPresent = 1;
+        g_mgDirty = 1;
+        g_mgCollisionCells = 0;
+        g_mgTilesInGen = 0;
+        g_mgGeneration++;              /* starts at 1 on the first world */
+        /* The host must not read the old cells under the new generation before
+           the next publish has copied them: mark the block absent right here. */
+        if (g_mg)
+        {
+            g_mg->generation = g_mgGeneration;
+            g_mg->present = 0;
+        }
+        gen = g_mgGeneration;
+    }
+    LeaveCriticalSection(&g_mgLock);
+
+    if (grid) free(grid);              /* the loser of a racing MapInfo (impossible today) */
+    if (why != NULL)
+    {
+        MgRejectLog("mapinfo", why);
+        return;
+    }
+    LogFmt("mapgrid world gen=%u map=%dx%d\n", gen, (int)w, (int)h);
+}
+
+/* Tiles (0x0A, S->C).  Decode the whole packet into scratch first; a short read,
+   trailing bytes, or an out-of-range run index rejects the packet whole. */
+static void MapGridOnTiles(const unsigned char* payload, unsigned int plen)
+{
+    ProjReader r;
+    LONG tileCountVar;
+    LONG runCountVar;
+    LONG type;
+    LONG dx;
+    LONG dy;
+    LONG v;
+    LONG col;
+    unsigned int count;
+    unsigned int runCount;
+    unsigned int i;
+    unsigned int ux = 0;
+    unsigned int uy = 0;
+    long long idx = 0;
+    long long gap;
+    int x;
+    int y;
+    int gen;
+    int haveMap;
+    int logged;
+    long long cells;
+    LARGE_INTEGER q;
+
+    if (!g_mgLockReady) return;
+
+    /* Check the world before spending the decode: a Tiles packet with no MapInfo
+       has no grid to apply to, and is the "tiles before map" counter's whole
+       purpose.  Both handlers run on the net thread under g_wireLock, so the
+       generation cannot change between this check and the apply below. */
+    EnterCriticalSection(&g_mgLock);
+    haveMap = (g_mgPresent && g_mgGrid != NULL) ? 1 : 0;
+    if (!haveMap)
+    {
+        g_mgTilesBeforeMap++;
+        g_mgTileRejected++;
+        g_mgLastReject = MG_REJ_NOMAP;
+        LeaveCriticalSection(&g_mgLock);
+        MgRejectLog("tiles", "nomap");
+        return;
+    }
+    gen = (int)g_mgGeneration;
+    LeaveCriticalSection(&g_mgLock);
+
+    r.p = payload + 2;
+    r.end = payload + plen;
+    r.ok = 1;
+    tileCountVar = PrVarint(&r);
+    if (!r.ok || tileCountVar < 0 || tileCountVar > MG_MAX_TILES)
+    {
+        MgRejectTiles("count");
+        return;
+    }
+    count = (unsigned int)tileCountVar;
+    for (i = 0; i < count; i++)
+    {
+        type = PrVarint(&r);           /* the tile sprite; not needed for collision */
+        dx = PrVarint(&r);
+        dy = PrVarint(&r);
+        (void)type;
+        if (!r.ok)
+        {
+            MgRejectTiles("walk");
+            return;
+        }
+        /* The client stores X/Y as short with wraparound, so mirror that exactly
+           rather than letting an int accumulator diverge on a far map. */
+        ux += (unsigned int)dx;
+        uy += (unsigned int)dy;
+        x = (int)(ux & 0xFFFFu);
+        y = (int)(uy & 0xFFFFu);
+        if (x >= 0x8000) x -= 0x10000;
+        if (y >= 0x8000) y -= 0x10000;
+        g_mgTx[i] = (short)x;
+        g_mgTy[i] = (short)y;
+        g_mgTc[i] = 0;                 /* tiles not named by a run keep collision 0 */
+    }
+    runCountVar = PrVarint(&r);
+    if (!r.ok || runCountVar < 0 || runCountVar > MG_MAX_TILES)
+    {
+        MgRejectTiles("runs");
+        return;
+    }
+    runCount = (unsigned int)runCountVar;
+    for (i = 0; i < runCount; i++)
+    {
+        v = PrVarint(&r);
+        if (!r.ok)
+        {
+            MgRejectTiles("walk");
+            return;
+        }
+        gap = (long long)(v >> 1);
+        col = (v & 1) ? 5 : 1;
+        idx += gap;
+        if (idx < 0 || idx >= (long long)count)
+        {
+            MgRejectTiles("runindex");
+            return;
+        }
+        g_mgTc[(size_t)idx] = (unsigned char)col;
+    }
+    if (r.p != r.end)
+    {
+        MgRejectTiles("trailing");
+        return;
+    }
+
+    QueryPerformanceCounter(&q);
+    EnterCriticalSection(&g_mgLock);
+    if (!g_mgPresent || !g_mgGrid || (int)g_mgGeneration != gen)
+    {
+        g_mgTileRejected++;
+        g_mgLastReject = MG_REJ_NOMAP;
+        LeaveCriticalSection(&g_mgLock);
+        MgRejectLog("tiles", "nomap");
+        return;
+    }
+    for (i = 0; i < count; i++)
+    {
+        size_t at;
+        unsigned char oldCell;
+        unsigned char newCell;
+        x = (int)g_mgTx[i];
+        y = (int)g_mgTy[i];
+        /* The client writes only in-bounds indices (`uint < GetLength`). */
+        if (x < 0 || y < 0 || x >= g_mgW || y >= g_mgH) continue;
+        at = (size_t)x * (size_t)g_mgH + (size_t)y;
+        oldCell = g_mgGrid[at];
+        newCell = g_mgTc[i];
+        if (oldCell != newCell)
+        {
+            if (oldCell == 0 && newCell != 0) g_mgCollisionCells++;
+            else if (oldCell != 0 && newCell == 0) g_mgCollisionCells--;
+            g_mgGrid[at] = newCell;
+        }
+    }
+    g_mgDirty = 1;
+    g_mgTileFrames++;
+    g_mgLastTileQpc = (long long)q.QuadPart;
+    g_mgTilesInGen++;
+    logged = (g_mgTilesInGen == 1 || (g_mgTilesInGen % 100) == 0) ? 1 : 0;
+    cells = g_mgCollisionCells;
+    gen = (int)g_mgGeneration;
+    LeaveCriticalSection(&g_mgLock);
+
+    if (logged)
+        LogFmt("mapgrid tiles gen=%u n=%d runs=%d cells=%lld\n",
+               (unsigned int)gen, (int)count, (int)runCount, cells);
+}
+
+/* Copy the 128x128 window around the player and publish the block.  Called from
+   the TOP of ProjMemFrame on every tick, but writes only when the state changed. */
+static void MapGridFrame(void)
+{
+    float px;
+    float py;
+    int ox;
+    int oy;
+    int presentNow;
+    int need;
+    unsigned int gen;
+    int y;
+    int x;
+    long long walls = 0;
+    int windows = 0;
+    LARGE_INTEGER now;
+
+    if (!g_mgLockReady) return;
+
+    /* The live player object's position when the walk has it; the wire `Move`
+       position is the fallback (and is what the offline fixture publishes). */
+    if (g_pm && g_pm->playerOK)
+    {
+        px = g_pm->playerX;
+        py = g_pm->playerY;
+    }
+    else
+    {
+        px = g_playerX;
+        py = g_playerY;
+    }
+    /* A non-finite or wild position would make the (int) cast and the origin
+       arithmetic undefined; skip this tick rather than publish a garbage origin. */
+    if (!(px > -1.0e9f && px < 1.0e9f && py > -1.0e9f && py < 1.0e9f)) return;
+    ox = (int)px - 64;                 /* C truncation, same as the client's focus */
+    oy = (int)py - 64;
+
+    EnterCriticalSection(&g_mgLock);
+    presentNow = (g_mgPresent && g_mgGrid != NULL) ? 1 : 0;
+    if (!presentNow)
+    {
+        /* An absent world has to be visible once (world change, invalid MapInfo);
+           after that there is nothing to write until a MapInfo arrives. */
+        need = (g_mgPublishedPresent != 0) ? 1 : 0;
+    }
+    else
+    {
+        need = (g_mgDirty || ox != g_mgOriginX || oy != g_mgOriginY ||
+                g_mgWindowGeneration != g_mgGeneration) ? 1 : 0;
+    }
+    if (!need || !g_mg)
+    {
+        LeaveCriticalSection(&g_mgLock);
+        return;
+    }
+
+    gen = g_mgGeneration;
+    InterlockedIncrement64(&g_mg->seq);
+    g_mg->present = presentNow;
+    g_mg->width = MG_WINDOW;
+    g_mg->height = MG_WINDOW;
+    g_mg->originX = ox;
+    g_mg->originY = oy;
+    g_mg->mapWidth = presentNow ? g_mgW : 0;
+    g_mg->mapHeight = presentNow ? g_mgH : 0;
+    g_mg->generation = gen;
+    g_mg->mapInfoFrames = g_mgMapInfoFrames;
+    g_mg->tileFrames = g_mgTileFrames;
+    g_mg->tileRejected = g_mgTileRejected;
+    g_mg->tilesBeforeMap = g_mgTilesBeforeMap;
+    g_mg->lastReject = g_mgLastReject;
+    g_mg->lastTileQpc = g_mgLastTileQpc;
+    if (presentNow)
+    {
+        for (y = 0; y < MG_WINDOW; y++)
+        {
+            int wy = oy + y;
+            for (x = 0; x < MG_WINDOW; x++)
+            {
+                int wx = ox + x;
+                unsigned char cell;
+                /* Out-of-map cells are walls, exactly like the legacy adapter's
+                   rule; the host may then treat the window as a closed box. */
+                if (wx < 0 || wy < 0 || wx >= g_mgW || wy >= g_mgH) cell = 1;
+                else cell = g_mgGrid[(size_t)wx * (size_t)g_mgH + (size_t)wy];
+                g_mg->cells[y * MG_WINDOW + x] = cell;
+                if (cell) walls++;
+            }
+        }
+        g_mgWindowGeneration = g_mgGeneration;
+        g_mg->windowGeneration = gen;
+        g_mg->collisionCells = g_mgCollisionCells;
+        g_mgWindowChanges++;
+        g_mg->windowChanges = g_mgWindowChanges;
+        g_mgDirty = 0;
+        g_mgFrames++;
+        g_mg->frames = g_mgFrames;
+        windows = 1;
+    }
+    else
+    {
+        g_mgWindowGeneration = g_mgGeneration;
+        g_mg->windowGeneration = gen;
+        g_mg->collisionCells = 0;
+        g_mg->windowChanges = g_mgWindowChanges;
+        g_mg->frames = g_mgFrames;
+    }
+    g_mgOriginX = ox;
+    g_mgOriginY = oy;
+    g_mgPublishedPresent = presentNow;
+    InterlockedIncrement64(&g_mg->seq);
+    LeaveCriticalSection(&g_mgLock);
+
+    QueryPerformanceCounter(&now);
+    if (gen != g_mgLoggedWindowGen)
+    {
+        g_mgLoggedWindowGen = gen;
+        g_mgLastWindowLogQpc = (long long)now.QuadPart;
+        LogFmt("mapgrid window gen=%u origin=(%d,%d) present=%d walls=%d\n",
+               gen, ox, oy, presentNow, (int)walls);
+    }
+    else if (g_mapGridLog && windows)
+    {
+        double elapsedMs = 0.0;
+        if (g_mgLastWindowLogQpc)
+            elapsedMs = (double)(now.QuadPart - g_mgLastWindowLogQpc) * 1000.0 /
+                        (g_qpf > 0.0 ? g_qpf : 1.0);
+        if (g_mgLastWindowLogQpc == 0 || elapsedMs >= (double)MG_WINDOW_LOG_MS)
+        {
+            g_mgLastWindowLogQpc = (long long)now.QuadPart;
+            LogFmt("mapgrid window gen=%u origin=(%d,%d) present=%d walls=%d\n",
+                   gen, ox, oy, presentNow, (int)walls);
+        }
+    }
+}
 
 // The image range a MethodTable must fall inside.  AOT MethodTables are emitted
 // into the image; a value outside it is a misread pointer, not a type.
@@ -3909,6 +4511,11 @@ static void ProjMemFrame(void)
     unsigned long long now;
     unsigned long long freq;
 
+    // The collision grid is published on the game's own tick and must not depend
+    // on projmode: run it before the projmem gate so a host reading
+    // `drelayMapGrid` works even when the projectile walk is off.
+    MapGridFrame();
+
     if (!g_pmWant) return;
     if (g_pmStride > 1 && ((unsigned long long)(g_pmWalkTicks++) % g_pmStride) != 0) return;
 
@@ -6001,6 +6608,10 @@ static void Start(void)
     g_focusGuard      = (int)CfgU64(ini, "focusguard", "DRELAY_STATE_FOCUSGUARD", 1);
     g_logSpawns       = (int)CfgU64(ini, "spawnlog", "DRELAY_STATE_SPAWNLOG", 0);
     g_logHits         = (int)CfgU64(ini, "hitlog", "DRELAY_STATE_HITLOG", 0);
+    // Optional verbose log for the collision grid: the world/tiles evidence lines
+    // are always written (first packet per generation and every 100th); this only
+    // adds the ~2 s window summary.
+    g_mapGridLog      = (int)CfgU64(ini, "mapgridlog", "DRELAY_STATE_MAPGRIDLOG", 0);
     // The live projectile read (projmem).  `layeroff`/`listoff`/`listmode` pin a
     // discovery result so a later run skips the scan; `worldaddr` is the offline
     // host's seam for a fabricated object graph.
@@ -6152,11 +6763,32 @@ static void Start(void)
         g_hit->pid = (unsigned int)GetCurrentProcessId();
     }
 
+    // The collision grid is a fifth mapping: a fixed 128x128 window around the
+    // player, double-written under a sequence counter, so a host needs no map
+    // dimensions to read it.  Created zeroed and explicitly marked absent until a
+    // MapInfo names a world.
+    g_mgMap = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0,
+                                 (DWORD)sizeof(MapGridShared), MG_NAME);
+    if (g_mgMap) g_mg = (MapGridShared*)MapViewOfFile(g_mgMap, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+    if (g_mg)
+    {
+        ZeroMemory(g_mg, sizeof(MapGridShared));
+        g_mg->magic = MG_MAGIC;
+        g_mg->version = MG_VERSION;
+        g_mg->pid = (unsigned int)GetCurrentProcessId();
+        g_mg->width = MG_WINDOW;
+        g_mg->height = MG_WINDOW;
+        g_mg->generation = 0;
+        g_mg->present = 0;
+    }
+
     RegisterSelfTid();
     AddVectoredExceptionHandler(1, ProbeVeh);
 
     InitializeCriticalSection(&g_wireLock);
     InterlockedExchange(&g_wireLockReady, 1);
+    InitializeCriticalSection(&g_mgLock);
+    InterlockedExchange(&g_mgLockReady, 1);
     g_running = 1;
     g_writer = CreateThread(NULL, 0, WriterThread, NULL, 0, NULL);
     if (g_writer) SetThreadPriority(g_writer, THREAD_PRIORITY_BELOW_NORMAL);
@@ -6190,6 +6822,7 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
             UnhookAll();
         }
         if (g_wireLockReady) { InterlockedExchange(&g_wireLockReady, 0); DeleteCriticalSection(&g_wireLock); }
+        if (g_mgLockReady) { InterlockedExchange(&g_mgLockReady, 0); DeleteCriticalSection(&g_mgLock); }
         if (g_log != INVALID_HANDLE_VALUE) CloseHandle(g_log);
         g_log = INVALID_HANDLE_VALUE;
         if (g_shared) { UnmapViewOfFile(g_shared); g_shared = NULL; }
@@ -6200,6 +6833,9 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
         if (g_pmMap) { CloseHandle(g_pmMap); g_pmMap = NULL; }
         if (g_hit) { UnmapViewOfFile(g_hit); g_hit = NULL; }
         if (g_hitMap) { CloseHandle(g_hitMap); g_hitMap = NULL; }
+        if (g_mgGrid) { free(g_mgGrid); g_mgGrid = NULL; }
+        if (g_mg) { UnmapViewOfFile(g_mg); g_mg = NULL; }
+        if (g_mgMap) { CloseHandle(g_mgMap); g_mgMap = NULL; }
     }
     return TRUE;
 }
