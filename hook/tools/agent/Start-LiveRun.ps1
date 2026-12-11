@@ -1,10 +1,10 @@
 # Start-LiveRun.ps1 -- one command for an operator-run live capture.
 #
-# Why: the agent can launch the client, reach a world and inject the probe alone,
-# but a *projectile* capture needs a human to walk into a dungeon and let enemies
+# Why: a *projectile* capture needs a human to walk into a dungeon and let enemies
 # shoot at them.  This script does everything around that: it writes a self-
-# describing ini, launches through Enter-World.ps1, waits until MoveAngle has
-# been discovered, and then prints what to do and where the evidence is.
+# describing ini, launches through Enter-World.ps1 (which now waits for the client to
+# reach a world while you click through the menus), waits until MoveAngle has been
+# discovered, and then prints what to do and where the evidence is.
 #
 #   .\Start-LiveRun.ps1                       # capture "live", waits for Enter
 #   .\Start-LiveRun.ps1 -Tag ambush -Seconds 1800

@@ -1,99 +1,96 @@
 # Start-DodgeRun.ps1 -- one command for a live autododge session.
 #
-# WHY THIS EXISTS, AND WHY IT DOES NOT RUN A NEXUS DRY RUN FIRST.
-#
-# The dodge is a reaction to projectiles that are actually flying at the character.  A
-# `-DryRun` in the Nexus exercises the decision on projectiles that are not aimed at the
-# player, and it never writes `cmdSteer` -- so it cannot answer the only two questions a
-# first run has: does the integrator apply the heading, and does the character leave the
-# line.  This runner goes straight to a live session, with one pause for the operator to be
-# in a fight before the dodge takes the wheel.
-#
 # WHAT IT DOES
-#   1. writes the probe's ini (live=1, hook=1, capture=1, spawnlog=1, dumpwire=0)
-#   2. launches the client, reaches a character in a world, injects DrelayState.dll
-#   3. waits until the movement-integrator hook is reported
-#   4. stops and tells the operator to walk into a dungeon with enemies
-#   5. on Enter, starts Dodge-Live.ps1 for `-Seconds`, and releases on exit
+#   1. writes the probe's ini (live=1, hook=1, capture=1, projmem=1, no discovery walk)
+#   2. attaches to the running client, or launches it, and waits for you to reach a world
+#   3. injects DrelayState.dll
+#   4. waits until the movement-integrator hook has produced a frame
+#   5. starts Dodge-Live.ps1, which runs until you stop it
 #
-# THE OPERATOR'S PART.  While the dodge is running it owns the heading: pressing WASD does
-# not steer.  Walk into the dungeon BEFORE pressing Enter.  If it goes wrong, Ctrl+C
-# releases; `Dodge-Live.ps1 -Stop` from another shell is the recovery for a killed host.
+# YOU CLICK THROUGH THE MENUS.  This used to automate PLAY -> character -> Play and then
+# pause for you to walk into a dungeon.  Both are gone: the dodge is ready as soon as the
+# probe is, and the operator owns the menus.  Get into a world; the dodge starts when the
+# hook is live and takes the heading only when there is something to dodge.
 #
-#   .\Start-DodgeRun.ps1 -Seconds 900                  # launch, inject, pause, dodge
-#   .\Start-DodgeRun.ps1 -Seconds 900 -ProjDump        # + full-class ownership dumps
-#   .\Start-DodgeRun.ps1 -Seconds 900 -ProjFields      # pin the measured disc/damage/owner offsets
-#   .\Start-DodgeRun.ps1 -Seconds 900 -DirectionLean 2 # lean on the held direction (see below)
-#   .\Start-DodgeRun.ps1 -NoLaunch -Seconds 900        # attach to an injected client
-#   .\Start-DodgeRun.ps1 -NoPause -Seconds 120         # start the dodge immediately
+# THE OPERATOR'S PART.  While the dodge is steering it owns the heading: WASD does not
+# steer.  Ctrl+C releases the command (the host's own exit path does it too);
+# `Dodge-Live.ps1 -Stop` from another shell is the recovery for a killed host.
+#
+#   .\Start-DodgeRun.ps1                          # the defaults below: launch, inject, dodge
+#   .\Start-DodgeRun.ps1 -NoLaunch                # use the client you already have running
+#   .\Start-DodgeRun.ps1 -Log:$false              # no probe log, no decision log
+#   .\Start-DodgeRun.ps1 -NoLog                   # the same, spelled shorter
+#   .\Start-DodgeRun.ps1 -ProjDump                # + full-class ownership dumps
+#   .\Start-DodgeRun.ps1 -ProjFields              # pin the measured disc/damage/owner offsets
+#   .\Start-DodgeRun.ps1 -NoGrid                  # the pre-grid A/B
 #   .\Start-DodgeRun.ps1 -GamePath "D:\Games\Darza's Dominion"   # skip auto-discovery
 #
-# The client is left running (the probe's own `seconds` keeps it) so the capture and the
-# `ProjHit` join can be read afterwards.
+# THE DEFAULTS ARE THE GOOD CONFIG.  Tag=disc20, DirectionLean=2.0 and DiscMargin=0.1 are
+# the configuration the 2026-12-10 runs settled on, so the bare command is the run.
+#
+# NO TIMEOUT.  The dodge host runs until the client exits, the probe dies, or you press
+# Ctrl+C.  There is no -Seconds; a timed run is `Dodge-Live.ps1 -Seconds N` when a bounded
+# diagnostic is what you actually want.
 [CmdletBinding()]
 param(
-    [int] $Seconds = 900,
-    [string] $Tag = 'dodge',
+    [string] $Tag = 'disc20',
     [ValidateSet('balanced', 'assist', 'evasive')]
     [string] $Preset = 'balanced',
     [switch] $NoLaunch,
-    [switch] $NoPause,
-    [int] $ProbeSeconds = 7200,
-    [string] $SteerKey = 'd',
     [string] $GamePath,
     [double] $Speed = 10.0,
     [double] $PlayerRadius = 0.25,
     [double] $BulletRadius = 0.16,
-    # Air kept around the client's collision disc, world units. This is the one tuning knob
-    # the 2026-12-10 run asked for: `--disc-margin 0` is the old "aim at the disc edge"
-    # behaviour, and `0.15` is half a 30 ms sample of a 10 u/s bullet.
-    [double] $DiscMargin = 0.15,
-    # How strongly the dodge prefers the direction the player is holding over its own idea of
-    # where to be, as a multiplier on the `intent` and `goal` score terms. 1 is the preset
-    # unchanged; higher makes it weave along the held line instead of taking a wide detour
-    # among the moves that are already safe; 0 is the safety-only A/B. Admission is untouched
-    # either way -- see `--direction-lean` in DodgeHost/HostOptions.cs.
-    [double] $DirectionLean = 1.0,
-    # `auto` learns the input-frame rotation from the walked course; a number pins it. See
-    # docs/hook/aot/HANDOFF-20261210-STEER-FRAME.md -- one dungeon walked half a turn off.
+    # Air kept around the client's collision disc, world units. 0 is the old "aim at the
+    # disc edge" behaviour; 0.1 is the 2026-12-10 disc20 configuration.
+    [double] $DiscMargin = 0.1,
+    # Multiplier on the two score terms that point at the held direction, after the preset.
+    # 1 is the preset unchanged; 2.0 is the disc20 configuration.
+    [double] $DirectionLean = 2.0,
+    # `auto` learns the input-frame rotation from the course the character walks; a number
+    # pins it. See docs/hook/aot/HANDOFF-20261210-STEER-FRAME.md.
     [string] $Rotation = 'auto',
     # Per-threat decision lines (`--dump-threats`). On by default: the `threat` line is the
-    # only record of what the host believed about each bullet, and the `hit` join is what
-    # turns "it still gets hit" into a cause. ~25 MB for a 20-minute run.
+    # only record of what the host believed about each bullet. Requires a log.
     [switch] $NoThreatDump,
-    # Capture the ownership evidence: the probe dumps the whole Projectile node
-    # (0x5c0 bytes, past the old 0x180 cap) for the first wire-explained and the first
-    # never-announced bullet in each zone, and logs the discovered ownership offset.
-    # It is off by default because the dumps are ~45 log lines each.
+    # Capture the ownership evidence: the probe dumps the whole Projectile node for the
+    # first wire-explained and the first never-announced bullet in each zone.
     [switch] $ProjDump,
     # Pin the field offsets the live dumps measured (`projhits=0x55e projown=0x561
     # projdmg=0x510 projradius=0x328`) instead of letting the walk discover them.
-    # OFF by default: discovery is the safer path (each offset is adopted from evidence and
-    # re-validated on every read), and the 2026-12-10 20:06 run that lost the disc was a
-    # budget accounting bug, fixed -- see docs/hook/aot/HANDOFF-20261210-DISC-STARVE.md.
-    # Use this when a run's log says `radiusoff=0x0` and the disc is what is being judged:
-    # a pin is re-validated on every read, so a stale one degrades to the fallback instead
-    # of resurrecting the 2026-12-09 failure mode.
     [switch] $ProjFields,
-    # The collision-grid A/B. The rebuilt probe publishes `drelayMapGrid` from the client's own
-    # MapInfo/Tiles traffic and DodgeHost reads it into the snapshot by default; `-NoGrid` is
-    # the pre-grid build's behaviour (`PathPlanner` -> NoGrid). Same binary, same session
-    # shape, one flag -- see docs/hook/aot/COLLISION-GRID.md.
+    # Ignore drelayMapGrid: the pre-grid A/B. Same binary, same session shape, one flag.
     [switch] $NoGrid,
-    [switch] $Quiet
+    [switch] $Quiet,
+    # Write the probe's state.log and the host's dodge.log. The two are one switch on
+    # purpose: a run that keeps half its evidence is harder to read than one that keeps none.
+    [bool] $Log = $true,
+    # Convenience alias for -Log:$false (a switch is what most callers type).
+    [switch] $NoLog
 )
 
 $ErrorActionPreference = 'Stop'
+try { [void][System.Reflection.Assembly]::LoadWithPartialName('System.Core') } catch { }
+
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repo = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $here))
 $probe = Join-Path $repo 'hook\tools\native\StateProbe'
 $dll = Join-Path $probe 'bin\DrelayState.dll'
 $dodge = Join-Path $here 'Dodge-Live.ps1'
+$logging = $Log -and -not $NoLog
+
+if ($NoLaunch -and -not (Test-Path -LiteralPath $dll)) {
+    throw "DrelayState.dll is missing at $dll; build it with: .\hook\tools\native\StateProbe\build.ps1"
+}
 
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-$probeEvidence = Join-Path $repo "hook\obj\native\dodgerun-$Tag-$stamp"
-$probeLog = Join-Path $probeEvidence 'state.log'
-$game = $null
+$probeEvidence = $null
+$probeLog = $null
+
+if ($logging) {
+    $probeEvidence = Join-Path $repo "hook\obj\native\dodgerun-$Tag-$stamp"
+    $probeLog = Join-Path $probeEvidence 'state.log'
+}
 
 if (-not $NoLaunch) {
     # A STALE DLL IS THE SILENT failure this feature would otherwise ship: `drelayMapGrid` is
@@ -123,123 +120,160 @@ if (-not $NoLaunch) {
             throw "DrelayState.dll is missing at $dll and the build failed"
         }
     }
+}
 
+if ($logging) {
     New-Item -ItemType Directory -Force -Path $probeEvidence | Out-Null
+} elseif ($ProjDump) {
+    Write-Warning "-ProjDump writes the class dumps to the probe log; -NoLog discards them"
+}
 
-    # `dumpwire=0`: the dodge needs `capture=1` for the recv hook that parses 0x56, but not
-    # the hex dumps of every frame.  `spawnlog=1` keeps the durable spawn lines, which are
-    # the after-run evidence for what the host was reacting to.
-    #
-    # `projmem=1` IS THE POINT OF THIS RUN. The host's default source is `auto`, which uses
-    # the memory walk the moment it is armed and only falls back to the wire ring before
-    # that. Without this line there is no `drelayProjMem`, every frame reads `src=ring`, and
-    # the run would prove nothing about the live bullets (HANDOFF-20261209-PROJMEM-CONSUMER).
-    # `hitlog=1` writes the durable `hit` line (ProjHit 0x66): the wire's only removal
-    # evidence, and the measurement the hit report reads.  It is separate from `spawnlog`
-    # because hits are rare and worth keeping even when the spawn lines are not wanted.
-    $ini = @"
-log=$probeLog
+# `discover=0` IS DELIBERATE.  Live steering uses the integrator detour at `hookrva`; it does
+# not need the behavioural W/A/S/D scan, and that scan makes the character walk at startup.
+# `projmem=1` is the point of the run: the host uses the memory walk as soon as it is armed.
+# `hitlog=1` keeps the durable `hit` line (ProjHit 0x66), the wire's only removal evidence.
+$probeTarget = if ($logging) { $probeLog } else { 'NUL' }
+$spawnLog = if ($logging) { 1 } else { 0 }
+$hitLog = if ($logging) { 1 } else { 0 }
+$mapGridLog = if ($logging) { 1 } else { 0 }
+$ini = @"
+log=$probeTarget
 frameriva=0x2c60e5
 window=1
-seconds=$ProbeSeconds
+seconds=0
 capture=1
 dumpwire=0
-discover=1
-discoverdelayms=2000
+discover=0
 live=1
 hook=1
 hookrva=0x45b350
-steerkey=$SteerKey
 focusguard=1
-spawnlog=1
-hitlog=1
+spawnlog=$spawnLog
+hitlog=$hitLog
 projmem=1
 projfind=1
-mapgridlog=1
+mapgridlog=$mapGridLog
 "@
-    Set-Content -LiteralPath (Join-Path $probe 'bin\drelay-state.ini') -Value $ini -Encoding ascii
-    if ($ProjDump) {
-        Add-Content -LiteralPath (Join-Path $probe 'bin\drelay-state.ini') -Value 'projdump=1' -Encoding ascii
-    }
-    if ($ProjFields) {
-        # The MEASURED layout (six live dumps plus every run that adopted it): the disc at
-        # +0x328, damage at +0x510, HitsPlayer/PlayerOwned at +0x55e/+0x561.  A pin is still
-        # validated on every read, so this can only ever degrade to the fallback.
-        Add-Content -LiteralPath (Join-Path $probe 'bin\drelay-state.ini') -Encoding ascii -Value @(
-            'projhits=0x55e', 'projown=0x561', 'projdmg=0x510', 'projradius=0x328')
-    }
+Set-Content -LiteralPath (Join-Path $probe 'bin\drelay-state.ini') -Value $ini -Encoding ascii
+if ($ProjDump) {
+    Add-Content -LiteralPath (Join-Path $probe 'bin\drelay-state.ini') -Value 'projdump=1' -Encoding ascii
+}
+if ($ProjFields) {
+    Add-Content -LiteralPath (Join-Path $probe 'bin\drelay-state.ini') -Encoding ascii -Value @(
+        'projhits=0x55e', 'projown=0x561', 'projdmg=0x510', 'projradius=0x328')
+}
 
-    Write-Host "launching, reaching a world, injecting the probe..."
-    $enter = @{ DllPath = $dll }
-    if ($GamePath) { $enter.GamePath = $GamePath }
-    $game = & (Join-Path $here 'Enter-World.ps1') @enter
-    Write-Host "client pid=$($game.Id); waiting for the movement-integrator hook..."
-
-    $deadline = (Get-Date).AddSeconds(90)
-    $found = $false
-    while ((Get-Date) -lt $deadline) {
-        if (Test-Path -LiteralPath $probeLog) {
-            $text = Get-Content -LiteralPath $probeLog -ErrorAction SilentlyContinue
-            if (($text | Select-String -SimpleMatch 'hook: integrator' -Quiet) -or
-                ($text | Select-String -SimpleMatch 'discover FOUND' -Quiet)) {
-                $found = $true
-                break
-            }
+function Read-ProbeState {
+    # `drelayState` is the probe's live seam.  `hookState` (216) is 1 once the integrator
+    # detour is installed; `hookHits` (224) only advances when the detour actually runs, so
+    # it is the difference between "loaded" and "in a world and ticking".
+    $map = $null
+    $view = $null
+    try {
+        try {
+            $map = [System.IO.MemoryMappedFiles.MemoryMappedFile]::OpenExisting(
+                'drelayState', [System.IO.MemoryMappedFiles.MemoryMappedFileRights]::Read)
+        } catch {
+            $map = [System.IO.MemoryMappedFiles.MemoryMappedFile]::OpenExisting('drelayState')
         }
-        Start-Sleep -Seconds 1
+        $view = $map.CreateViewAccessor(0, 0, [System.IO.MemoryMappedFiles.MemoryMappedFileAccess]::Read)
+        return [pscustomobject]@{
+            HookState = $view.ReadInt32(216)
+            HookHits  = $view.ReadInt64(224)
+        }
+    } catch {
+        return $null
+    } finally {
+        if ($view) { $view.Dispose() }
+        if ($map) { $map.Dispose() }
     }
-    if (-not $found) {
-        throw "the probe never reported the integrator hook or a discovery within 90 s; read $probeLog"
+}
+
+$enter = @{ DllPath = $dll }
+if ($GamePath) { $enter.GamePath = $GamePath }
+if ($NoLaunch) { $enter.NoLaunch = $true }
+$game = & (Join-Path $here 'Enter-World.ps1') @enter
+Write-Host "client pid=$($game.Id); waiting for the movement-integrator hook..."
+if ($game.AlreadyInjected) {
+    Write-Host "note: the probe was already loaded; its ini from that injection stays in force" -ForegroundColor Yellow
+    if (-not $logging) {
+        Write-Host "      -NoLog cannot silence an already-running probe; restart the client for that" -ForegroundColor Yellow
     }
+}
+
+# Wait for the detour to have RUN, not just to have been installed: a probe loaded while
+# the client is still on a menu reports hookState=1 while publishing no frames, and the host
+# would abort 6 s later.  hookState=2 is a real failure and is named immediately; otherwise
+# wait for a world frame (10 minutes is enough for a slow login, and Ctrl+C still works).
+$deadline = (Get-Date).AddMinutes(10)
+$ready = $false
+$lastHint = Get-Date
+while ((Get-Date) -lt $deadline) {
+    $st = Read-ProbeState
+    if ($st -and $st.HookState -eq 2) {
+        $where = if ($probeLog) { "read $probeLog" } else { "rerun with -Log:`$true for details" }
+        throw "the probe could not install the movement-integrator hook (hookState=2); $where"
+    }
+    if ($st -and $st.HookState -eq 1 -and $st.HookHits -gt 0) {
+        $ready = $true
+        break
+    }
+    if (((Get-Date) - $lastHint).TotalSeconds -ge 20) {
+        $lastHint = Get-Date
+        if ($st -and $st.HookState -eq 1) {
+            Write-Host "  hook is installed; waiting for the client to reach a world..."
+        } else {
+            Write-Host "  waiting for the probe's integrator hook..."
+        }
+    }
+    Start-Sleep -Seconds 1
+}
+if (-not $ready) {
+    $where = if ($probeLog) { "read $probeLog" } else { "the probe log was disabled; rerun with -Log:`$true for details" }
+    throw "the probe never reported a hooked, ticking integrator within 10 minutes; $where"
+}
+if ($probeLog -and (Test-Path -LiteralPath $probeLog)) {
     $hookLine = Get-Content -LiteralPath $probeLog -ErrorAction SilentlyContinue |
                 Select-String -SimpleMatch 'hook: integrator' | Select-Object -First 1
     if ($hookLine) { Write-Host $hookLine.Line -ForegroundColor Green }
-} else {
-    Write-Host "attaching to an already-injected client (no launch, no new ini)"
 }
 
 Write-Host ""
 Write-Host "================= DODGE RUN ================="
-Write-Host "probe log : $probeLog"
+Write-Host "probe log : $(if ($probeLog) { $probeLog } else { 'OFF (-NoLog)' })"
 Write-Host "preset    : $Preset"
 Write-Host "lean      : $DirectionLean"
+Write-Host "disc      : margin $DiscMargin (tests against $($PlayerRadius + $DiscMargin) + bullet radius)"
 Write-Host "grid      : $(if ($NoGrid) { 'OFF (--no-grid A/B)' } else { 'on when drelayMapGrid is published' })"
-Write-Host "disc      : $(if ($ProjFields) { 'PINNED (projradius=0x328)' } else { 'discovered from the live node' })"
-Write-Host "duration  : $Seconds s"
+Write-Host "rotation  : $Rotation (auto learns it from the walked course)"
+Write-Host "duration  : until the client exits or Ctrl+C"
 Write-Host ""
-Write-Host "Now: walk through a portal into a dungeon with enemies. Stand in the open"
-Write-Host "where shooters can see you. The dodge will take the heading when it starts,"
-Write-Host "so be where you want to be BEFORE pressing Enter."
-Write-Host ""
-Write-Host "While it runs: the dodge owns the heading (WASD will not steer). The relay's"
-Write-Host "auto-nexus can still extract you on low HP -- that is the relay, not a fault."
+Write-Host "The dodge now owns the heading whenever it has something to dodge. Ctrl+C"
+Write-Host "releases the command. The relay's auto-nexus can still extract you on low"
+Write-Host "HP -- that is the relay, not a fault."
 Write-Host "============================================"
 Write-Host ""
 
-if (-not $NoPause) {
-    Read-Host "Press Enter to START the dodge (Ctrl+C to cancel)" | Out-Null
-}
-
 $dodgeArgs = @{
-    Seconds      = $Seconds
-    Tag          = $Tag
-    Preset       = $Preset
-    Speed        = $Speed
-    PlayerRadius = $PlayerRadius
-    BulletRadius = $BulletRadius
-    DiscMargin   = $DiscMargin
+    Tag           = $Tag
+    Preset        = $Preset
+    Speed         = $Speed
+    PlayerRadius  = $PlayerRadius
+    BulletRadius  = $BulletRadius
+    DiscMargin    = $DiscMargin
     DirectionLean = $DirectionLean
-    Rotation     = $Rotation
+    Rotation      = $Rotation
 }
 if ($NoGrid) { $dodgeArgs['NoGrid'] = $true }
-if (-not $NoThreatDump) { $dodgeArgs['DumpThreats'] = $true }
+if (-not $NoThreatDump -and $logging) { $dodgeArgs['DumpThreats'] = $true }
 if ($Quiet) { $dodgeArgs['Quiet'] = $true }
+if (-not $logging) { $dodgeArgs['NoLog'] = $true }
 
 & $dodge @dodgeArgs
 $code = $LASTEXITCODE
 
 Write-Host ""
 Write-Host "dodge host exit: $code"
-Write-Host "probe log      : $probeLog"
+if ($probeLog) { Write-Host "probe log      : $probeLog" }
 if ($game) { Write-Host "client pid     : $($game.Id)  (left running)" }
 exit $code

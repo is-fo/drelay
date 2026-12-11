@@ -148,8 +148,11 @@ checkout picks the new block up; a stale DLL would otherwise still dodge with no
 probe log carries `mapgrid world gen=1 map=…`, and `mapgridlog=1` adds the periodic window line.
 
 ```powershell
-.\hook\tools\agent\Start-DodgeRun.ps1 -Seconds 900 -Tag lean20 -DirectionLean 2.0 -DiscMargin 0.1
+.\hook\tools\agent\Start-DodgeRun.ps1 -Tag lean20
 ```
+
+(`-Tag lean20` is the only change from the default config; the bare command already carries
+`-Tag disc20 -DirectionLean 2.0 -DiscMargin 0.1`. The run ends on Ctrl+C.)
 
 In game: dungeon with shooters, walls and corners; walk into the open, stand still, let them
 fire, change zone at least once.
@@ -165,8 +168,8 @@ dodge source … grid=F/A path=found/searches …    # host: the whole run
 **A/B.** Same session shape, same preset, one flag apart:
 
 ```powershell
-.\hook\tools\agent\Start-DodgeRun.ps1 -Seconds 900 -Tag grid-on  -DirectionLean 2.0 -DiscMargin 0.1
-.\hook\tools\agent\Start-DodgeRun.ps1 -Seconds 900 -Tag grid-off -DirectionLean 2.0 -DiscMargin 0.1 -NoGrid
+.\hook\tools\agent\Start-DodgeRun.ps1 -Tag grid-on
+.\hook\tools\agent\Start-DodgeRun.ps1 -Tag grid-off -NoGrid
 ```
 
 Compare hit count, `WallCrossings` (must be 0), `NoAdmissible`/`NoPath` shares, and the

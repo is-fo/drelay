@@ -110,6 +110,8 @@ typedef struct
     float              x;
     float              y;
     float              speed;      // the MoveSpeed stand-in (the dodge's scale lands here)
+    unsigned char      pad5[7];
+    volatile unsigned char shooting;   // GameInput.Shooting stand-in (the attack actuator)
 } FakeInput;
 
 static FakeInput g_fake;
@@ -151,6 +153,13 @@ static FakeInput g_fake;
 #define FAKE_OWNEDOFF  0x561     /* Projectile.PlayerOwned */
 #define FAKE_ABILITYOFF 0x562    /* Projectile.IsAbility */
 #define FAKE_NODEBYTES 0x5C0
+// The auto-aim / attack-actuator fixture lives in the projectile tail: the probe is
+// told these offsets (they are NOT the live 0x790/0x84B), so the ini/env wiring is
+// exercised too, not only the write.  The shapes are the ones that matter: a float
+// that starts at 0 (no gear affix) and a byte that starts at 0 and becomes 1 when
+// the client consumes Shooting.
+#define FAKE_AIMASSISTOFF 0x570
+#define FAKE_ATTACKINGOFF 0x574
 #define FAKE_BULLET_SIZE 5.0f    /* Desc.Size; radius = 0.2 * size */
 #define FAKE_BULLET_SPEED 8.5    /* kept for the velocity fixture's documentation */
 
@@ -208,7 +217,10 @@ typedef struct
     unsigned char criticalHit;                    // +0x560
     unsigned char playerOwned;                    // +0x561
     unsigned char isAbility;                      // +0x562
-    unsigned char tail[FAKE_NODEBYTES - FAKE_ABILITYOFF - 1 - 8];
+    unsigned char padTail[FAKE_AIMASSISTOFF - FAKE_ABILITYOFF - 1];
+    float aimAssist;                              // +0x570: Player.AimAssist stand-in (starts 0)
+    unsigned char attacking;                      // +0x574: Player.Attacking stand-in
+    unsigned char tail[FAKE_NODEBYTES - FAKE_ATTACKINGOFF - 1 - 8];
     float vx, vy;                                 // the host moves it, the probe only reads
 } FakeNode;
 
@@ -367,10 +379,22 @@ static void FakeAnnounceSpawn(void)
 
 // The probe hooks this exactly like the client's movement integrator when
 // `SH_WORLDHOOK=1`: the world it is handed is the world the walk must read.
+static int g_worldHook = 0;      // SH_WORLDHOOK=1: hook HostIntegrator, like the client
 static volatile float g_integratorSum;
 __declspec(noinline) void HostIntegrator(void* world, float logicDt, float frameDt)
 {
     g_integratorSum += logicDt + frameDt + (float)((unsigned long long)world & 1ull);
+    // THE CLIENT'S OWN LAW, MODELLED: `Player.Attacking = GameInput.Shooting && !KnockedUp`
+    // is read inside the integrator after its entry, so a write the probe makes at the
+    // entry is what this reads.  The fixture therefore proves the ORDER (write before the
+    // client's read) and not just that a byte was written somewhere.
+    if (g_worldHook && world)
+    {
+        void* player = ((FakeWorld*)world)->player;
+        if (player)
+            ((unsigned char*)player)[FAKE_ATTACKINGOFF] =
+                (g_fake.shooting != 0) ? 1 : 0;
+    }
 }
 
 static void InitFakeWorld(void)
@@ -1295,7 +1319,6 @@ static DWORD WINAPI WireThread(LPVOID param)
 }
 
 static int g_worldMode = 0;
-static int g_worldHook = 0;      // SH_WORLDHOOK=1: hook HostIntegrator, like the client
 static int g_worldSwap = 0;      // SH_WORLDSWAP=1: a zone change partway through
 static int g_swapTick = 620;     // after the MethodTable is normally learned
 
@@ -1524,6 +1547,25 @@ int main(int argc, char** argv)
             SetEnvU64("DRELAY_STATE_SPEEDOFF", (unsigned long long)offsetof(FakeInput, speed));
         }
         if (EnvFlag("SH_WORLDSWAP")) g_worldSwap = 1;
+        if (EnvFlag("SH_AIMFIRE"))
+        {
+            // The auto-aim + attack-actuator fixture. The offsets are the host's own
+            // (0x570/0x574), not the live 0x790/0x84B, so the ini/env wiring and the
+            // post-call witness are both exercised.  `aimtargetrva=0` turns off the
+            // AimbotSystem statics read, which has no stand-in offline.
+            SetEnvironmentVariableA("DRELAY_STATE_AIM", "1");
+            {
+                // The test's own override (a wrong offset, for the refusal control) wins.
+                char given[32];
+                if (GetEnvironmentVariableA("DRELAY_STATE_AIMASSISTOFF", given, sizeof given) == 0)
+                    SetEnvU64("DRELAY_STATE_AIMASSISTOFF", FAKE_AIMASSISTOFF);
+            }
+            SetEnvironmentVariableA("DRELAY_STATE_AIMASSISTVAL", "100");
+            SetEnvU64("DRELAY_STATE_AIMTARGETRVA", 0);
+            SetEnvironmentVariableA("DRELAY_STATE_FIRE", "1");
+            SetEnvU64("DRELAY_STATE_SHOOTINGOFF", (unsigned long long)offsetof(FakeInput, shooting));
+            SetEnvU64("DRELAY_STATE_ATTACKINGOFF", FAKE_ATTACKINGOFF);
+        }
         if (EnvFlag("SH_FROZEN")) g_frozen = 1;
         if (EnvFlag("SH_NODECOY")) g_noDecoy = 1;
         if (EnvFlag("SH_LATESPAWN")) g_lateSpawn = 1;

@@ -522,6 +522,65 @@ $mgB = $mgf | Select-String -SimpleMatch 'mapgrid fixture B PASS' | Select-Objec
 Check 'world B drops world A cells and carries its own' `
     ($null -ne $mgB) $(if ($mgB) { $mgB.Line.Trim() } else { '' })
 
+# ---------------------------------------------------------------------------
+# Auto-aim and the attack actuator, against the fabricated world.
+#
+# The two writes are the whole feature: `Player.AimAssist` widened so the
+# client's own cone (`AimAssist * pi / 20`, clamped to pi) is a full circle, and
+# `GameInput.Shooting` held at the integrator entry so the client's own attack
+# path fires on an unfocused window.  The fixture proves the ORDER (the write is
+# before the client's own read), the plausibility gate (a nonsense readback is
+# refused, not written through), and the post-call witness (the client's own
+# `Player.Attacking` became 1 after it consumed the held byte).
+# ---------------------------------------------------------------------------
+Write-Host "`nauto-aim and the attack actuator, fabricated world:`n"
+$afLog = Join-Path $outDir 'world-aimfire.log'
+if (Test-Path -LiteralPath $afLog) { Remove-Item -LiteralPath $afLog -Force }
+$env:SH_WORLDHOOK = '1'
+$env:SH_AIMFIRE = '1'
+$afExit = Invoke-Host @('--world', $dll, $afLog, '6')
+Remove-Item Env:\SH_WORLDHOOK -ErrorAction SilentlyContinue
+Remove-Item Env:\SH_AIMFIRE -ErrorAction SilentlyContinue
+$af = if (Test-Path -LiteralPath $afLog) { Get-Content -LiteralPath $afLog } else { @() }
+
+Check 'the aim/fire host exits 0' ($afExit -eq 0) "exit $afExit"
+Check 'the aim and fire configuration is reported' `
+    (($af | Select-String -SimpleMatch 'aim=1 aimassistoff=0x570 aimassistval=100.00').Count -eq 1)
+$afw = $af | Select-String -Pattern 'aim: Player\.AimAssist \(\+0x([0-9a-f]+)\) was ([0-9.]+), wrote ([0-9.]+)' | Select-Object -First 1
+Check 'Player.AimAssist is written wide, and the old value is recorded' `
+    ($afw -and $afw.Matches[0].Groups[2].Value -match '^0\.0+$' -and $afw.Matches[0].Groups[3].Value -match '^100') `
+    $(if ($afw) { $afw.Line.Trim() } else { '' })
+$afs = $af | Select-String -Pattern 'aim state=1 off=0x570 value=100\.00 .*writes=([1-9]\d*)' | Select-Object -Last 1
+Check 'the snapshot reports the aim write and its counter' ($null -ne $afs) $(if ($afs) { $afs.Line.Trim() } else { '' })
+$ffw = $af | Select-String -Pattern 'fire: GameInput\.Shooting \(\+0x([0-9a-f]+)\) held true .*\(it was 0\)' | Select-Object -First 1
+Check 'GameInput.Shooting is held true, and the pre-write zero is recorded' `
+    ($null -ne $ffw) $(if ($ffw) { $ffw.Line.Trim() } else { '' })
+$ffa = $af | Select-String -Pattern "fire: the client's own Player\.Attacking \(\+0x574\) became 1" | Select-Object -First 1
+Check "the client's own Player.Attacking became 1 after it read the held byte" `
+    ($null -ne $ffa) $(if ($ffa) { $ffa.Line.Trim() } else { '' })
+$ffs = $af | Select-String -Pattern 'fire state=1 off=0x[0-9a-f]+ writes=([1-9]\d*) .*attacking=1' | Select-Object -Last 1
+Check 'the fire snapshot shows held Shooting and a running attack path' `
+    ($null -ne $ffs) $(if ($ffs) { $ffs.Line.Trim() } else { '' })
+
+# The plausibility gate: a wrong offset is the one way this feature can hurt, so an
+# offset whose readback is not a plausible AimAssist (here the player position float,
+# ~100) must be refused and named rather than written through.
+Write-Host "`nauto-aim refuses a non-AimAssist readback:`n"
+$badLog = Join-Path $outDir 'world-aimrefuse.log'
+if (Test-Path -LiteralPath $badLog) { Remove-Item -LiteralPath $badLog -Force }
+$env:SH_WORLDHOOK = '1'
+$env:SH_AIMFIRE = '1'
+$env:DRELAY_STATE_AIMASSISTOFF = '0x148'   # the fixture's player position (~100), not a stat float
+$badExit = Invoke-Host @('--world', $dll, $badLog, '5')
+Remove-Item Env:\SH_WORLDHOOK -ErrorAction SilentlyContinue
+Remove-Item Env:\SH_AIMFIRE -ErrorAction SilentlyContinue
+Remove-Item Env:\DRELAY_STATE_AIMASSISTOFF -ErrorAction SilentlyContinue
+$bad = if (Test-Path -LiteralPath $badLog) { Get-Content -LiteralPath $badLog } else { @() }
+Check 'the refusal host exits 0' ($badExit -eq 0) "exit $badExit"
+$ref = $bad | Select-String -SimpleMatch 'aim: REFUSED' | Select-Object -First 1
+Check 'a bad AimAssist readback is refused, not written through' `
+    ($null -ne $ref) $(if ($ref) { $ref.Line.Trim() } else { '' })
+
 Write-Host ""
 if ($failed -eq 0) {
     Write-Host "PASS  0 failed" -ForegroundColor Green

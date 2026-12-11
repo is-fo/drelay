@@ -80,7 +80,8 @@ first steering validation was done, but it is the weakest link in every test:
 2. **A held key is required.** The poll only assigns `MoveAngle`/`MoveSpeed` *while* a movement
    key is held, so the probe had to hold a key for the whole test — and the character then walks
    because of the key, not because of the command.
-3. **A chat box eats WASD.** `Enter-World.ps1` clicks an empty world spot for exactly this reason.
+3. **A chat box eats WASD.** The old `Enter-World.ps1` clicked an empty world spot for exactly
+   this reason; the direct actuator does not use the keyboard and no longer clicks.
 4. **It is not what the hook needs to do.** The autododge has to steer on its own schedule, from
    inside the game, focused or not; a synthetic key is a detour through the OS.
 

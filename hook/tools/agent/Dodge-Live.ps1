@@ -18,21 +18,23 @@
 # are in force (`hookState 1` on the integrator, a `ring` section with a moving head).
 #
 # READ THIS BEFORE THE FIRST LIVE RUN.  The dodge *steers the character*.  The normal way in
-# is `Start-DodgeRun.ps1`: it launches, injects the probe, waits until the operator is in a
-# dungeon, and then hands the heading over.  While it is steering, it owns the heading -- the
-# operator's own hands and the client's keyboard are not consulted -- and `cmdSteer` is held
-# until the threat set empties.  The host releases the command on Ctrl+C, on the probe dying,
-# and on every exit.
+# is `Start-DodgeRun.ps1`: it attaches/launches, waits for a world, injects the probe, waits
+# for a hooked, ticking integrator, and then starts the host without a pause.  While it is
+# steering, it owns the heading -- the operator's own hands and the client's keyboard are not
+# consulted -- and `cmdSteer` is held until the threat set empties.  The host releases the
+# command on Ctrl+C, on the probe dying, and on every exit.
 #
 # `-DryRun` is a seam-debugging tool, not a stage of the protocol: it never writes `cmdSteer`,
 # so it cannot answer whether the movement integrator applies the heading -- which is the only
 # question a first live run has.  The write path is exercised offline by
 # `hook/tools/DodgeHost/Test-DodgeHost.ps1` (`sim`), and the first real run is live.
 #
-#   .\Start-DodgeRun.ps1 -Seconds 900      # the normal live run (launch, position, dodge)
+#   .\Start-DodgeRun.ps1                   # the normal live run (launch, inject, dodge)
 #   .\Dodge-Live.ps1 -Read                 # seam + ring + one decision, no writes
-#   .\Dodge-Live.ps1 -DryRun -Seconds 60   # decide and log, for a seam fault
-#   .\Dodge-Live.ps1 -Seconds 600          # attach: dodge on an already-injected client
+#   .\Dodge-Live.ps1 -DryRun               # decide and log, for a seam fault
+#   .\Dodge-Live.ps1                       # attach: dodge on an already-injected client
+#   .\Dodge-Live.ps1 -NoLog                # the same, with no evidence files
+#   .\Dodge-Live.ps1 -Seconds 60           # a bounded diagnostic, not the normal run
 #   .\Dodge-Live.ps1 -Stop                 # release cmdSteer from this shell
 #
 # The decision log lands in `hook\obj\native\dodge-<tag>-<stamp>\dodge.log`; one line per
@@ -40,7 +42,7 @@
 # `ProjHit` counts before and after with `hook\tools\native\hit_join.py`.
 [CmdletBinding()]
 param(
-    [int] $Seconds = 600,
+    [int] $Seconds = 0,
     [string] $Tag = 'dodge',
     [ValidateSet('balanced', 'assist', 'evasive')]
     [string] $Preset = 'balanced',
@@ -70,11 +72,15 @@ param(
     [switch] $DumpThreats,
     [switch] $Read,
     [switch] $Stop,
-    [switch] $Quiet
+    [switch] $Quiet,
+    # Write `dodge.log` (decisions, hits, optional threats). Off = no evidence directory.
+    [bool] $Log = $true,
+    [switch] $NoLog
 )
 
 $ErrorActionPreference = 'Stop'
 try { [void][System.Reflection.Assembly]::LoadWithPartialName('System.Core') } catch { }
+$logging = $Log -and -not $NoLog
 
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repo = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $here))
@@ -137,13 +143,16 @@ if ($Read) {
 
 # ------------------------------------------------------------------------- live
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-$evidence = Join-Path $repo "hook\obj\native\$Tag-$stamp"
-New-Item -ItemType Directory -Force -Path $evidence | Out-Null
-$log = Join-Path $evidence 'dodge.log'
+$evidence = $null
+$logPath = $null
+if ($logging) {
+    $evidence = Join-Path $repo "hook\obj\native\$Tag-$stamp"
+    New-Item -ItemType Directory -Force -Path $evidence | Out-Null
+    $logPath = Join-Path $evidence 'dodge.log'
+}
 
 $hostArgs = @(
     'live',
-    '--seconds', "$Seconds",
     '--hz', '50',
     '--preset', $Preset,
     '--speed', (& $num $Speed),
@@ -153,13 +162,18 @@ $hostArgs = @(
     '--rotation', $Rotation,
     '--bullet-radius', (& $num $BulletRadius),
     '--max-age', (& $num $MaxAge),
-    '--source', $Source,
-    '--log', $log
+    '--source', $Source
 )
+# 0 (the default) is the host's "until Ctrl+C"; only a positive value is a bound.
+if ($Seconds -gt 0) { $hostArgs += @('--seconds', "$Seconds") }
+if ($logging) { $hostArgs += @('--log', $logPath) }
 if ($DryRun) { $hostArgs += '--dry-run' }
 if ($NoGrid) { $hostArgs += '--no-grid' }
 if ($Quiet) { $hostArgs += '--quiet' }
-if ($DumpThreats) { $hostArgs += '--dump-threats' }
+if ($DumpThreats) {
+    if ($logging) { $hostArgs += '--dump-threats' }
+    else { Write-Warning "-DumpThreats needs a log and -NoLog was given; continuing without it" }
+}
 if ($SpeedTable) { $hostArgs += @('--speed-table', $SpeedTable) }
 if ($MaxThreats -gt 0) { $hostArgs += @('--max-threats', "$MaxThreats") }
 foreach ($owner in $IgnoreOwner) { $hostArgs += @('--ignore-owner', "$owner") }
@@ -173,11 +187,10 @@ Write-Host "  grid       : $(if ($NoGrid) { 'OFF (--no-grid A/B)' } else { 'on w
 Write-Host "  dry run    : $([bool]$DryRun)"
 Write-Host "  disc       : player $PlayerRadius + margin $DiscMargin (tests against $($PlayerRadius + $DiscMargin))"
 Write-Host "  rotation   : $Rotation (auto learns it from the walked course)"
-Write-Host "  seconds    : $Seconds"
-Write-Host "  evidence   : $evidence"
+Write-Host "  duration   : $(if ($Seconds -gt 0) { "$Seconds s" } else { 'until Ctrl+C / the probe stops' })"
+Write-Host "  evidence   : $(if ($evidence) { $evidence } else { 'OFF (-NoLog)' })"
 Write-Host ""
-Write-Host "The dodge steers the character. Use Start-DodgeRun.ps1 so you are already in"
-Write-Host "position before it starts; while cmdSteer is set the host owns the heading."
+Write-Host "The dodge steers the character; while cmdSteer is set the host owns the heading."
 Write-Host "Ctrl+C releases the command, and so does the host on every exit path."
 Write-Host ""
 
@@ -186,8 +199,8 @@ $code = $LASTEXITCODE
 
 # ------------------------------------------------------------------------- summary
 $lines = @()
-if (Test-Path -LiteralPath $log) {
-    $lines = Get-Content -LiteralPath $log -ErrorAction SilentlyContinue
+if ($logPath -and (Test-Path -LiteralPath $logPath)) {
+    $lines = Get-Content -LiteralPath $logPath -ErrorAction SilentlyContinue
 }
 $actions = @{}
 foreach ($line in $lines) {
@@ -204,6 +217,7 @@ foreach ($line in $lines) {
     }
 }
 $moves = if ($actions.ContainsKey('Move')) { $actions['Move'] } else { 0 }
+$logLabel = if ($logPath) { $logPath } else { '(none)' }
 
 Write-Host ""
 [pscustomobject]@{
@@ -212,7 +226,7 @@ Write-Host ""
     Moves     = $moves
     Actions   = (($actions.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' ')
     Reasons   = (($reasons.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' ')
-    Log       = $log
+    Log       = $logLabel
 } | Format-List
 
 switch ($code) {

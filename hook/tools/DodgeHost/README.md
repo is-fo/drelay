@@ -27,9 +27,10 @@ dotnet .\hook\tools\DodgeHost\bin\Release\DodgeHost.dll live --source auto --log
 ```
 
 The operator wrapper is [`../agent/Dodge-Live.ps1`](../agent/Dodge-Live.ps1) (`-Read`,
-`-DryRun`, `-Stop`, `-DumpThreats`, `-SpeedTable`, `-MaxThreats`, `-Source`), and
-`../agent/Start-DodgeRun.ps1` is the one-command live session (it writes `projmem=1` and
-`hitlog=1`).
+`-DryRun`, `-Stop`, `-DumpThreats`, `-SpeedTable`, `-MaxThreats`, `-Source`, `-NoLog`), and
+`../agent/Start-DodgeRun.ps1` is the one-command live session. Its bare form is the 2026-12-10
+configuration (`-Tag disc20 -DirectionLean 2.0 -DiscMargin 0.1`), it waits for you to reach a
+world and then starts immediately, and it has no timeout: stop it with Ctrl+C.
 
 ## The five blocks
 

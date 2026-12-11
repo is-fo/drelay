@@ -67,7 +67,7 @@ The probe reads `drelay-state.ini` from the directory the DLL is loaded from
 ```powershell
 # write a run ini next to the DLL: log=..., frameriva=0x2c60e5, discover=1, live=1,
 #                                  hook=1, hookrva=0x45b350
-$g = ..\..\agent\Enter-World.ps1 -DllPath .\bin\DrelayState.dll   # launch, reach a world, inject
+$g = ..\..\agent\Enter-World.ps1 -DllPath .\bin\DrelayState.dll   # attach/launch, wait for a world, inject
 # wait for the log's "discover FOUND (delta)" -- discovery is still needed for the
 # MoveAngle copies and for watch mode, not for live steering
 ..\..\agent\Steer-Live.ps1 -Angle 1.5707964 -Seconds 2             # drive it through shared memory
@@ -110,6 +110,9 @@ fallback writes every one it found; the count is published as `steerCopies`.
 | `hook`, `hookrva` | detour the movement integrator (default `hook=0`, `hookrva=0x45b350` on 5.9.0) so live steering can write `GameInput` with no key |
 | `sceneoff`, `inputoff`, `angleoff`, `movingoff`, `speedoff`, `playeroff`, `posxoff` | the measured `World → GameScene → GameInput`/`Player` layout the hook reads (5.9.0 defaults) |
 | `calldt` | `dt` used by an explicit `cmdCall` (default 1/60) |
+| `aim`, `aimassistoff`, `aimassistval` | **auto-aim**: write `Player.AimAssist` (default offset `0x790`, value `100`) at the integrator entry so the client's own cone `min(AimAssist*pi/20, pi)` is a full circle. The shipped `AimbotSystem.FindTarget` then selects, and `Player.Shoot` aims, unchanged. `aimassistoff=0` disables. A readback outside `[-0.001, 20]` is refused, not written through |
+| `fire`, `shootingoff` | **attack actuator**: hold `GameInput.Shooting` (default `+0x178`) true every logic tick at the integrator entry, before the client's own read of it, so the attack path runs on an unfocused window too. `attackingoff` (default `0x84B`) is the `Player.Attacking` readback the probe reports as the witness |
+| `aimtargetrva`, `aimtargetoff` | the `AimbotSystem` static target for the aim witness: `*(*(base+rva)+off)` (default `0x5BE1140`/`0x10`); `0` disables the read |
 | `watch`, `watchms`, `watchaddr`, `watchpos`, `watchposonly`, `objdump`, `objoff` | the hardware-watchpoint discoverer and its object dump |
 | `syntheticphaserva`, `scanlo`, `scanhi` | offline host mode: phase cell and scan range |
 
@@ -423,6 +426,47 @@ no previous position yet, which is why the older `projmem bullets` line could lo
 `projmem vel NONE` appears after ~2 s of bullets with no measurable velocity and names the
 gate that rejected them (`prevmiss`, `jumps`, `dtzero`, `same`).
 
+## Auto-aim and the attack actuator (`aim=1`, `fire=1`) — 2026-12-11
+
+**Accepted live the same day**: `aim state=1` with the field holding `100.0000` on every
+world snapshot, the client's own `AimbotSystem` selecting 10 distinct targets, the
+client's `Player.Attacking` 1 on all 53 world snapshots while the pre-write `Shooting`
+read 0 on all of them (the unfocused case), and 56 own-projectile hits. Evidence:
+`hook/obj/native/aim-20261211-173006/verdict.txt`.
+
+The client ships the aimbot; the only thing that keeps it from selecting anything is
+`Player.AimAssist`, the gear affix the cone `min(AimAssist * pi / 20, pi)` is built
+from. The probe writes that one float wide (`aim=1`, `AimAssist +0x790`, value 100)
+on the client's own logic tick, and the shipped `FindTarget` / `CalculateAimAngle` /
+`Player.Shoot` do the rest. `fire=1` holds `GameInput.Shooting` (`+0x178`) at the
+integrator's entry — in front of the client's own read of it in the same call — so
+the attack path fires on an unfocused window, where `DesktopInput.Update` has just
+cleared the byte. Both are two fields, no code patch, and both are asserted every
+tick (a gear change rewrites `AimAssist` through `RecalculateAimAssist`).
+
+The measured derivation, the log lines and the failure branches are in
+[`docs/hook/aot/AIM-AND-FIRE.md`](../../../../docs/hook/aot/AIM-AND-FIRE.md). The
+short version: the fields were found from the integrator and the frame path, not
+assumed from 5.8.2 — `World.Update` calls `AimbotSystem.UpdateTarget` at
+`0x450e20` (→ `0x42f140`), which calls `FindTarget` (`0x42de80`), where
+`movss xmm0,[rsi+790h]` is multiplied by `pi` (`0x54fae78`) and divided by `20`
+(`0x54fae7c`) before the `pi` clamp.
+
+Evidence the run writes:
+
+```
+aim: Player.AimAssist (+0x790) was 0.0000, wrote 100.0 -- ...
+aim: the client's own AimbotSystem selected a target at 0x...   <- the live witness
+aim state=1 off=0x790 value=100.00 readback=0.0000 writes=1 target=0x... player=0x...
+fire: GameInput.Shooting (+0x178) held true at the integrator entry (it was 0); ...
+fire: the client's own Player.Attacking (+0x84b) became 1 ...    <- the client consumed it
+fire state=1 off=0x178 writes=390 shootingIn=1 attacking=1
+```
+
+`aimtargetrva=0` turns the target witness off; `aimassistoff=0` or `fire=0` turn the
+writes off. `hook/tools/agent/Read-Aim.ps1` reads both states from `drelayState` and
+`Set-AimbotSetting.ps1` flips the persisted `Prefs.enable_aimbot` gate.
+
 ## What this does not do yet
 
 - **Call the client's own `ProjDesc.GetPosition`.** The live positions are read now (above),
@@ -439,11 +483,13 @@ gate that rejected them (`prevmiss`, `jumps`, `dtzero`, `same`).
 ## Offline test
 
 ```powershell
-.\Test-StateProbe.ps1     # 82 checks: framing, parsers (Move/HealthUpdate/Projectiles),
+.\Test-StateProbe.ps1     # the checks: framing, parsers (Move/HealthUpdate/Projectiles),
                           # frame band, four-phase scan, Moving-byte offset, slot restore,
-                          # and the projectile memory walk against a fabricated world
+                          # the projectile memory walk against a fabricated world
                           # (ownership run + wire damage, full-class dumps, own-shot record,
-                          #  the zero-filled negative control, no-descriptor control).
+                          #  the zero-filled negative control, no-descriptor control), and the
+                          # auto-aim/attack-actuator fixture (write order, counters, the
+                          #  refusal control, and the client's own Attacking readback).
 ```
 
 ## Direct call (2026-12-09)

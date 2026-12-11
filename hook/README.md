@@ -36,6 +36,19 @@ Branch: `autododge-research`. The proxy stays Java; the hook is C++.
 > 0.0000). Everything is in [`docs/hook/aot/DIRECT-CALL.md`](../docs/hook/aot/DIRECT-CALL.md);
 > host side is `tools/agent/Drive-Live.ps1`.
 
+> **Status 2026-12-11: auto-aim is two field writes, not a detour.** The client ships the
+> aimbot; its cone is `min(player.AimAssist * pi / 20, pi)` and the only reason it does not
+> aim is that the gear affix is usually 0. `StateProbe` writes `Player.AimAssist` (`+0x790`)
+> to 100 on the client's own logic tick — full circle, with the shipped `FindTarget` and
+> `CalculateAimAngle` unchanged — and holds `GameInput.Shooting` (`+0x178`) so the attack
+> path fires on an unfocused window. The measured derivation, the `Prefs.enable_aimbot`
+> settings route, the log lines and the failure branches:
+> [`docs/hook/aot/AIM-AND-FIRE.md`](../docs/hook/aot/AIM-AND-FIRE.md). **Accepted live on
+> 2026-12-11**: the field held 100.0000, the client's own selection chose 10 distinct
+> targets, `Player.Attacking` was 1 on all 53 world snapshots with the pre-write `Shooting`
+> 0 on all of them (unfocused), and 56 own-projectile hits registered.
+> Read the state with [`tools/agent/Read-Aim.ps1`](tools/agent/Read-Aim.ps1).
+
 **The docs are organised by build, not by phase:** [`../docs/hook/jit/`](../docs/hook/jit/) is
 this managed hook, [`../docs/hook/aot/`](../docs/hook/aot/) is the NativeAOT build, and
 [`../docs/hook/general/`](../docs/hook/general/) is the client research and the dodge/pathing

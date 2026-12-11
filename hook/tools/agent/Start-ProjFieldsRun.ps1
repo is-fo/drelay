@@ -7,34 +7,38 @@
 # nodes still decode, and whether the host then stops dodging the player's own shots.
 #
 # WHAT IT DOES.  Nothing new: `Start-DodgeRun.ps1` is the one-command live session, and this
-# script runs it with `-ProjDump` and then reads the acceptance evidence it leaves behind.
+# script runs it with `-ProjDump` for a bounded acceptance window and then reads the evidence
+# it leaves behind.  The normal dodge run never exits; this runner exists only because the
+# acceptance verdict has to be printed while the client is still injected, so it releases the
+# command and stops the session after `-SessionSeconds` (default 900).
 # It does NOT build (the probe DLL and DodgeHost must already be built) and does NOT run the
 # offline suites.
 #
 #   1. Start-DodgeRun.ps1 -ProjDump: fresh probe ini (live/hook/capture/projmem/projfind
-#      plus projdump=1), launch -> world -> inject, wait for the integrator hook, pause for
-#      the operator to be in a fight, then DodgeHost live for -Seconds.
+#      plus projdump=1), launch -> world -> inject, wait for the integrator hook, then
+#      DodgeHost live until the window closes.
 #   2. the verdict over the probe log: the three `projfield` discoveries, the last
 #      `projmem state=` line, and which sensor the dodge log's decisions used.
 #   3. while the client is still injected, a live `read --dump-threats` and `projread`, for
 #      the host's own view of the field offsets and its `own-shots` coverage.
 #
-# THE OPERATOR'S PART.  Walk into a dungeon BEFORE the pause is released: the dodge takes the
-# heading when it starts.  Then FIRE at the enemies -- the player's own shots are the only
-# negative class the ownership discovery has, so a run that never fires cannot prove the
-# filter.  Stand in the open where shooters see you.
+# THE OPERATOR'S PART.  Walk into a dungeon after the client reaches a world: the dodge
+# starts as soon as the hook is live and takes the heading when there is something to dodge.
+# FIRE at the enemies -- the player's own shots are the only negative class the ownership
+# discovery has, so a run that never fires cannot prove the filter.  Stand in the open where
+# shooters see you.
 #
 #   .\Start-ProjFieldsRun.ps1                        # launch, position, dodge 900 s
-#   .\Start-ProjFieldsRun.ps1 -Seconds 1200 -Tag projfields2
+#   .\Start-ProjFieldsRun.ps1 -SessionSeconds 1200 -Tag projfields2
 #   .\Start-ProjFieldsRun.ps1 -NoLaunch -ProbeLog <path to state.log>
 #   .\Start-ProjFieldsRun.ps1 -NoVerify              # skip the live read after the run
 #   .\Start-ProjFieldsRun.ps1 -GamePath "D:\Games\Darza's Dominion"
 #
-# The client is left running after the dodge (the probe's own `seconds` keeps it), which is
-# what makes the live read at the end meaningful.  Close it when you are done.
+# The client is left running after the dodge, which is what makes the live read at the end
+# meaningful.  Close it when you are done.
 [CmdletBinding()]
 param(
-    [int] $Seconds = 900,
+    [int] $SessionSeconds = 900,
     [string] $Tag = 'projfields',
     [ValidateSet('balanced', 'assist', 'evasive')]
     [string] $Preset = 'balanced',
@@ -42,7 +46,6 @@ param(
     [string] $Rotation = 'auto',
     [string] $GamePath,
     [switch] $NoLaunch,
-    [switch] $NoPause,
     # The probe log to judge, when the client you attached to was launched by another script.
     # Without it the newest `hook\obj\native\dodgerun-<Tag>-*` from this run is used.
     [string] $ProbeLog,
@@ -68,27 +71,40 @@ if (-not (Test-Path -LiteralPath $hostDll)) {
 }
 
 # ------------------------------------------------------------------------- the live session
-# `Start-DodgeRun.ps1` ends with `exit`, so it runs as a child shell: in-process it would end
-# this script before the verdict.  The child inherits the console, so its Read-Host pause and
-# its live output behave exactly as when it is run directly.
-$child = (Get-Process -Id $PID).Path
-$childArgs = @(
+# The normal launcher never exits, so this acceptance runner starts it in a child shell and
+# closes the window itself: after `-SessionSeconds` it releases `cmdSteer`, stops the child
+# tree, and only then prints the verdict (which needs the client still injected).
+$pwsh = (Get-Process -Id $PID).Path
+$dodgeLive = Join-Path $here 'Dodge-Live.ps1'
+$argList = @(
     '-NoProfile',
-    '-File', $startDodge,
-    '-Seconds', "$Seconds",
-    '-Tag', $Tag,
+    '-File', ('"{0}"' -f $startDodge),
+    '-Tag', ('"{0}"' -f $Tag),
     '-Preset', $Preset,
     '-DiscMargin', "$DiscMargin",
     '-Rotation', $Rotation,
     '-ProjDump'
 )
-if ($GamePath) { $childArgs += @('-GamePath', $GamePath) }
-if ($NoLaunch) { $childArgs += '-NoLaunch' }
-if ($NoPause) { $childArgs += '-NoPause' }
+if ($GamePath) { $argList += @('-GamePath', ('"{0}"' -f $GamePath)) }
+if ($NoLaunch) { $argList += '-NoLaunch' }
 
 $started = (Get-Date).AddSeconds(-2)
-& $child @childArgs
-$code = $LASTEXITCODE
+$session = Start-Process -FilePath $pwsh -ArgumentList $argList -PassThru -NoNewWindow
+Write-Host "session pid=$($session.Id); running for up to $SessionSeconds s..."
+$deadline = (Get-Date).AddSeconds($SessionSeconds)
+while ((Get-Date) -lt $deadline -and -not $session.HasExited) {
+    Start-Sleep -Seconds 1
+}
+$forcedStop = $false
+if (-not $session.HasExited) {
+    Write-Host "releasing cmdSteer and closing the session..."
+    & $dodgeLive -Stop
+    Start-Sleep -Seconds 1
+    & taskkill.exe /PID $session.Id /T /F 2>$null | Out-Null
+    $forcedStop = $true
+}
+try { $session.WaitForExit() } catch { }
+$code = if ($forcedStop) { 0 } elseif ($session.HasExited) { $session.ExitCode } else { 1 }
 
 # ------------------------------------------------------------------------- find the evidence
 function Get-NewestDir {

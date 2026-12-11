@@ -25,9 +25,10 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-# Idempotent: Enter-World.ps1 calls this script once per click, and every call would
-# otherwise re-run Add-Type in the same session -- which throws "the type name 'DrelayGamePilot'
-# already exists" on the second click and aborts the launch.
+# Idempotent: a session that runs this script twice (or another script that does) must not
+# die on "the type name 'DrelayGamePilot' already exists".  The dodge path no longer calls
+# this script -- the autododge actuator needs no focus or synthetic input -- so this is a
+# standalone capture/menu/drive primitive.
 if (-not ('DrelayGamePilot' -as [type])) {
 Add-Type @"
 using System;

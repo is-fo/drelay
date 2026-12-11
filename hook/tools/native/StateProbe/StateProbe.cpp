@@ -354,6 +354,26 @@ typedef struct
     volatile float inputSpeed;                 // 328: GameInput.MoveSpeed (the multiplier)
     volatile float cmdScale;                   // 332: host -> MoveSpeed while driving (1 = normal)
     volatile int   inputValid;                 // 336: the read above resolved this tick
+    // --- auto-aim and the attack actuator (appended; every field above keeps its offset) ---
+    // The client SHIPS the aimbot; the only thing that keeps it from selecting anything is
+    // `player.AimAssist` -- the gear affix that widens the cone `FindTarget` accepts
+    // (`AimAssist * pi / 20`, clamped to pi, `AimbotSystem.cs:293`).  The probe writes that
+    // one float wide (`aim=1`) and lets the client's own selection, leading and shot
+    // geometry run; it does not reimplement any of it.  `fire=1` holds the client's own
+    // `GameInput.Shooting` at the integrator entry, which is the field `DesktopInput.Update`
+    // clears on every unfocused frame -- the attack actuator the focused-only auto-fire lacks.
+    volatile int   aimState;                   // 340: 0 off, 1 writing, 2 refused (bad readback)
+    volatile unsigned long long aimAssistOff;  // 344: Player -> AimAssist (0x790 on 5.9.0)
+    volatile float aimValue;                   // 352: the value being asserted
+    volatile float aimReadback;                // 356: what the field held before the last write
+    volatile long long aimWrites;              // 360
+    volatile unsigned long long aimTarget;     // 368: AimbotSystem's current Enemy* (the witness)
+    volatile int   fireState;                  // 376: 0 off, 1 writing
+    volatile unsigned long long shootingOff;   // 384: GameInput -> Shooting (0x178 on 5.9.0)
+    volatile int   shootingIn;                 // 392: Shooting as the client left it (pre-write)
+    volatile int   attackingOut;               // 396: Player.Attacking after the client's own call
+    volatile long long fireWrites;             // 400
+    volatile unsigned long long playerPtr;     // 408: World+0x3E8, refreshed every tick
 } Shared;
 
 // The hosts read the block by offset (Steer-Live.ps1, Walk-To.ps1,
@@ -380,6 +400,18 @@ static_assert(offsetof(Shared, inputMoving) == 324, "inputMoving offset is read 
 static_assert(offsetof(Shared, inputSpeed)  == 328, "inputSpeed offset is read by the dodge host");
 static_assert(offsetof(Shared, cmdScale)    == 332, "cmdScale offset is read by the dodge host");
 static_assert(offsetof(Shared, inputValid)  == 336, "inputValid offset is read by the dodge host");
+static_assert(offsetof(Shared, aimState)     == 340, "aimState offset is read by Read-Aim.ps1");
+static_assert(offsetof(Shared, aimAssistOff) == 344, "aimAssistOff offset is read by Read-Aim.ps1");
+static_assert(offsetof(Shared, aimValue)     == 352, "aimValue offset is read by Read-Aim.ps1");
+static_assert(offsetof(Shared, aimReadback)  == 356, "aimReadback offset is read by Read-Aim.ps1");
+static_assert(offsetof(Shared, aimWrites)    == 360, "aimWrites offset is read by Read-Aim.ps1");
+static_assert(offsetof(Shared, aimTarget)    == 368, "aimTarget offset is read by Read-Aim.ps1");
+static_assert(offsetof(Shared, fireState)    == 376, "fireState offset is read by Read-Aim.ps1");
+static_assert(offsetof(Shared, shootingOff)  == 384, "shootingOff offset is read by Read-Aim.ps1");
+static_assert(offsetof(Shared, shootingIn)   == 392, "shootingIn offset is read by Read-Aim.ps1");
+static_assert(offsetof(Shared, attackingOut) == 396, "attackingOut offset is read by Read-Aim.ps1");
+static_assert(offsetof(Shared, fireWrites)   == 400, "fireWrites offset is read by Read-Aim.ps1");
+static_assert(offsetof(Shared, playerPtr)    == 408, "playerPtr offset is read by Read-Aim.ps1");
 
 #define SHARED_MAGIC 0x44525354u   // "DRST"
 #define SHARED_NAME  "drelayState"
@@ -425,6 +457,56 @@ static volatile LONG  g_lastMoving = -1;
 
 static int  g_wantHook = 0;
 static unsigned long long g_hookRva = 0x45b350;
+
+// --- auto-aim and the attack actuator -------------------------------------
+// Measured 2026-12-11 from the live 5.9.0 image, not carried over from 5.8.2:
+//
+//   * `Player.AimAssist` is +0x790.  Derivation: `World.Update` (RVA 0x4508a0)
+//     calls `AimbotSystem.UpdateTarget` immediately before the movement
+//     integrator (call at 0x450e20 -> 0x42f140, 290 bytes, the two static
+//     Enemy* at +0x10/+0x18 of the statics block at RVA 0x5be1140 and the
+//     `GlowColor` write at Enemy+0x3A8).  UpdateTarget calls `FindTarget`
+//     (0x42de80, 1868 bytes); inside it, `mov rsi,[rbp+10h]` is the Player
+//     argument and `movss xmm0,[rsi+790h]` is the only read that continues into
+//     `mulss xmm0,[0x54fae78=pi]` / `divss xmm0,[0x54fae7c=20]` / `minss` with
+//     the bound at `0x54fae80=pi` -- `AimAssist * pi / 20`, clamped to pi, the
+//     client's own cone formula.  The `+2` at 0x54fae74 is the controller bonus.
+//     That one float is the whole difference between the shipped cone and a
+//     full circle.
+//   * `GameInput.Shooting` is +0x178.  Derivation: the same integrator
+//     (0x45b350) reads it at 0x45bcdf (`cmp byte ptr [r8+178h],0`) to build
+//     `Player.Attacking`, then reads `ShootAngle` at +0x180 (0x45beaa) and
+//     `Escape` at +0x17c.  Writing it at the detour's entry lands before that
+//     read in the same call, so the client's own attack path fires with it.
+//   * `Player.Attacking` is +0x84B (`movzx ecx,byte ptr [rax+84Bh]`), the
+//     client's own answer after it consumed `Shooting` -- the fire witness.
+//   * `AimbotSystem`'s current target is *(*[RVA 0x5be1140] + 0x10); the
+//     probe reads it as the aim witness (non-null = the shipped selection
+//     chose an enemy).
+static int  g_wantAim = 0;                 // aim=1
+static unsigned long long g_aimAssistOff = 0x790;
+static float g_aimAssistValue = 100.0f;    // > 20 widens the cone to pi (full circle)
+static int  g_wantFire = 0;                // fire=1
+static unsigned long long g_shootingOff = 0x178;
+static unsigned long long g_attackingOff = 0x84B;
+static unsigned long long g_aimTargetRva = 0x5BE1140;
+static unsigned long long g_aimTargetOff = 0x10;
+static volatile LONG   g_aimState = 0;     // 0 off, 1 writing, 2 refused
+static volatile LONG64 g_aimWrites = 0;
+static volatile float  g_aimReadback = 0.0f;
+static volatile LONG   g_fireState = 0;
+static volatile LONG64 g_fireWrites = 0;
+static volatile float  g_aimValueSeen = 0.0f;
+static volatile LONG   g_shootingIn = -1;
+static volatile LONG   g_attackingOut = -1;
+static volatile unsigned long long g_aimTarget = 0;
+static unsigned long long g_playerPtr = 0;
+static int g_aimLogged = 0;
+static int g_fireLogged = 0;
+static int g_targetLogged = 0;
+static int g_attackLogged = 0;
+static int g_aimRefusedLogged = 0;
+
 static unsigned long long g_sceneOff = 0x278;   // World -> GameScene
 static unsigned long long g_inputOff = 0x2D0;   // GameScene -> GameInput
 static unsigned long long g_angleOff = 0x184;
@@ -1382,6 +1464,25 @@ static void Snapshot(double elapsed, double interval)
     LogFmt("input angle=%.5f moving=%ld speed=%.4f valid=%ld cmdScale=%.2f\n",
            (double)g_inputAngle, (long)g_inputMoving, (double)g_inputSpeed,
            (long)g_inputValid, (double)(g_shared ? g_shared->cmdScale : 0.0f));
+    if (g_wantAim)
+    {
+        // `target=` is the client's own selection: a non-null Enemy* means FindTarget
+        // ran and chose something with the widened cone. `readback` is what the field
+        // held BEFORE the last write, so a gear recalculation that resets it shows up.
+        LogFmt("aim state=%ld off=0x%llx value=%.2f readback=%.4f writes=%lld "
+               "target=0x%llx player=0x%llx\n",
+               (long)g_aimState, g_aimAssistOff, (double)g_aimAssistValue,
+               (double)g_aimReadback, (long long)g_aimWrites,
+               g_aimTarget, g_playerPtr);
+    }
+    if (g_wantFire)
+    {
+        // `shootingIn` is the byte BEFORE the write (0 on an unfocused frame, which is
+        // the client's own clear); `attackingOut` is the client's answer after its call.
+        LogFmt("fire state=%ld off=0x%llx writes=%lld shootingIn=%ld attacking=%ld\n",
+               (long)g_fireState, g_shootingOff, (long long)g_fireWrites,
+               (long)g_shootingIn, (long)g_attackingOut);
+    }
     {
         // Checked (VirtualQuery) reads since the previous snapshot.  A steady-state
         // walk must read 0: every hot read goes through ReadFast.  Anything else in
@@ -1510,6 +1611,18 @@ static void Publish(void)
     g_shared->projListOff = g_pmListFound;
     g_shared->projZone    = g_pmZone;
     g_shared->projCostUs  = g_pmCostUs;
+    g_shared->aimState      = (int)g_aimState;
+    g_shared->aimAssistOff  = g_aimAssistOff;
+    g_shared->aimValue      = g_aimAssistValue;
+    g_shared->aimReadback   = g_aimReadback;
+    g_shared->aimWrites     = g_aimWrites;
+    g_shared->aimTarget     = g_aimTarget;
+    g_shared->fireState     = (int)g_fireState;
+    g_shared->shootingOff   = g_shootingOff;
+    g_shared->shootingIn    = (int)g_shootingIn;
+    g_shared->attackingOut  = (int)g_attackingOut;
+    g_shared->fireWrites    = g_fireWrites;
+    g_shared->playerPtr     = g_playerPtr;
 }
 
 // ---------------------------------------------------------------------------
@@ -6434,6 +6547,123 @@ static void IntegratorDetour(void* world, float logicDt, float frameDt)
         // correct answer if a collection ever moves the world.
         unsigned long long gi = ResolveGameInput((unsigned long long)world);
         if (gi) g_gameInputPtr = gi;
+
+        // ---- auto-aim and the attack actuator --------------------------------
+        // Both writes happen HERE, at the integrator's entry, and the client's own
+        // call then reads them later in the same World.Update:
+        //   * `AimbotSystem.UpdateTarget` (which reads `Player.AimAssist`) runs
+        //     BEFORE this integrator, so the aim write widens the cone the next
+        //     frame actually selects with -- one tick of latency, measured.
+        //   * `GameInput.Shooting` is read INSIDE this function, at 0x45bcdf,
+        //     after the entry: the write is therefore in front of the read.
+        // `World+0x3E8` is the Player; a zone change replaces both objects, so the
+        // pointer is re-read every tick rather than latched.
+        {
+            unsigned long long player = 0;
+            if (world && ReadFast((unsigned long long)world + g_playerOff, &player, 8) && player)
+                g_playerPtr = player;
+
+            if (g_wantAim && g_aimState != 2)
+            {
+                if (!g_aimAssistOff)
+                {
+                    g_aimState = 2;
+                    Log("aim: refused -- aimassistoff=0 (the Player.AimAssist offset is not set)\n");
+                }
+                else if (player)
+                {
+                    float cur = 0.0f;
+                    if (ReadFast(player + g_aimAssistOff, &cur, 4))
+                    {
+                        g_aimReadback = cur;
+                        if (cur == g_aimAssistValue)
+                        {
+                            // Held from an earlier tick: the field is ours, not a bad read.
+                            g_aimState = 1;
+                            g_aimValueSeen = cur;
+                        }
+                        // A wrong offset is the one way this feature can hurt: it would
+                        // write 100 over an unrelated float.  AimAssist is a sum of small
+                        // gear values, so anything outside [-0.001, 20] is refused and
+                        // named rather than written through.
+                        else if (!(cur >= -0.001f && cur <= 20.0f))
+                        {
+                            g_aimState = 2;
+                            if (!g_aimRefusedLogged)
+                            {
+                                g_aimRefusedLogged = 1;
+                                LogFmt("aim: REFUSED -- Player+0x%llx read %.4f, which is not a "
+                                       "plausible AimAssist; nothing was written\n",
+                                       g_aimAssistOff, (double)cur);
+                            }
+                        }
+                        else
+                        {
+                            if (WriteFastFloat(player + g_aimAssistOff, g_aimAssistValue))
+                            {
+                                InterlockedIncrement64(&g_aimWrites);
+                                g_aimValueSeen = g_aimAssistValue;
+                                g_aimState = 1;
+                                if (!g_aimLogged)
+                                {
+                                    g_aimLogged = 1;
+                                    LogFmt("aim: Player.AimAssist (+0x%llx) was %.4f, wrote %.1f "
+                                           "-- the client's cone is min(AimAssist*pi/20, pi), so this "
+                                           "is a full circle and FindTarget does the selection\n",
+                                           g_aimAssistOff, (double)cur, (double)g_aimAssistValue);
+                                }
+                            }
+                        }
+                        // The shipped selection's own answer: AimbotSystem's current
+                        // target. It is the witness that a target was CHOSEN, not just
+                        // that the method was entered.  `statics` is the type's static
+                        // block, `+0x10` the current Enemy* (the probe never dereferences
+                        // the enemy itself here).
+                        {
+                            unsigned long long statics = 0, target = 0;
+                            if (g_base && g_aimTargetRva &&
+                                ReadFast(g_base + g_aimTargetRva, &statics, 8) &&
+                                statics && !(statics & 7) && statics > 0x10000 &&
+                                ReadFast(statics + g_aimTargetOff, &target, 8))
+                            {
+                                if (target && ((target & 7) || target < 0x10000)) target = 0;
+                                g_aimTarget = target;
+                                if (target && !g_targetLogged)
+                                {
+                                    g_targetLogged = 1;
+                                    LogFmt("aim: the client's own AimbotSystem selected a target at "
+                                           "0x%llx -- the shipped selection ran and found one\n",
+                                           target);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (g_wantFire && gi && g_shootingOff)
+            {
+                unsigned char sh = 0;
+                if (ReadFast(gi + g_shootingOff, &sh, 1)) g_shootingIn = (LONG)sh;
+                // The client clears this byte on every frame it reports unfocused
+                // (`DesktopInput.Update`), which is why auto-fire alone stops on an
+                // alt-tab. It is written every tick, unconditionally, because the
+                // focused poll may clear it too on a frame with no mouse button.
+                if (WriteFastByte(gi + g_shootingOff, 1))
+                {
+                    InterlockedIncrement64(&g_fireWrites);
+                    g_fireState = 1;
+                    if (!g_fireLogged)
+                    {
+                        g_fireLogged = 1;
+                        LogFmt("fire: GameInput.Shooting (+0x%llx) held true at the integrator "
+                               "entry (it was %d); the client's own attack path reads it later "
+                               "in the same call\n",
+                               g_shootingOff, (int)g_shootingIn);
+                    }
+                }
+            }
+        }
         if (!gi)
         {
             // No input object this tick: the last reading is not evidence of the player's
@@ -6515,6 +6745,27 @@ static void IntegratorDetour(void* world, float logicDt, float frameDt)
         }
     }
     if (g_integratorOrig) g_integratorOrig(world, logicDt, frameDt);
+
+    // The client's own answer, read AFTER its call: it consumed `Shooting` and
+    // wrote `Player.Attacking`, which is what actually starts the attack path.
+    // The reading is the fire actuator's witness; a held byte that never becomes
+    // `Attacking` means the client's own gates (dead, knocked up, cutscene) refused
+    // it, and that is a different fact from the write failing.
+    if ((g_wantFire || g_wantAim) && g_playerPtr)
+    {
+        unsigned char attacking = 0;
+        if (ReadFast(g_playerPtr + g_attackingOff, &attacking, 1))
+        {
+            LONG prev = g_attackingOut;
+            g_attackingOut = (LONG)attacking;
+            if (g_wantFire && attacking && prev != 1 && !g_attackLogged)
+            {
+                g_attackLogged = 1;
+                LogFmt("fire: the client's own Player.Attacking (+0x%llx) became 1 after it read "
+                       "the held Shooting -- the attack path is running\n", g_attackingOff);
+            }
+        }
+    }
 
     // The memory walk runs here, on the client's own logic tick, because this is
     // the one anchor that always runs in a world and always has `World*` in hand.
@@ -6638,6 +6889,16 @@ static DWORD WINAPI WriterThread(LPVOID param)
                 g_wantLive, g_focusGuard, g_logSpawns, g_logHits,
                 (double)g_windowMs / 1000.0, g_seconds);
     Log(header);
+
+    if (g_wantAim || g_wantFire)
+    {
+        _snprintf_s(header, sizeof header, _TRUNCATE,
+                    "  aim=%d aimassistoff=0x%llx aimassistval=%.2f aimtargetrva=0x%llx\n"
+                    "  fire=%d shootingoff=0x%llx attackingoff=0x%llx\n",
+                    g_wantAim, g_aimAssistOff, (double)g_aimAssistValue, g_aimTargetRva,
+                    g_wantFire, g_shootingOff, g_attackingOff);
+        Log(header);
+    }
 
     if (g_shared)
     {
@@ -6844,6 +7105,21 @@ static void Start(void)
     g_speedOff       = CfgU64(ini, "speedoff", "DRELAY_STATE_SPEEDOFF", 0x170);
     g_playerOff      = CfgU64(ini, "playeroff", "DRELAY_STATE_PLAYEROFF", 0x3E8);
     g_posXOff        = CfgU64(ini, "posxoff", "DRELAY_STATE_POSXOFF", 0x148);
+    // Auto-aim: write `Player.AimAssist` wide enough that the client's own cone
+    // (`AimAssist * pi / 20`, clamped to pi) is a full circle, and let the shipped
+    // target selection / leading / shot geometry run.  `aimassistoff=0` disables it.
+    // The attack actuator: hold the client's own `GameInput.Shooting` true at the
+    // integrator entry, so it fires on an unfocused window where `DesktopInput.Update`
+    // has just cleared that byte.
+    g_wantAim        = (int)CfgU64(ini, "aim", "DRELAY_STATE_AIM", 0);
+    g_aimAssistOff   = CfgU64(ini, "aimassistoff", "DRELAY_STATE_AIMASSISTOFF", 0x790);
+    g_aimAssistValue = (float)CfgDouble(ini, "aimassistval", "DRELAY_STATE_AIMASSISTVAL", 100.0);
+    g_aimTargetRva   = CfgU64(ini, "aimtargetrva", "DRELAY_STATE_AIMTARGETRVA", 0x5BE1140);
+    g_aimTargetOff   = CfgU64(ini, "aimtargetoff", "DRELAY_STATE_AIMTARGETOFF", 0x10);
+    g_wantFire       = (int)CfgU64(ini, "fire", "DRELAY_STATE_FIRE", 0);
+    g_shootingOff    = CfgU64(ini, "shootingoff", "DRELAY_STATE_SHOOTINGOFF", 0x178);
+    g_attackingOff   = CfgU64(ini, "attackingoff", "DRELAY_STATE_ATTACKINGOFF", 0x84B);
+    if (g_aimAssistValue < 0.0f) g_aimAssistValue = 0.0f;
     g_callDt         = (float)CfgDouble(ini, "calldt", "DRELAY_STATE_CALLDT", 1.0 / 60.0);
     g_useLayout      = (int)CfgU64(ini, "layout", "DRELAY_STATE_LAYOUT", 1);
     g_steerAngle     = CfgDouble(ini, "steerangle", "DRELAY_STATE_STEERANGLE", 0.0);
